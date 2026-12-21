@@ -7,6 +7,8 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -16,17 +18,42 @@ from sqlalchemy.engine.url import make_url
 from app.auth.crypto import decrypt
 from app.config import get_settings
 from app.database import Base, SessionLocal, drop_legacy_columns, engine, ensure_schema_columns
-from app.models import BackgroundJob, ContentAsset, NewsIdea, YouTubeChannel, YouTubeVideo
+from app.models import BackgroundJob, ContentAsset, YouTubeChannel, YouTubeVideo
 
 logger = logging.getLogger(__name__)
 
 SQLITE_HEADER = b"SQLite format 3\x00"
-REQUIRED_TABLES = frozenset({"users", "content_assets", "youtube_channels", "news_ideas"})
+REQUIRED_TABLES = frozenset({"users", "content_assets", "youtube_channels"})
 MAX_IMPORT_BYTES = 250 * 1024 * 1024  # 250 MB safety cap
+MAX_BACKUPS_RETAINED = 5
+_IMPORT_LOCK = threading.RLock()
 
 
 class DatabaseBackupError(Exception):
     """Raised when a database backup or import operation cannot be completed safely."""
+
+
+class DatabaseBusyError(DatabaseBackupError):
+    """Raised when a DB import is attempted while background jobs are actively running."""
+
+
+def _ro_sqlite_uri(path: Path) -> str:
+    return f"file:{urllib.parse.quote(str(path.resolve()))}?mode=ro"
+
+
+def _prune_old_backups(backups_dir: Path, keep: int = MAX_BACKUPS_RETAINED) -> None:
+    if not backups_dir.exists():
+        return
+    files = sorted(
+        (p for p in backups_dir.glob("creator_studio-before-import-*.db") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in files[keep:]:
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("backup_prune_failed", extra={"path": str(stale)}, exc_info=True)
 
 
 def resolve_sqlite_path(db_url: str | None = None) -> Path:
@@ -49,7 +76,7 @@ def create_sqlite_backup(source_path: Path, target_path: Path) -> Path:
     if not source_path.exists():
         raise DatabaseBackupError(f"Database file not found at {source_path}.")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    src_conn = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True, timeout=30)
+    src_conn = sqlite3.connect(_ro_sqlite_uri(source_path), uri=True, timeout=30)
     dst_conn = sqlite3.connect(str(target_path), timeout=30)
     try:
         src_conn.backup(dst_conn)
@@ -95,7 +122,7 @@ def validate_creator_studio_sqlite(db_path: Path) -> None:
     if header != SQLITE_HEADER:
         raise DatabaseBackupError("The selected file is not a SQLite database (.db / .sqlite).")
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15)
+    conn = sqlite3.connect(_ro_sqlite_uri(db_path), uri=True, timeout=15)
     try:
         integrity_row = conn.execute("PRAGMA integrity_check;").fetchone()
         if not integrity_row or str(integrity_row[0]).lower() != "ok":
@@ -131,7 +158,6 @@ def _read_counts_and_token_health() -> tuple[dict[str, int], bool]:
             "channels": int(db.execute(select(func.count()).select_from(YouTubeChannel)).scalar_one()),
             "videos": int(db.execute(select(func.count()).select_from(YouTubeVideo)).scalar_one()),
             "assets": int(db.execute(select(func.count()).select_from(ContentAsset)).scalar_one()),
-            "ideas": int(db.execute(select(func.count()).select_from(NewsIdea)).scalar_one()),
             "jobs": int(db.execute(select(func.count()).select_from(BackgroundJob)).scalar_one()),
         }
         channels = db.execute(select(YouTubeChannel)).scalars().all()
@@ -149,7 +175,7 @@ def get_database_info() -> dict[str, Any]:
     exists = db_path.exists()
     size_bytes = db_path.stat().st_size if exists else 0
     counts, reconnect_needed = _read_counts_and_token_health() if exists else (
-        {"channels": 0, "videos": 0, "assets": 0, "ideas": 0, "jobs": 0},
+        {"channels": 0, "videos": 0, "assets": 0, "jobs": 0},
         False,
     )
     return {
@@ -163,44 +189,68 @@ def get_database_info() -> dict[str, Any]:
 
 
 def import_sqlite_database(upload_path: Path) -> dict[str, Any]:
-    """Validate, back up current data, replace the live SQLite DB, and upgrade schema."""
+    """Validate, pause scheduler, back up current data, replace the live SQLite DB, and upgrade schema."""
     validate_creator_studio_sqlite(upload_path)
-    live_path = resolve_sqlite_path()
-    backup_path_str = ""
+    from app.scheduler import start_scheduler, stop_scheduler
 
-    if live_path.exists():
-        backups_dir = get_settings().data_path / "backups"
-        safety_backup = backups_dir / f"creator_studio-before-import-{_utc_stamp()}.db"
-        create_sqlite_backup(live_path, safety_backup)
-        backup_path_str = str(safety_backup)
+    with _IMPORT_LOCK:
+        live_path = resolve_sqlite_path()
+        if live_path.exists():
+            check_db = SessionLocal()
+            try:
+                active_jobs = int(
+                    check_db.execute(
+                        select(func.count()).select_from(BackgroundJob).where(BackgroundJob.status == "running")
+                    ).scalar_one()
+                )
+            except Exception:
+                active_jobs = 0
+            finally:
+                check_db.close()
+            if active_jobs > 0:
+                raise DatabaseBusyError(
+                    f"Wait for {active_jobs} running background job(s) to finish before importing a database."
+                )
 
-    live_path.parent.mkdir(parents=True, exist_ok=True)
-    staged_path = live_path.with_name(f".{live_path.name}.import-{_utc_stamp()}.tmp")
-    try:
-        create_sqlite_backup(upload_path, staged_path)
-        engine.dispose()
-        _remove_sqlite_sidecars(live_path)
-        os.replace(staged_path, live_path)
-    except Exception as exc:
-        if staged_path.exists():
-            staged_path.unlink(missing_ok=True)
-        if isinstance(exc, DatabaseBackupError):
-            raise
-        raise DatabaseBackupError("Failed to replace the local database safely.") from exc
+        stop_scheduler()
+        try:
+            backup_path_str = ""
+            if live_path.exists():
+                backups_dir = get_settings().data_path / "backups"
+                safety_backup = backups_dir / f"creator_studio-before-import-{_utc_stamp()}.db"
+                create_sqlite_backup(live_path, safety_backup)
+                backup_path_str = str(safety_backup)
+                _prune_old_backups(backups_dir)
 
-    Base.metadata.create_all(bind=engine)
-    drop_legacy_columns()
-    ensure_schema_columns()
+            live_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path = live_path.with_name(f".{live_path.name}.import-{_utc_stamp()}.tmp")
+            try:
+                create_sqlite_backup(upload_path, staged_path)
+                engine.dispose()
+                _remove_sqlite_sidecars(live_path)
+                os.replace(staged_path, live_path)
+            except Exception as exc:
+                if staged_path.exists():
+                    staged_path.unlink(missing_ok=True)
+                if isinstance(exc, DatabaseBackupError):
+                    raise
+                raise DatabaseBackupError("Failed to replace the local database safely.") from exc
 
-    counts, reconnect_needed = _read_counts_and_token_health()
-    logger.info(
-        "database_imported",
-        extra={"live_path": str(live_path), "backup_path": backup_path_str, "reconnect_needed": reconnect_needed},
-    )
-    return {
-        "ok": True,
-        "backup_path": backup_path_str,
-        "counts": counts,
-        "reconnect_youtube_needed": reconnect_needed,
-        "database": get_database_info(),
-    }
+            Base.metadata.create_all(bind=engine)
+            drop_legacy_columns()
+            ensure_schema_columns()
+
+            counts, reconnect_needed = _read_counts_and_token_health()
+            logger.info(
+                "database_imported",
+                extra={"live_path": str(live_path), "backup_path": backup_path_str, "reconnect_needed": reconnect_needed},
+            )
+            return {
+                "ok": True,
+                "backup_path": backup_path_str,
+                "counts": counts,
+                "reconnect_youtube_needed": reconnect_needed,
+                "database": get_database_info(),
+            }
+        finally:
+            start_scheduler()

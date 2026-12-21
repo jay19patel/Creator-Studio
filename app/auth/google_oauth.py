@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import html as html_lib
+
 from fastapi.responses import HTMLResponse
 from google_auth_oauthlib.flow import Flow
 
@@ -32,10 +34,12 @@ def build_flow(scopes: list[str], state: str | None = None, code_verifier: str |
 
 
 def _oauth_done_html(title: str, message: str) -> HTMLResponse:
+    safe_title = html_lib.escape(title)
+    safe_message = html_lib.escape(message)
     return HTMLResponse(
         f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>{title}</title>
+<head><meta charset="utf-8"><title>{safe_title}</title>
 <style>
   body {{ margin:0; font-family:-apple-system,sans-serif; background:#f6f7f9; color:#1b1f24;
          display:flex; align-items:center; justify-content:center; min-height:100vh; }}
@@ -45,6 +49,6 @@ def _oauth_done_html(title: str, message: str) -> HTMLResponse:
   p {{ margin:0; color:#5f6b7a; font-size:14px; line-height:1.5; }}
 </style>
 </head>
-<body><div class="box"><h2>{title}</h2><p>{message}</p></div></body>
+<body><div class="box"><h2>{safe_title}</h2><p>{safe_message}</p></div></body>
 </html>"""
     )

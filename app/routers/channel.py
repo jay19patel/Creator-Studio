@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
@@ -19,13 +20,14 @@ from app.config import get_settings
 from app.content_tags import VIDEO_TAGS
 from app.database import get_db
 from app.date_filters import as_utc, get_range_cutoff, is_in_range, normalize_range, range_label, range_options_payload
-from app.models import User, YouTubeChannel, YouTubeVideo
+from app.models import User, VideoStatsSnapshot, YouTubeChannel, YouTubeVideo
 from app.pagination import paginate_items
 from app.serializers import channel_profile_to_dict, comment_to_dict, video_to_dict
 from app.tasks import is_channel_sync_active, task_sync_youtube_channel
 from app.worker import enqueue
-from app.youtube.service import CHANNEL_SCOPES
+from app.youtube.service import CHANNEL_SCOPES, apply_channel_profile_info
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["channel"])
 
 
@@ -56,9 +58,28 @@ def _tag_breakdown(videos: list[YouTubeVideo]) -> list[dict]:
     return rows
 
 
-def _compute_trend(videos: list[YouTubeVideo], cutoff: dt.datetime | None) -> list[dict]:
-    daily_totals: dict[str, int] = defaultdict(int)
+def _compute_trend(
+    videos: list[YouTubeVideo],
+    cutoff: dt.datetime | None,
+    db: Session | None = None,
+) -> list[dict]:
+    """Aggregate daily view snapshots (single SQL query when `db` is provided)."""
     cutoff_date = cutoff.date() if cutoff is not None else None
+    if db is not None:
+        video_ids = [v.id for v in videos if v.id is not None]
+        if not video_ids:
+            return []
+        stmt = (
+            select(VideoStatsSnapshot.snapshot_date, func.sum(VideoStatsSnapshot.view_count))
+            .where(VideoStatsSnapshot.video_id.in_(video_ids))
+            .group_by(VideoStatsSnapshot.snapshot_date)
+            .order_by(VideoStatsSnapshot.snapshot_date.asc())
+        )
+        if cutoff_date is not None:
+            stmt = stmt.where(VideoStatsSnapshot.snapshot_date >= cutoff_date)
+        return [{"date": d.isoformat(), "views": int(total or 0)} for d, total in db.execute(stmt).all()]
+
+    daily_totals: dict[str, int] = defaultdict(int)
     for v in videos:
         for snap in v.snapshots:
             if cutoff_date is not None and snap.snapshot_date < cutoff_date:
@@ -67,7 +88,12 @@ def _compute_trend(videos: list[YouTubeVideo], cutoff: dt.datetime | None) -> li
     return [{"date": d, "views": daily_totals[d]} for d in sorted(daily_totals.keys())]
 
 
-def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict], cutoff: dt.datetime | None = None) -> dict:
+def _channel_summary(
+    videos: list[YouTubeVideo],
+    breakdown: list[dict],
+    cutoff: dt.datetime | None = None,
+    db: Session | None = None,
+) -> dict:
     total_views = sum(v.view_count for v in videos)
     total_likes = sum(v.like_count for v in videos)
     total_comments = sum(v.comment_count for v in videos)
@@ -76,7 +102,7 @@ def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict], cutoff: 
     avg_views = total_views // count if count else 0
     max_tag_views = max((r["avg_views"] for r in breakdown), default=0)
 
-    trend = _compute_trend(videos, cutoff)
+    trend = _compute_trend(videos, cutoff, db=db)
     top_video = max(videos, key=lambda v: v.view_count, default=None)
 
     return {
@@ -120,7 +146,7 @@ def channel_home(
         in_range_videos = [v for v in c.videos if is_in_range(v.published_at, cutoff)]
         breakdown = _tag_breakdown(in_range_videos)
         breakdown_page = paginate_items(breakdown, page=tags_page, page_size=tags_page_size)
-        summary = _channel_summary(in_range_videos, breakdown, cutoff=cutoff)
+        summary = _channel_summary(in_range_videos, breakdown, cutoff=cutoff, db=db)
 
         filtered_videos = in_range_videos
         if tag_filter and tag_filter != "all":
@@ -179,23 +205,90 @@ def channel_callback(
     flow = build_flow(CHANNEL_SCOPES, state=state, code_verifier=request.session.get("channel_code_verifier"))
     flow.fetch_token(code=code)
     creds = flow.credentials
-
-    placeholder_channel_id = f"pending-{user.id}-{int(dt.datetime.now().timestamp())}"
-    channel = YouTubeChannel(
-        owner_id=user.id,
-        channel_id=placeholder_channel_id,
-        channel_title="(syncing...)",
-        access_token_enc=encrypt(creds.token),
-        refresh_token_enc=encrypt(creds.refresh_token or ""),
-        token_expiry=creds.expiry.replace(tzinfo=dt.timezone.utc) if creds.expiry else None,
-    )
-    db.add(channel)
-    db.commit()
-    db.refresh(channel)
     request.session.pop("channel_oauth_state", None)
     request.session.pop("channel_code_verifier", None)
+
+    new_access_enc = encrypt(creds.token)
+    new_refresh_enc = encrypt(creds.refresh_token or "")
+    new_expiry = creds.expiry.replace(tzinfo=dt.timezone.utc) if creds.expiry else None
+
+    # Fetch channel identity right away so reconnect updates the existing row instead of duplicating it.
+    info: dict = {}
+    sections: list[dict] | None = None
+    try:
+        from googleapiclient.discovery import build
+
+        yt_client = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        resp = yt_client.channels().list(part="snippet,brandingSettings,statistics,contentDetails", mine=True).execute()
+        items = resp.get("items", [])
+        if items:
+            info = items[0]
+            try:
+                sec_resp = yt_client.channelSections().list(part="snippet,contentDetails", mine=True).execute()
+                sections = list(sec_resp.get("items", []))
+            except Exception:
+                logger.warning("oauth_callback_sections_fetch_failed", exc_info=True)
+                sections = None
+    except Exception:
+        logger.warning("oauth_callback_channel_fetch_failed", exc_info=True)
+        info = {}
+
+    real_channel_id = str(info.get("id") or "")
+    existing = (
+        db.execute(select(YouTubeChannel).where(YouTubeChannel.channel_id == real_channel_id)).scalars().first()
+        if real_channel_id
+        else None
+    )
+
+    # Remove any old stuck pending placeholders for this user now that we have a real OAuth callback.
+    if real_channel_id:
+        stale_pending = (
+            db.execute(
+                select(YouTubeChannel).where(
+                    YouTubeChannel.owner_id == user.id,
+                    YouTubeChannel.channel_id.like("pending-%"),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for stale in stale_pending:
+            db.delete(stale)
+
+    reconnected = False
+    if existing is not None:
+        existing.owner_id = user.id
+        existing.access_token_enc = new_access_enc
+        if new_refresh_enc:
+            existing.refresh_token_enc = new_refresh_enc
+        existing.token_expiry = new_expiry
+        apply_channel_profile_info(existing, info, sections=sections)
+        channel = existing
+        reconnected = True
+    else:
+        channel_id_value = real_channel_id or f"pending-{user.id}-{int(dt.datetime.now().timestamp())}"
+        channel = YouTubeChannel(
+            owner_id=user.id,
+            channel_id=channel_id_value,
+            channel_title="(syncing...)",
+            access_token_enc=new_access_enc,
+            refresh_token_enc=new_refresh_enc,
+            token_expiry=new_expiry,
+        )
+        if info:
+            apply_channel_profile_info(channel, info, sections=sections)
+        db.add(channel)
+
+    db.commit()
+    db.refresh(channel)
     enqueue(task_sync_youtube_channel, channel.id)
-    return _oauth_done_html("YouTube channel connected", "Sync started. Return to Creator Studio to view your videos.")
+    title = "YouTube channel reconnected" if reconnected else "YouTube channel connected"
+    message = (
+        f"Updated permissions and tokens for {channel.channel_title}. Return to Creator Studio and try again."
+        if reconnected
+        else "Sync started. Return to Creator Studio to view your videos."
+    )
+    return _oauth_done_html(title, message)
 
 
 @router.post("/api/channel/sync-all")

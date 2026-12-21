@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from app.models import BackgroundJob, ContentAsset, NewsIdea, VideoComment, YouTubeChannel, YouTubeVideo
+from pathlib import Path
+
+from app.models import BackgroundJob, ContentAsset, VideoComment, YouTubeChannel, YouTubeVideo
 from app.youtube.service import build_youtube_studio_url
 
 
@@ -20,6 +22,23 @@ def channel_profile_to_dict(channel: YouTubeChannel) -> dict:
     }
 
 
+def compute_pipeline_stage(asset: ContentAsset) -> str:
+    """Return a clear lifecycle stage: uploaded | scheduled | processing | copyright_check | ready_to_upload | draft."""
+    if asset.upload_status == "uploaded":
+        return "uploaded"
+    if asset.upload_status == "scheduled" and asset.scheduled_for is not None:
+        return "scheduled"
+    if asset.status in ("queued", "processing"):
+        return "processing"
+    has_file = bool(asset.output_path and Path(asset.output_path).exists() and Path(asset.output_path).stat().st_size > 0)
+    cc = asset.copyright_check
+    if has_file:
+        if cc is not None and cc.status == "clear":
+            return "ready_to_upload"
+        return "copyright_check"
+    return "draft"
+
+
 def asset_to_dict(asset: ContentAsset) -> dict:
     cc = asset.copyright_check
     return {
@@ -32,8 +51,19 @@ def asset_to_dict(asset: ContentAsset) -> dict:
         "style": asset.style,
         "target_output": asset.target_output,
         "status": asset.status,
+        "pipeline_stage": compute_pipeline_stage(asset),
         "error": asset.error,
         "output_path": asset.output_path,
+        "thumbnail_path": asset.thumbnail_path or "",
+        "youtube_description": asset.youtube_description or "",
+        "youtube_tags": asset.youtube_tags or "",
+        "youtube_visibility": asset.youtube_visibility or "private",
+        "scheduled_for": asset.scheduled_for.isoformat() if asset.scheduled_for else None,
+        "upload_status": asset.upload_status or "not_scheduled",
+        "schedule_mode": asset.schedule_mode or "local",
+        "youtube_video_id": asset.youtube_video_id or "",
+        "youtube_watch_url": f"https://www.youtube.com/watch?v={asset.youtube_video_id}" if asset.youtube_video_id else "",
+        "uploaded_at": asset.uploaded_at.isoformat() if asset.uploaded_at else None,
         "created_at": asset.created_at.isoformat() if asset.created_at else None,
         "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
         "copyright_check": {
@@ -43,19 +73,6 @@ def asset_to_dict(asset: ContentAsset) -> dict:
         }
         if cc
         else None,
-    }
-
-
-def idea_to_dict(idea: NewsIdea) -> dict:
-    return {
-        "id": idea.id,
-        "title": idea.title,
-        "summary": idea.summary,
-        "source_url": idea.source_url,
-        "category": idea.category,
-        "source_kind": idea.source_kind,
-        "status": idea.status,
-        "created_at": idea.created_at.isoformat() if idea.created_at else None,
     }
 
 

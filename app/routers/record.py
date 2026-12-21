@@ -7,13 +7,16 @@ from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
 from app.database import get_db
-from app.media_store import save_recording
+from app.media_store import asset_dir
 from app.models import ContentAsset, User
 from app.serializers import asset_to_dict
 from app.tasks import task_process_facecam_recording
 from app.worker import enqueue
 
 router = APIRouter(prefix="/api/record", tags=["record"])
+
+MAX_RECORDING_BYTES = 500 * 1024 * 1024  # 500 MB safety cap
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 class RecordingCreate(BaseModel):
@@ -60,13 +63,32 @@ def upload_recording(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Stream a Facecam WebM upload directly to disk with a 500 MB cap."""
     asset = _owned_draft(db, user, asset_id)
-    data = video.file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="empty recording")
-    asset.output_path = save_recording(asset.id, data, asset.title, asset.script_text)
+    folder = asset_dir(asset.id, asset.title, "Recordings")
+    if asset.script_text:
+        (folder / "script.txt").write_text(asset.script_text, encoding="utf-8")
+    target = folder / "recording.webm"
+    tmp_target = folder / ".recording.tmp.webm"
+    written = 0
+    try:
+        with tmp_target.open("wb") as out:
+            while chunk := video.file.read(_UPLOAD_CHUNK_BYTES):
+                written += len(chunk)
+                if written > MAX_RECORDING_BYTES:
+                    raise HTTPException(status_code=413, detail="Recording exceeds the 500 MB upload limit.")
+                out.write(chunk)
+        if written == 0:
+            raise HTTPException(status_code=400, detail="empty recording")
+        tmp_target.replace(target)
+    except Exception:
+        tmp_target.unlink(missing_ok=True)
+        raise
+    finally:
+        video.file.close()
+    asset.output_path = str(target)
     asset.status = "queued"
     db.commit()
     db.refresh(asset)
-    enqueue(task_process_facecam_recording, asset.id)
+    enqueue(task_process_facecam_recording, asset.id, heavy=True)
     return {"asset": asset_to_dict(asset)}

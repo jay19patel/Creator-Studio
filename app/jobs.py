@@ -31,6 +31,10 @@ def track_job(db, *, task_name: str, related_kind: str = "", related_id: int | N
     try:
         yield job
     except Exception as exc:
+        db.rollback()
+        refreshed_job = db.get(BackgroundJob, job.id)
+        if refreshed_job is not None:
+            job = refreshed_job
         job.status = "failed"
         job.error = str(exc)[:2000]
         raise
@@ -39,4 +43,19 @@ def track_job(db, *, task_name: str, related_kind: str = "", related_id: int | N
             job.status = "succeeded"
     finally:
         job.finished_at = dt.datetime.now(dt.timezone.utc)
+        db.add(job)
         db.commit()
+
+
+def mark_stale_running_jobs_failed(db) -> int:
+    """Mark any leftover 'running' jobs from a crashed or killed session as failed."""
+    rows = db.query(BackgroundJob).filter(BackgroundJob.status == "running").all()
+    if not rows:
+        return 0
+    now = dt.datetime.now(dt.timezone.utc)
+    for job in rows:
+        job.status = "failed"
+        job.error = "Interrupted because Creator Studio closed or restarted."
+        job.finished_at = now
+    db.commit()
+    return len(rows)

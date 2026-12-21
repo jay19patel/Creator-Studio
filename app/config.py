@@ -4,12 +4,15 @@ import json
 import os
 import secrets
 import shutil
+import tempfile
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SETTINGS_CACHE: "Settings | None" = None
+_SETTINGS_LOCK = threading.RLock()
 
 _ENV_SYNC_MAP = {
     "openai_api_key": "OPENAI_API_KEY",
@@ -42,8 +45,10 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     ollama_api_base: str = "http://127.0.0.1:11434"
     ffmpeg_path: str = ""
+    hyperframes_dir: str = ""  # optional; defaults to STUDIO_HYPERFRAMES_DIR or ../Hello-Guys/hyperframes
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
     sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
+    advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
 
     @property
     def data_path(self) -> Path:
@@ -70,6 +75,22 @@ class Settings(BaseSettings):
     def effective_ffmpeg_path(self) -> str:
         return self.ffmpeg_path or shutil.which("ffmpeg") or ""
 
+    @property
+    def effective_hyperframes_dir(self) -> str:
+        """Resolve a HyperFrames installation directory (setting, env, or sibling Hello-Guys)."""
+        candidates = [
+            self.hyperframes_dir,
+            os.environ.get("STUDIO_HYPERFRAMES_DIR", ""),
+            str(Path(__file__).resolve().parents[2] / "Hello-Guys" / "hyperframes"),
+        ]
+        for raw in candidates:
+            if not raw:
+                continue
+            cand = Path(raw).expanduser().resolve()
+            if (cand / "node_modules" / ".bin" / "hyperframes").exists():
+                return str(cand)
+        return ""
+
 
 def _read_json_settings(path: Path) -> dict:
     if not path.exists():
@@ -82,8 +103,17 @@ def _read_json_settings(path: Path) -> dict:
 
 
 def _write_json_settings(path: Path, data: dict) -> None:
+    """Atomically write settings.json with owner-only (0600) permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".settings-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _sync_llm_env(s: Settings) -> None:
@@ -121,25 +151,27 @@ def _build_settings() -> Settings:
 
 def get_settings() -> Settings:
     global _SETTINGS_CACHE
-    if _SETTINGS_CACHE is None:
-        _SETTINGS_CACHE = _build_settings()
-    return _SETTINGS_CACHE
+    with _SETTINGS_LOCK:
+        if _SETTINGS_CACHE is None:
+            _SETTINGS_CACHE = _build_settings()
+        return _SETTINGS_CACHE
 
 
 def update_user_settings(updates: dict) -> Settings:
     """Persist UI-configured settings to userData/settings.json and reload cache."""
     global _SETTINGS_CACHE
-    current = get_settings()
-    stored = _read_json_settings(current.settings_file)
-    if "secret_key" not in stored and current.secret_key:
-        stored["secret_key"] = current.secret_key
-    if "encryption_key" not in stored and current.encryption_key:
-        stored["encryption_key"] = current.encryption_key
+    with _SETTINGS_LOCK:
+        current = get_settings()
+        stored = _read_json_settings(current.settings_file)
+        if "secret_key" not in stored and current.secret_key:
+            stored["secret_key"] = current.secret_key
+        if "encryption_key" not in stored and current.encryption_key:
+            stored["encryption_key"] = current.encryption_key
 
-    for key, value in updates.items():
-        if value is not None:
-            stored[key] = value
+        for key, value in updates.items():
+            if value is not None:
+                stored[key] = value
 
-    _write_json_settings(current.settings_file, stored)
-    _SETTINGS_CACHE = _build_settings()
-    return _SETTINGS_CACHE
+        _write_json_settings(current.settings_file, stored)
+        _SETTINGS_CACHE = _build_settings()
+        return _SETTINGS_CACHE

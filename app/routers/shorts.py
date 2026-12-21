@@ -34,5 +34,5 @@ def create_short(payload: ShortCreate, user: User = Depends(get_current_user), d
     db.add(asset)
     db.commit()
     db.refresh(asset)
-    enqueue(task_cut_shorts_from_youtube, asset.id)
+    enqueue(task_cut_shorts_from_youtube, asset.id, heavy=True)
     return {"asset": asset_to_dict(asset)}

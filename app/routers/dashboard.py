@@ -2,15 +2,16 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.advisor_agent import brief_to_dict, generate_and_save_advisor_brief, get_latest_advisor_brief
 from app.auth.deps import get_current_user
 from app.config import get_settings
 from app.content_tags import VIDEO_TAGS
 from app.database import get_db
 from app.date_filters import as_utc, get_range_cutoff, is_in_range, normalize_range, range_label, range_options_payload
-from app.models import BackgroundJob, ContentAsset, NewsIdea, User, YouTubeChannel
+from app.models import BackgroundJob, ContentAsset, User, YouTubeChannel
 from app.pagination import paginate_items
 from app.routers.channel import _compute_trend, _tag_breakdown
-from app.serializers import asset_to_dict, channel_profile_to_dict, idea_to_dict, job_to_dict, video_to_dict
+from app.serializers import asset_to_dict, channel_profile_to_dict, job_to_dict, video_to_dict
 from app.styles import SCRIPT_VIDEO_STYLES
 from app.tasks import is_channel_sync_active, task_refresh_channel_profile
 from app.worker import enqueue
@@ -143,7 +144,7 @@ def dashboard_data(
     tag_breakdown_page = paginate_items(tag_breakdown, page=tags_page, page_size=tags_page_size)
     max_tag_views = max((r["avg_views"] for r in tag_breakdown), default=0)
     top_videos = sorted(all_videos, key=lambda v: v.view_count, reverse=True)[:5]
-    trend = _compute_trend(all_videos, cutoff=cutoff)
+    trend = _compute_trend(all_videos, cutoff=cutoff, db=db)
 
     channel_summary = {
         "connected": len(channels) > 0,
@@ -166,20 +167,6 @@ def dashboard_data(
         "is_syncing": any(is_channel_sync_active(c.id) for c in channels),
     }
 
-    unused_ideas_count = db.execute(
-        select(func.count()).select_from(NewsIdea).where(NewsIdea.owner_id == user.id, NewsIdea.status == "new")
-    ).scalar_one()
-    recent_ideas = (
-        db.execute(
-            select(NewsIdea)
-            .where(NewsIdea.owner_id == user.id, NewsIdea.status == "new")
-            .order_by(NewsIdea.created_at.desc())
-            .limit(3)
-        )
-        .scalars()
-        .all()
-    )
-
     recent_jobs = (
         db.execute(select(BackgroundJob).order_by(BackgroundJob.started_at.desc()).limit(jobs_limit))
         .scalars()
@@ -188,6 +175,10 @@ def dashboard_data(
     running_jobs_count = db.execute(
         select(func.count()).select_from(BackgroundJob).where(BackgroundJob.status == "running")
     ).scalar_one()
+
+    advisor_brief = get_latest_advisor_brief(db, user.id)
+    if advisor_brief is None:
+        advisor_brief = generate_and_save_advisor_brief(db, user.id)
 
     return {
         "kind_filter": kind,
@@ -198,8 +189,15 @@ def dashboard_data(
         "assets_page": assets_paged,
         "asset_counts": asset_counts,
         "channel_summary": channel_summary,
-        "unused_ideas_count": unused_ideas_count,
-        "recent_ideas": [idea_to_dict(i) for i in recent_ideas],
         "recent_jobs": [job_to_dict(j) for j in recent_jobs],
         "running_jobs_count": running_jobs_count,
+        "advisor_brief": brief_to_dict(advisor_brief),
+        "advisor_interval_minutes": s.advisor_interval_minutes,
     }
+
+
+@router.post("/dashboard/advisor/run")
+def run_advisor_now(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Run the Studio Advisor Agent immediately and return the fresh paragraph brief."""
+    brief = generate_and_save_advisor_brief(db, user.id)
+    return {"ok": True, "advisor_brief": brief_to_dict(brief)}

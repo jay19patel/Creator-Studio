@@ -1,12 +1,22 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.config import get_settings
 
 settings = get_settings()
 db_url = settings.effective_database_url
-_connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+_connect_args = {"check_same_thread": False, "timeout": 30} if db_url.startswith("sqlite") else {}
 engine = create_engine(db_url, connect_args=_connect_args)
+
+if db_url.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_pragmas(dbapi_conn, _conn_record) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA busy_timeout=30000;")
+        cursor.execute("PRAGMA foreign_keys=ON;")
+        cursor.close()
+
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
@@ -30,9 +40,36 @@ _LEGACY_COLUMNS = {
 
 
 _ADDED_COLUMNS = {
+    "content_assets": [
+        ("scheduled_for", "DATETIME"),
+        ("upload_status", "VARCHAR(32) NOT NULL DEFAULT 'not_scheduled'"),
+        ("schedule_mode", "VARCHAR(32) NOT NULL DEFAULT 'local'"),
+        ("youtube_video_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("uploaded_at", "DATETIME"),
+        ("thumbnail_path", "VARCHAR(1000) NOT NULL DEFAULT ''"),
+        ("youtube_description", "TEXT NOT NULL DEFAULT ''"),
+        ("youtube_tags", "TEXT NOT NULL DEFAULT ''"),
+        ("youtube_visibility", "VARCHAR(24) NOT NULL DEFAULT 'private'"),
+    ],
     "youtube_channels": [
         ("thumbnail_url", "VARCHAR(500) NOT NULL DEFAULT ''"),
         ("last_synced_at", "DATETIME"),
+        ("handle", "VARCHAR(100) NOT NULL DEFAULT ''"),
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("keywords", "TEXT NOT NULL DEFAULT ''"),
+        ("banner_url", "VARCHAR(1000) NOT NULL DEFAULT ''"),
+        ("default_language", "VARCHAR(32) NOT NULL DEFAULT ''"),
+        ("country", "VARCHAR(16) NOT NULL DEFAULT ''"),
+        ("subscriber_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("channel_view_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("channel_video_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("sections_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("profile_synced_at", "DATETIME"),
+        ("banner_rotation_days", "INTEGER NOT NULL DEFAULT 0"),
+        ("banner_theme_index", "INTEGER NOT NULL DEFAULT 0"),
+        ("banner_tagline", "VARCHAR(120) NOT NULL DEFAULT ''"),
+        ("focus_topics", "TEXT NOT NULL DEFAULT ''"),
+        ("banner_last_updated_at", "DATETIME"),
     ],
 }
 

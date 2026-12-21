@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, session, shell } = require("electron");
 const { spawn } = require("child_process");
+const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
@@ -8,6 +9,22 @@ const path = require("path");
 let mainWindow = null;
 let sidecarProc = null;
 let apiBaseUrl = "";
+const sidecarToken = crypto.randomBytes(32).toString("hex");
+let allowedWorkspaceRoot = path.join(app.getPath("home"), "Documents", "Creator Studio");
+
+function loadConfiguredWorkspaceRoot() {
+  try {
+    const settingsPath = path.join(app.getPath("userData"), "settings.json");
+    if (!fs.existsSync(settingsPath)) return;
+    const raw = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+    if (raw && typeof raw.workspace_dir === "string" && raw.workspace_dir.trim()) {
+      const candidate = raw.workspace_dir.trim().replace(/^~(?=$|\/|\\)/, app.getPath("home"));
+      allowedWorkspaceRoot = path.resolve(candidate);
+    }
+  } catch (err) {
+    console.warn("[main] Could not read workspace_dir from settings.json:", err.message);
+  }
+}
 
 function findAvailablePort(preferred = 8084) {
   const tryListen = (port) =>
@@ -42,26 +59,29 @@ function startSidecar(port) {
   const env = {
     ...process.env,
     CREATOR_STUDIO_DATA_DIR: app.getPath("userData"),
+    CREATOR_STUDIO_SIDECAR_TOKEN: sidecarToken,
     BASE_URL: `http://127.0.0.1:${port}`,
     GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/channel/callback`,
     PYTHONUNBUFFERED: "1",
+  };
+  const spawnOpts = {
+    env,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"],
   };
 
   if (app.isPackaged) {
     const exeName = process.platform === "win32" ? "creator-studio-sidecar.exe" : "creator-studio-sidecar";
     const binPath = path.join(process.resourcesPath, "sidecar", exeName);
-    sidecarProc = spawn(binPath, ["--host", "127.0.0.1", "--port", String(port)], {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    sidecarProc = spawn(binPath, ["--host", "127.0.0.1", "--port", String(port)], spawnOpts);
   } else {
     const projectRoot = path.resolve(__dirname, "..");
     const pyBin = resolveDevPython(projectRoot);
-    sidecarProc = spawn(pyBin, ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port), "--reload"], {
-      cwd: projectRoot,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    sidecarProc = spawn(
+      pyBin,
+      ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port), "--reload"],
+      { ...spawnOpts, cwd: projectRoot }
+    );
   }
 
   sidecarProc.stdout.on("data", (chunk) => process.stdout.write(`[sidecar] ${chunk}`));
@@ -101,10 +121,20 @@ function waitForHealth(port, timeoutMs = 15000) {
 
 function stopSidecar() {
   if (!sidecarProc) return;
-  try {
-    sidecarProc.kill("SIGTERM");
-  } catch (_) {}
+  const proc = sidecarProc;
   sidecarProc = null;
+  try {
+    if (process.platform !== "win32" && proc.pid) {
+      // Kill the entire process group so uvicorn --reload children never linger as zombies.
+      process.kill(-proc.pid, "SIGTERM");
+    } else {
+      proc.kill("SIGTERM");
+    }
+  } catch (err) {
+    if (err && err.code !== "ESRCH") {
+      console.warn("[main] Failed to stop sidecar process group:", err.message);
+    }
+  }
 }
 
 function createWindow() {
@@ -123,9 +153,7 @@ function createWindow() {
     },
   });
 
-  mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"), {
-    query: { api: apiBaseUrl },
-  });
+  mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
 
   mainWindow.on("focus", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -137,6 +165,11 @@ function createWindow() {
     mainWindow = null;
   });
 }
+
+ipcMain.on("get-sidecar-config", (event) => {
+  const fromMainFrame = mainWindow && !mainWindow.isDestroyed() && event.senderFrame === mainWindow.webContents.mainFrame;
+  event.returnValue = fromMainFrame ? { apiBase: apiBaseUrl, apiToken: sidecarToken } : { apiBase: "", apiToken: "" };
+});
 
 ipcMain.handle("open-external", (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//i.test(url)) {
@@ -150,19 +183,39 @@ ipcMain.handle("choose-folder", async () => {
     properties: ["openDirectory", "createDirectory"],
     title: "Choose where Creator Studio saves your files",
   });
-  return res.canceled ? null : res.filePaths[0];
+  if (res.canceled || !res.filePaths[0]) return null;
+  allowedWorkspaceRoot = path.resolve(res.filePaths[0]);
+  return allowedWorkspaceRoot;
 });
 
-// Opens a folder in Finder (or a file in its default app).
-ipcMain.handle("open-path", (_event, target) => (typeof target === "string" ? shell.openPath(target) : null));
+// Reveals a folder/file strictly inside the configured workspace directory.
+ipcMain.handle("open-path", (_event, target) => {
+  if (typeof target !== "string" || !target.trim()) return "Invalid path";
+  const resolved = path.resolve(target);
+  const root = path.resolve(allowedWorkspaceRoot);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    return "Blocked: path is outside workspace folder";
+  }
+  if (!fs.existsSync(resolved)) return "Path not found";
+  const stats = fs.statSync(resolved);
+  if (stats.isDirectory()) {
+    return shell.openPath(resolved);
+  }
+  shell.showItemInFolder(resolved);
+  return "";
+});
 
 app.whenReady().then(async () => {
+  loadConfiguredWorkspaceRoot();
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
     callback(["media", "camera", "microphone"].includes(permission));
   });
 
   try {
     const port = await findAvailablePort(8084);
+    if (port !== 8084) {
+      console.warn(`[main] Preferred port 8084 is busy; using fallback port ${port}. Web OAuth redirect URIs expecting 8084 may fail.`);
+    }
     apiBaseUrl = `http://127.0.0.1:${port}`;
     startSidecar(port);
     await waitForHealth(port);

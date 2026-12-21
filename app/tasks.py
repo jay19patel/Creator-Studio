@@ -11,44 +11,76 @@ import datetime as dt
 import logging
 import threading
 
+from app.advisor_agent import ALLOWED_ADVISOR_INTERVALS, generate_and_save_advisor_brief
+from app.banner_generator import pick_next_theme, render_channel_banner_png
+from app.channel_analysis import generate_full_brand_kit
 from app.database import SessionLocal
 from app.jobs import track_job
 from app.llm import classify_video_tag
 from app.models import (
     ContentAsset,
     CopyrightCheck,
-    NewsIdea,
     VideoComment,
     VideoStatsSnapshot,
     YouTubeChannel,
     YouTubeVideo,
 )
 from app.worker import enqueue
-from app.youtube.service import YouTubeService, extract_channel_thumbnail, parse_duration
+from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, extract_channel_thumbnail, parse_duration
 
 logger = logging.getLogger(__name__)
 
-_active_sync_lock = threading.Lock()
-_active_channel_syncs: set[int] = set()
+class _ActiveTaskRegistry:
+    """Thread-safe tracker preventing duplicate concurrent runs for the same entity ID."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[int] = set()
+
+    def is_active(self, entity_id: int) -> bool:
+        with self._lock:
+            return entity_id in self._active
+
+    def start(self, entity_id: int) -> bool:
+        with self._lock:
+            if entity_id in self._active:
+                return False
+            self._active.add(entity_id)
+            return True
+
+    def finish(self, entity_id: int) -> None:
+        with self._lock:
+            self._active.discard(entity_id)
+
+
+_channel_sync_registry = _ActiveTaskRegistry()
+_banner_job_registry = _ActiveTaskRegistry()
 
 
 def is_channel_sync_active(channel_db_id: int) -> bool:
     """Return True if a YouTube sync is currently running for this channel."""
-    with _active_sync_lock:
-        return channel_db_id in _active_channel_syncs
+    return _channel_sync_registry.is_active(channel_db_id)
 
 
 def _mark_sync_started(channel_db_id: int) -> bool:
-    with _active_sync_lock:
-        if channel_db_id in _active_channel_syncs:
-            return False
-        _active_channel_syncs.add(channel_db_id)
-        return True
+    return _channel_sync_registry.start(channel_db_id)
 
 
 def _mark_sync_finished(channel_db_id: int) -> None:
-    with _active_sync_lock:
-        _active_channel_syncs.discard(channel_db_id)
+    _channel_sync_registry.finish(channel_db_id)
+
+
+def is_banner_refresh_active(channel_db_id: int) -> bool:
+    """Return True if a banner refresh job is currently running for this channel."""
+    return _banner_job_registry.is_active(channel_db_id)
+
+
+def _mark_banner_started(channel_db_id: int) -> bool:
+    return _banner_job_registry.start(channel_db_id)
+
+
+def _mark_banner_finished(channel_db_id: int) -> None:
+    _banner_job_registry.finish(channel_db_id)
 
 
 def _utcnow() -> dt.datetime:
@@ -135,34 +167,104 @@ def task_regenerate_video(asset_id: int) -> None:
         db.close()
 
 
-def task_render_script_video(asset_id: int) -> None:
-    """source_type in (script, news_short): render asset.script_text into a
-    video using the style in asset.style (see app/styles.py for the preset
-    list).
+def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
+    """Return `(handle, channel_title)` for the owner's primary connected YouTube channel."""
+    from sqlalchemy import select
 
-    TODO implementation:
-      1. Look up the style's render template/config.
-      2. Split the script into scenes/beats.
-      3. Generate narration (TTS) per beat.
-      4. Generate or select matching visuals per beat (stock, AI image, or
-         kinetic-typography-only depending on style).
-      5. Assemble, mux, export into the local workspace folder.
-    """
+    ch = (
+        db.execute(
+            select(YouTubeChannel)
+            .where(YouTubeChannel.owner_id == owner_id)
+            .order_by(YouTubeChannel.id.asc())
+        )
+        .scalars()
+        .first()
+    )
+    if ch is None:
+        return "@njtechstudio", "NJ Tech Studio"
+    title = (ch.channel_title or "NJ Tech Studio").strip()
+    handle = (ch.handle or "").strip()
+    if not handle:
+        clean = "".join(c for c in title.lower() if c.isalnum()) or "creatorstudio"
+        handle = f"@{clean}"
+    return handle, title
+
+
+def task_render_script_video(asset_id: int) -> None:
+    """Render a Shorts ContentAsset into a voiced, animated 9:16 MP4 via HyperFrames + edge-tts + FFmpeg."""
+    from app.config import get_settings
+    from app.studio_engine import StudioRenderError, render_short_video
+
     db = SessionLocal()
     try:
         with track_job(db, task_name="render_script_video", related_kind="content_asset", related_id=asset_id) as job:
             asset = _load_asset(db, asset_id)
             if asset is None:
+                job.status = "failed"
                 job.error = "asset not found"
                 return
+            if asset.kind != "short":
+                asset.status = "failed"
+                asset.error = "Only Shorts (9:16) are supported for script-to-video right now."
+                job.status = "failed"
+                job.error = asset.error
+                db.commit()
+                return
+            if not (asset.script_text or "").strip():
+                asset.status = "failed"
+                asset.error = "Cannot render: script text is empty."
+                job.status = "failed"
+                job.error = asset.error
+                db.commit()
+                return
+
             asset.status = "processing"
+            asset.error = ""
             db.commit()
 
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = f"Script-to-video rendering ('{asset.style}' style) not implemented yet."
-            job.status = "needs_implementation"
+            handle, name = _channel_branding(db, asset.owner_id)
+            try:
+                result = render_short_video(
+                    asset,
+                    workspace_dir=get_settings().workspace_path,
+                    channel_handle=handle,
+                    channel_name=name,
+                )
+            except (StudioRenderError, Exception) as exc:
+                asset.status = "failed"
+                asset.error = str(exc)[:500]
+                job.status = "failed"
+                job.error = asset.error
+                db.commit()
+                return
+
+            asset.output_path = result["output_path"]
+            asset.status = "done"
+            asset.error = ""
+            try:
+                from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
+
+                if not asset.thumbnail_path:
+                    asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=name)
+                if not (asset.youtube_description or "").strip() or not (asset.youtube_tags or "").strip():
+                    primary_ch = (
+                        db.query(YouTubeChannel)
+                        .filter_by(owner_id=asset.owner_id)
+                        .order_by(YouTubeChannel.id.asc())
+                        .first()
+                    )
+                    meta = generate_youtube_metadata(asset, primary_ch)
+                    if not (asset.youtube_description or "").strip():
+                        asset.youtube_description = meta["description"]
+                    if not (asset.youtube_tags or "").strip():
+                        asset.youtube_tags = meta["tags"]
+            except Exception:
+                logger.warning("post_render_thumbnail_or_meta_failed", extra={"asset_id": asset_id}, exc_info=True)
             db.commit()
+            logger.info(
+                "script_video_rendered",
+                extra={"asset_id": asset_id, "output_path": asset.output_path, "voice": result["voice_used"]},
+            )
     finally:
         db.close()
 
@@ -272,66 +374,93 @@ def task_process_facecam_recording(asset_id: int) -> None:
         db.close()
 
 
-def task_check_copyright(asset_id: int) -> None:
-    """Run a copyright/Content-ID-style check against a rendered asset before
-    it's presented as safe to publish.
+_RISKY_COPYRIGHT_TERMS = (
+    "full movie",
+    "leaked song",
+    "reupload",
+    "pirated",
+    "copyrighted music",
+    "official audio",
+    "free download mp3",
+)
 
-    TODO implementation:
-      1. Audio fingerprinting (e.g. chromaprint/acoustid) against a reference
-         set, or call a third-party content-ID API if one is budgeted for.
-      2. Visual fingerprinting for any reused footage.
-      3. Record a clear/flagged verdict with details on what matched.
-    This is advisory, not legal advice — a 'clear' result doesn't guarantee no
-    future claim; say that in the UI wherever a result is shown.
+
+def task_check_copyright(asset_id: int) -> None:
+    """Run a local advisory pre-upload readiness & copyright risk check on a ContentAsset.
+
+    Marks the asset 'clear' (greenflag) when basic metadata/safety checks pass, or
+    'flagged' with clear reasons if risky terms or missing essentials are detected.
+    Note: this is advisory only — YouTube runs final Content ID verification on upload.
     """
+    from pathlib import Path
+
     db = SessionLocal()
     try:
         with track_job(db, task_name="check_copyright", related_kind="content_asset", related_id=asset_id) as job:
             asset = _load_asset(db, asset_id)
             if asset is None:
+                job.status = "failed"
                 job.error = "asset not found"
                 return
             check = asset.copyright_check
             if check is None:
                 check = CopyrightCheck(asset_id=asset.id)
                 db.add(check)
-            check.status = "needs_implementation"
-            check.details = "Copyright/content-ID checking not implemented yet."
+
+            issues: list[str] = []
+            text_blob = f"{asset.title} {asset.script_text} {asset.source_url}".lower()
+            matched_terms = [t for t in _RISKY_COPYRIGHT_TERMS if t in text_blob]
+            if matched_terms:
+                issues.append(f"Risky keyword(s) found: {', '.join(matched_terms)}.")
+            if not (asset.title or "").strip():
+                issues.append("Title is empty.")
+            if not asset.output_path:
+                issues.append("No rendered video file yet. Record in Facecam or render the video before scheduling.")
+            else:
+                media = Path(asset.output_path)
+                if not media.exists() or media.stat().st_size == 0:
+                    issues.append("Video file is missing or empty on disk.")
+
             check.checked_at = _utcnow()
-            job.status = "needs_implementation"
+            if issues:
+                check.status = "flagged"
+                check.details = " ".join(issues) + " (Advisory check — fix before scheduling.)"
+            else:
+                check.status = "clear"
+                check.details = "Greenflag: video file verified on disk and ready to schedule. (Advisory only — YouTube performs final Content ID check on upload.)"
             db.commit()
     finally:
         db.close()
 
 
-def task_research_daily_news(owner_id: int) -> None:
-    """Find today's tech/AI news worth a short (leaks, launches, model/API
-    updates) and save them as NewsIdea rows for review on /sources. Shorts-only
-    section — this never produces long-form ideas.
+def _merge_if_duplicate_channel(db, channel: YouTubeChannel, info: dict, sections: list[dict] | None) -> YouTubeChannel:
+    """If a pending row resolves to an existing channel_id, merge tokens onto the existing row."""
+    real_id = str(info.get("id") or "")
+    if not real_id or real_id == channel.channel_id:
+        apply_channel_profile_info(channel, info, sections=sections)
+        db.commit()
+        return channel
 
-    TODO implementation:
-      1. Pull candidates from a few sources: Google News RSS/API for
-         "AI OR technology", Hacker News front page, a couple of trusted tech
-         X/Twitter or subreddit feeds.
-      2. De-dupe against existing NewsIdea rows (by source_url).
-      3. Have an LLM read each candidate and write a 2-3 sentence summary +
-         pick a category (tech | ai | leak | update), and skip anything too
-         thin to make a 30-60s short out of.
-      4. Save the survivors as NewsIdea(status="new").
-      This can run on a schedule (Celery beat) once it's implemented, same as
-      the "daily research" idea already noted for the main YouTube automation
-      project.
-    """
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="research_daily_news", related_kind="news_research", related_id=owner_id) as job:
-            # TODO: implement the research + summarization described above,
-            # scoped to this owner_id (or shared across all users if you'd
-            # rather run it once globally — decide when you implement this).
-            _ = NewsIdea  # keeps the import used until rows are actually written here
-            job.status = "needs_implementation"
-    finally:
-        db.close()
+    existing = (
+        db.query(YouTubeChannel)
+        .filter(YouTubeChannel.channel_id == real_id, YouTubeChannel.id != channel.id)
+        .one_or_none()
+    )
+    if existing is not None:
+        existing.access_token_enc = channel.access_token_enc or existing.access_token_enc
+        if channel.refresh_token_enc:
+            existing.refresh_token_enc = channel.refresh_token_enc
+        existing.token_expiry = channel.token_expiry or existing.token_expiry
+        apply_channel_profile_info(existing, info, sections=sections)
+        db.delete(channel)
+        db.commit()
+        db.refresh(existing)
+        logger.info("merged_duplicate_pending_channel", extra={"removed_id": channel.id, "kept_id": existing.id})
+        return existing
+
+    apply_channel_profile_info(channel, info, sections=sections)
+    db.commit()
+    return channel
 
 
 def task_sync_youtube_channel(channel_db_id: int) -> None:
@@ -374,10 +503,8 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                 job.error = "YouTube returned no channel for these credentials."
                 return
 
-            channel.channel_id = info["id"]
-            channel.channel_title = info.get("snippet", {}).get("title", channel.channel_title)
-            channel.thumbnail_url = extract_channel_thumbnail(info) or channel.thumbnail_url
-            db.commit()
+            sections = svc.fetch_channel_sections()
+            channel = _merge_if_duplicate_channel(db, channel, info, sections)
 
             uploads_playlist = info.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
             if uploads_playlist:
@@ -400,7 +527,9 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                     video.duration_seconds = parse_duration(content.get("duration", ""))
                     video.view_count = int(stats.get("viewCount", 0))
                     video.like_count = int(stats.get("likeCount", 0))
-                    video.comment_count = int(stats.get("commentCount", 0))
+                    old_comment_count = video.comment_count or 0
+                    new_comment_count = int(stats.get("commentCount", 0))
+                    video.comment_count = new_comment_count
                     video.synced_at = _utcnow()
                     if not video.content_tag:
                         # Never overwrites a tag the user set by hand on /channel.
@@ -421,20 +550,25 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                     snapshot.comment_count = video.comment_count
                     snapshot.captured_at = _utcnow()
 
-                    for c in svc.fetch_top_comments(video.video_id):
-                        comment = (
-                            db.query(VideoComment)
-                            .filter_by(video_id=video.id, comment_id=c["id"])
-                            .one_or_none()
-                        )
-                        if comment is None:
-                            comment = VideoComment(video_id=video.id, comment_id=c["id"])
-                            db.add(comment)
-                        comment.author = c["author"]
-                        comment.text = c["text"]
-                        comment.like_count = c["like_count"]
-                        comment.published_at = _parse_rfc3339(c["published_at"])
-                        comment.synced_at = _utcnow()
+                    has_local_comments = (
+                        db.query(VideoComment.id).filter_by(video_id=video.id).first() is not None
+                    )
+                    # PERF: only call commentThreads.list when count changed or never synced locally.
+                    if new_comment_count > 0 and (old_comment_count != new_comment_count or not has_local_comments):
+                        for c in svc.fetch_top_comments(video.video_id):
+                            comment = (
+                                db.query(VideoComment)
+                                .filter_by(video_id=video.id, comment_id=c["id"])
+                                .one_or_none()
+                            )
+                            if comment is None:
+                                comment = VideoComment(video_id=video.id, comment_id=c["id"])
+                                db.add(comment)
+                            comment.author = c["author"]
+                            comment.text = c["text"]
+                            comment.like_count = c["like_count"]
+                            comment.published_at = _parse_rfc3339(c["published_at"])
+                            comment.synced_at = _utcnow()
             channel.last_synced_at = _utcnow()
             db.commit()
     finally:
@@ -454,12 +588,75 @@ def task_refresh_channel_profile(channel_db_id: int) -> None:
         if not info:
             logger.warning("youtube_channel_profile_empty", extra={"channel_db_id": channel_db_id})
             return
-        channel.channel_id = info["id"]
-        channel.channel_title = info.get("snippet", {}).get("title", channel.channel_title)
-        channel.thumbnail_url = extract_channel_thumbnail(info) or channel.thumbnail_url
-        db.commit()
+        sections = svc.fetch_channel_sections()
+        _merge_if_duplicate_channel(db, channel, info, sections)
     except Exception:
         logger.warning("youtube_channel_profile_refresh_failed", extra={"channel_db_id": channel_db_id}, exc_info=True)
+    finally:
+        db.close()
+
+
+def task_refresh_channel_banner(channel_db_id: int, forced_theme: str = "") -> None:
+    """Generate a fresh 2560x1440 rotated banner PNG and push it live to YouTube."""
+    if not _mark_banner_started(channel_db_id):
+        logger.info("banner_refresh_skipped_already_running", extra={"channel_db_id": channel_db_id})
+        return
+    db = SessionLocal()
+    try:
+        with track_job(
+            db,
+            task_name="refresh_channel_banner",
+            related_kind="youtube_channel",
+            related_id=channel_db_id,
+        ) as job:
+            channel = db.get(YouTubeChannel, channel_db_id)
+            if channel is None:
+                job.status = "failed"
+                job.error = "channel not found"
+                return
+
+            theme_key, next_idx = pick_next_theme(channel.banner_theme_index, forced_theme=forced_theme)
+            tagline = (channel.banner_tagline or "").strip()
+            if not tagline:
+                kit = generate_full_brand_kit(channel, style=theme_key)
+                tagline = kit["tagline"]
+
+            png_path = render_channel_banner_png(
+                title=channel.channel_title,
+                tagline=tagline,
+                handle=channel.handle or "",
+                theme_key=theme_key,
+            )
+
+            svc = YouTubeService(channel, db)
+            try:
+                banner_url = svc.upload_channel_banner(png_path, "image/png")
+                svc.update_channel_branding(banner_url=banner_url)
+            except YouTubePermissionError as exc:
+                job.status = "failed"
+                job.error = str(exc)
+                return
+
+            channel.banner_url = banner_url
+            channel.banner_theme_index = next_idx
+            channel.banner_last_updated_at = _utcnow()
+            db.commit()
+            logger.info(
+                "banner_refresh_completed",
+                extra={"channel_db_id": channel_db_id, "theme": theme_key, "file": str(png_path)},
+            )
+    finally:
+        db.close()
+        _mark_banner_finished(channel_db_id)
+
+
+def task_advisor_review(owner_id: int) -> None:
+    """Run the Studio Advisor Agent and save a fresh one-paragraph Dashboard brief."""
+    db = SessionLocal()
+    try:
+        with track_job(db, task_name="advisor_review", related_kind="advisor", related_id=owner_id):
+            brief = generate_and_save_advisor_brief(db, owner_id)
+            logger.info("advisor_brief_generated", extra={"owner_id": owner_id, "source": brief.source})
     finally:
         db.close()
 

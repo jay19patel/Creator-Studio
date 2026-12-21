@@ -34,5 +34,5 @@ def create_regenerate(payload: RegenerateCreate, user: User = Depends(get_curren
     db.add(asset)
     db.commit()
     db.refresh(asset)
-    enqueue(task_regenerate_video, asset.id)
+    enqueue(task_regenerate_video, asset.id, heavy=True)
     return {"asset": asset_to_dict(asset)}

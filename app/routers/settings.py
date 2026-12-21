@@ -15,6 +15,7 @@ from app.config import Settings, get_settings, update_user_settings
 from app.db_backup import (
     MAX_IMPORT_BYTES,
     DatabaseBackupError,
+    DatabaseBusyError,
     cleanup_temp_export,
     export_database_to_temp,
     get_database_info,
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
 ALLOWED_SYNC_INTERVALS = (0, 5, 15, 60)
+ALLOWED_ADVISOR_INTERVALS = (0, 60, 360, 1440)
 
 
 class SettingsUpdate(BaseModel):
@@ -40,6 +42,7 @@ class SettingsUpdate(BaseModel):
     workspace_dir: str | None = None
     setup_dismissed: bool | None = None
     sync_interval_minutes: int | None = None
+    advisor_interval_minutes: int | None = None
 
 
 def _settings_view(s: Settings) -> dict:
@@ -63,6 +66,8 @@ def _settings_view(s: Settings) -> dict:
         "setup_dismissed": s.setup_dismissed,
         "sync_interval_minutes": s.sync_interval_minutes,
         "sync_interval_options": list(ALLOWED_SYNC_INTERVALS),
+        "advisor_interval_minutes": s.advisor_interval_minutes,
+        "advisor_interval_options": list(ALLOWED_ADVISOR_INTERVALS),
     }
 
 
@@ -106,6 +111,14 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
                 detail=f"Auto-sync interval must be one of: {', '.join(str(x) for x in ALLOWED_SYNC_INTERVALS)} minutes.",
             )
         updates["sync_interval_minutes"] = payload.sync_interval_minutes
+
+    if payload.advisor_interval_minutes is not None:
+        if payload.advisor_interval_minutes not in ALLOWED_ADVISOR_INTERVALS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Advisor interval must be one of: {', '.join(str(x) for x in ALLOWED_ADVISOR_INTERVALS)} minutes.",
+            )
+        updates["advisor_interval_minutes"] = payload.advisor_interval_minutes
 
     updated = update_user_settings(updates)
     return _settings_view(updated)
@@ -151,6 +164,8 @@ def database_info(user: User = Depends(get_current_user)):
     """Return local SQLite database file details and row counts."""
     try:
         return get_database_info()
+    except DatabaseBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DatabaseBackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -160,6 +175,8 @@ def export_database(user: User = Depends(get_current_user)):
     """Download a consistent snapshot backup of the local SQLite database."""
     try:
         temp_path, filename = export_database_to_temp()
+    except DatabaseBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DatabaseBackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return FileResponse(
@@ -192,6 +209,8 @@ async def import_database(file: UploadFile = File(...), user: User = Depends(get
 
         _PROFILE_REFRESH_ATTEMPTED.clear()
         return result
+    except DatabaseBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DatabaseBackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:

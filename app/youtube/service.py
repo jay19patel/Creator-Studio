@@ -25,12 +25,18 @@ What the API gives us, and the one thing it doesn't:
 from __future__ import annotations
 
 import datetime as dt
+import json
+import logging
+import random
 import re
+import time
+from pathlib import Path
 
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
 from sqlalchemy.orm import Session
 
 from app.auth.crypto import decrypt, encrypt
@@ -38,10 +44,15 @@ from app.config import get_settings
 from app.models import YouTubeChannel
 
 CHANNEL_SCOPES = [
+    "https://www.googleapis.com/auth/youtube",
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
+
+
+class YouTubePermissionError(Exception):
+    """Raised when the stored Google OAuth grant lacks edit permission for YouTube."""
 
 
 YOUTUBE_STUDIO_BASE_URL = "https://studio.youtube.com/"
@@ -67,6 +78,124 @@ def build_youtube_studio_url(channel_id: str) -> str:
     return f"https://studio.youtube.com/channel/{cleaned_id}"
 
 
+def normalize_video_item(item: dict) -> dict:
+    """Normalize a YouTube videos().list item for Trending & Search views."""
+    video_id = str(item.get("id") or "")
+    snippet = item.get("snippet", {})
+    stats = item.get("statistics", {})
+    content = item.get("contentDetails", {})
+    thumbs = snippet.get("thumbnails", {})
+    thumb_url = ""
+    for size in ("medium", "high", "default"):
+        entry = thumbs.get(size)
+        if isinstance(entry, dict) and entry.get("url"):
+            thumb_url = str(entry["url"])
+            break
+    duration_seconds = parse_duration(content.get("duration", ""))
+    return {
+        "video_id": video_id,
+        "title": snippet.get("title", ""),
+        "description": (snippet.get("description") or "")[:400],
+        "channel_title": snippet.get("channelTitle", ""),
+        "thumbnail_url": thumb_url,
+        "published_at": snippet.get("publishedAt", ""),
+        "duration_seconds": duration_seconds,
+        "is_short": 0 < duration_seconds <= 60,
+        "view_count": int(stats.get("viewCount", 0) or 0),
+        "like_count": int(stats.get("likeCount", 0) or 0),
+        "comment_count": int(stats.get("commentCount", 0) or 0),
+        "tags": list(snippet.get("tags") or [])[:8],
+        "watch_url": f"https://www.youtube.com/watch?v={video_id}" if video_id else "",
+    }
+
+
+def normalize_banner_url(url: str) -> str:
+    """Ensure a YouTube brandingSettings banner URL uses HTTPS and renders cleanly."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("//"):
+        cleaned = f"https:{cleaned}"
+    elif cleaned.startswith("http://"):
+        cleaned = "https://" + cleaned[len("http://"):]
+    # YouTube returns yt3/lh3 bannerExternalUrl without a size suffix; adding w2120 serves a crisp banner.
+    if ("googleusercontent.com/" in cleaned or "yt3.ggpht.com/" in cleaned) and "=w" not in cleaned and "=s" not in cleaned:
+        cleaned = f"{cleaned}=w2120-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj"
+    return cleaned
+
+
+def apply_channel_profile_info(
+    channel: YouTubeChannel,
+    info: dict,
+    sections: list[dict] | None = None,
+) -> None:
+    """Copy YouTube channels().list + channelSections().list fields onto a YouTubeChannel row."""
+    snippet = info.get("snippet", {})
+    branding_channel = info.get("brandingSettings", {}).get("channel", {})
+    branding_image = info.get("brandingSettings", {}).get("image", {})
+    stats = info.get("statistics", {})
+
+    if info.get("id"):
+        channel.channel_id = str(info["id"])
+    channel.channel_title = snippet.get("title") or branding_channel.get("title") or channel.channel_title
+    channel.thumbnail_url = extract_channel_thumbnail(info) or channel.thumbnail_url
+    channel.handle = snippet.get("customUrl") or channel.handle
+    channel.description = branding_channel.get("description", snippet.get("description", channel.description))
+    channel.keywords = branding_channel.get("keywords", channel.keywords)
+    raw_banner = branding_image.get("bannerExternalUrl") or branding_image.get("bannerImageUrl") or ""
+    if raw_banner:
+        channel.banner_url = normalize_banner_url(raw_banner)
+    channel.default_language = branding_channel.get("defaultLanguage", snippet.get("defaultLanguage", channel.default_language))
+    channel.country = branding_channel.get("country", snippet.get("country", channel.country))
+    channel.subscriber_count = int(stats.get("subscriberCount", channel.subscriber_count) or 0)
+    channel.channel_view_count = int(stats.get("viewCount", channel.channel_view_count) or 0)
+    channel.channel_video_count = int(stats.get("videoCount", channel.channel_video_count) or 0)
+    if sections is not None:
+        normalized_sections = [
+            {
+                "id": str(s.get("id") or ""),
+                "type": str(s.get("snippet", {}).get("type") or ""),
+                "title": str(s.get("snippet", {}).get("title") or ""),
+                "position": int(s.get("snippet", {}).get("position") or 0),
+                "playlists": list(s.get("contentDetails", {}).get("playlists") or []),
+                "channels": list(s.get("contentDetails", {}).get("channels") or []),
+            }
+            for s in sections
+        ]
+        normalized_sections.sort(key=lambda r: r["position"])
+        channel.sections_json = json.dumps(normalized_sections)
+    channel.profile_synced_at = dt.datetime.now(dt.timezone.utc)
+
+
+def _is_insufficient_scope(exc: HttpError) -> bool:
+    if exc.resp.status != 403:
+        return False
+    body = (exc.content or b"").decode("utf-8", errors="ignore").lower()
+    return any(
+        marker in body
+        for marker in (
+            "insufficientpermissions",
+            "insufficient authentication scopes",
+            "access_token_scope_insufficient",
+            "request had insufficient authentication",
+        )
+    )
+
+
+def _extract_http_error_message(exc: HttpError) -> str:
+    raw = (exc.content or b"").decode("utf-8", errors="ignore")
+    try:
+        data = json.loads(raw)
+        err = data.get("error", {})
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "").strip()
+            if msg:
+                return msg
+    except ValueError:
+        pass
+    return str(exc)
+
+
 def _credentials_for(channel: YouTubeChannel) -> Credentials:
     s = get_settings()
     return Credentials(
@@ -77,6 +206,27 @@ def _credentials_for(channel: YouTubeChannel) -> Credentials:
         client_secret=s.google_client_secret,
         scopes=CHANNEL_SCOPES,
     )
+
+
+logger = logging.getLogger(__name__)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _execute_with_retry(request, *, attempts: int = 3):
+    """Execute a googleapiclient request with exponential backoff on transient HTTP errors."""
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return request.execute()
+        except HttpError as exc:
+            status = getattr(exc.resp, "status", None)
+            if status not in _RETRYABLE_STATUS_CODES or idx + 1 >= attempts:
+                raise
+            last_exc = exc
+            delay = min(8.0, (0.6 * (2 ** idx)) + random.uniform(0.0, 0.3))
+            logger.warning("youtube_api_retry", extra={"status": status, "attempt": idx + 1, "delay_s": round(delay, 2)})
+            time.sleep(delay)
+    raise last_exc or RuntimeError("YouTube API request failed after retries.")
 
 
 def parse_duration(iso_duration: str) -> int:
@@ -102,29 +252,235 @@ class YouTubeService:
         self._client = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
     def fetch_my_channel(self) -> dict:
-        """channels().list(mine=True) for the authenticated channel's id,
-        title, and its uploads-playlist id (needed to list videos)."""
-        resp = (
-            self._client.channels()
-            .list(part="snippet,statistics,contentDetails", mine=True)
-            .execute()
+        """Fetch the authenticated channel's snippet, brandingSettings, stats, and uploads id."""
+        resp = _execute_with_retry(
+            self._client.channels().list(part="snippet,brandingSettings,statistics,contentDetails", mine=True)
         )
         items = resp.get("items", [])
         return items[0] if items else {}
+
+    def fetch_channel_sections(self) -> list[dict]:
+        """Fetch homepage shelf sections configured on the authenticated channel."""
+        try:
+            resp = _execute_with_retry(
+                self._client.channelSections().list(part="snippet,contentDetails", mine=True)
+            )
+            return list(resp.get("items", []))
+        except HttpError as exc:
+            if exc.resp.status in (403, 404):
+                return []
+            raise
+
+    def fetch_trending_videos(
+        self,
+        region_code: str = "IN",
+        max_results: int = 24,
+        video_category_id: str = "",
+    ) -> list[dict]:
+        """Fetch most-popular trending videos for a region from YouTube Data API."""
+        kwargs: dict = {
+            "part": "snippet,statistics,contentDetails",
+            "chart": "mostPopular",
+            "maxResults": max(1, min(int(max_results), 50)),
+        }
+        if region_code and region_code.upper() != "GLOBAL":
+            kwargs["regionCode"] = region_code.upper()
+        if video_category_id:
+            kwargs["videoCategoryId"] = video_category_id
+        resp = _execute_with_retry(self._client.videos().list(**kwargs))
+        return [normalize_video_item(item) for item in resp.get("items", [])]
+
+    def search_videos(
+        self,
+        query: str,
+        order: str = "viewCount",
+        video_duration: str = "any",
+        region_code: str = "IN",
+        max_results: int = 24,
+    ) -> list[dict]:
+        """Search YouTube videos and enrich with statistics & duration."""
+        search_kwargs: dict = {
+            "part": "id",
+            "q": query,
+            "type": "video",
+            "order": order if order in ("viewCount", "relevance", "date", "rating") else "viewCount",
+            "maxResults": max(1, min(int(max_results), 50)),
+        }
+        if video_duration in ("short", "medium", "long"):
+            search_kwargs["videoDuration"] = video_duration
+        if region_code and region_code.upper() != "GLOBAL":
+            search_kwargs["regionCode"] = region_code.upper()
+        search_resp = _execute_with_retry(self._client.search().list(**search_kwargs))
+        video_ids = [
+            item["id"]["videoId"]
+            for item in search_resp.get("items", [])
+            if item.get("id", {}).get("videoId")
+        ]
+        if not video_ids:
+            return []
+        return [normalize_video_item(item) for item in self.fetch_video_stats(video_ids)]
+
+    def upload_channel_banner(self, file_path: Path, mime_type: str) -> str:
+        """Upload a channel banner image and return the YouTube-hosted banner URL."""
+        media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=False)
+        try:
+            resp = self._client.channelBanners().insert(body={}, media_body=media).execute()
+        except HttpError as exc:
+            if _is_insufficient_scope(exc):
+                raise YouTubePermissionError(
+                    "Missing YouTube edit permission. Reconnect your channel once to grant edit access."
+                ) from exc
+            raise RuntimeError(_extract_http_error_message(exc)) from exc
+        url = str(resp.get("url") or "")
+        if not url:
+            raise RuntimeError("YouTube did not return a banner URL after upload.")
+        return url
+
+    def upload_video(
+        self,
+        file_path: Path,
+        *,
+        title: str,
+        description: str = "",
+        tags: list[str] | None = None,
+        privacy_status: str = "private",
+        publish_at: dt.datetime | None = None,
+        thumbnail_path: Path | None = None,
+    ) -> str:
+        """Upload a video to YouTube via videos().insert, optionally scheduled via publishAt."""
+        privacy = privacy_status if privacy_status in ("private", "unlisted", "public") else "private"
+        clean_tags = [t.strip() for t in (tags or []) if t.strip()][:20]
+        status_body: dict = {
+            "privacyStatus": privacy,
+            "selfDeclaredMadeForKids": False,
+        }
+        if publish_at is not None:
+            # YouTube requires privacyStatus='private' when scheduling publishAt.
+            utc_dt = publish_at.astimezone(dt.timezone.utc)
+            status_body["privacyStatus"] = "private"
+            status_body["publishAt"] = utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        body: dict = {
+            "snippet": {
+                "title": (title or "Creator Studio Video").strip()[:100],
+                "description": (description or "").strip()[:5000],
+                "categoryId": "28",  # Science & Technology
+            },
+            "status": status_body,
+        }
+        if clean_tags:
+            body["snippet"]["tags"] = clean_tags
+
+        media = MediaFileUpload(str(file_path), mimetype="video/mp4", resumable=True, chunksize=4 * 1024 * 1024)
+        try:
+            request = self._client.videos().insert(part="snippet,status", body=body, media_body=media)
+            resp = None
+            while resp is None:
+                _status, resp = request.next_chunk()
+        except HttpError as exc:
+            if _is_insufficient_scope(exc):
+                raise YouTubePermissionError(
+                    "Missing YouTube upload permission. Reconnect your channel once in Settings."
+                ) from exc
+            raise RuntimeError(_extract_http_error_message(exc)) from exc
+
+        video_id = str((resp or {}).get("id") or "")
+        if not video_id:
+            raise RuntimeError("YouTube did not return a video ID after upload.")
+
+        if thumbnail_path and thumbnail_path.exists() and thumbnail_path.stat().st_size > 0:
+            try:
+                thumb_media = MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg", resumable=False)
+                self._client.thumbnails().set(videoId=video_id, media_body=thumb_media).execute()
+            except HttpError:
+                # Custom thumbnails require phone verification on some channels; keep the uploaded video ID.
+                logger.warning("youtube_thumbnail_attach_failed", extra={"video_id": video_id}, exc_info=True)
+        return video_id
+
+    def schedule_existing_video(self, video_id: str, publish_at: dt.datetime) -> None:
+        """Schedule an already-uploaded private YouTube video using videos().update(publishAt)."""
+        utc_dt = publish_at.astimezone(dt.timezone.utc)
+        try:
+            self._client.videos().update(
+                part="status",
+                body={
+                    "id": video_id,
+                    "status": {
+                        "privacyStatus": "private",
+                        "publishAt": utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "selfDeclaredMadeForKids": False,
+                    },
+                },
+            ).execute()
+        except HttpError as exc:
+            if _is_insufficient_scope(exc):
+                raise YouTubePermissionError(
+                    "Missing YouTube edit permission. Reconnect your channel once in Settings."
+                ) from exc
+            raise RuntimeError(_extract_http_error_message(exc)) from exc
+
+    def update_channel_branding(
+        self,
+        *,
+        description: str | None = None,
+        keywords: str | None = None,
+        title: str | None = None,
+        default_language: str | None = None,
+        country: str | None = None,
+        banner_url: str | None = None,
+    ) -> dict:
+        """Update channel brandingSettings on YouTube while preserving untouched fields."""
+        current = self.fetch_my_channel()
+        if not current:
+            raise RuntimeError("YouTube returned no channel for these credentials.")
+        branding = dict(current.get("brandingSettings") or {})
+        ch_settings = dict(branding.get("channel") or {})
+        img_settings = dict(branding.get("image") or {})
+
+        current_title = str(current.get("snippet", {}).get("title") or ch_settings.get("title") or "")
+        if description is not None:
+            ch_settings["description"] = description
+        if keywords is not None:
+            ch_settings["keywords"] = keywords
+        # Only include title if the user actually changed it; YouTube restricts unchanged/protected renames.
+        if title is not None and title.strip() and title.strip() != current_title.strip():
+            ch_settings["title"] = title.strip()
+        if default_language is not None:
+            ch_settings["defaultLanguage"] = default_language
+        if country is not None:
+            ch_settings["country"] = country.upper() if country else ""
+        if banner_url is not None:
+            img_settings["bannerExternalUrl"] = banner_url
+
+        branding["channel"] = ch_settings
+        if img_settings:
+            branding["image"] = img_settings
+
+        try:
+            resp = (
+                self._client.channels()
+                .update(part="brandingSettings", body={"id": current["id"], "brandingSettings": branding})
+                .execute()
+            )
+            return resp
+        except HttpError as exc:
+            if _is_insufficient_scope(exc):
+                raise YouTubePermissionError(
+                    "Missing YouTube edit permission. Reconnect your channel once to grant edit access."
+                ) from exc
+            raise RuntimeError(_extract_http_error_message(exc)) from exc
 
     def fetch_uploaded_video_ids(self, uploads_playlist_id: str, max_videos: int = 200) -> list[str]:
         ids: list[str] = []
         page_token = None
         while len(ids) < max_videos:
-            resp = (
-                self._client.playlistItems()
-                .list(
+            resp = _execute_with_retry(
+                self._client.playlistItems().list(
                     part="contentDetails",
                     playlistId=uploads_playlist_id,
                     maxResults=50,
                     pageToken=page_token,
                 )
-                .execute()
             )
             ids += [item["contentDetails"]["videoId"] for item in resp.get("items", [])]
             page_token = resp.get("nextPageToken")
@@ -137,10 +493,8 @@ class YouTubeService:
         out: list[dict] = []
         for i in range(0, len(video_ids), 50):
             batch = video_ids[i : i + 50]
-            resp = (
-                self._client.videos()
-                .list(part="snippet,statistics,contentDetails", id=",".join(batch))
-                .execute()
+            resp = _execute_with_retry(
+                self._client.videos().list(part="snippet,statistics,contentDetails", id=",".join(batch))
             )
             out += resp.get("items", [])
         return out
@@ -151,10 +505,10 @@ class YouTubeService:
         is a normal state, not a failure worth surfacing as job-failed.
         """
         try:
-            resp = (
-                self._client.commentThreads()
-                .list(part="snippet", videoId=video_id, order="relevance", maxResults=max_results, textFormat="plainText")
-                .execute()
+            resp = _execute_with_retry(
+                self._client.commentThreads().list(
+                    part="snippet", videoId=video_id, order="relevance", maxResults=max_results, textFormat="plainText"
+                )
             )
         except HttpError as exc:
             if exc.resp.status in (403, 404):

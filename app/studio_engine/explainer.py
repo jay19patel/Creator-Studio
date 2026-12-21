@@ -1,0 +1,288 @@
+"""Shorts HTML/GSAP explainer scene builder ported from Hello-Guys Creative Studio.
+
+Turns structured beats ({"say", "title", "visual": {"type", "lines"}, "mood"}) into a
+self-contained HyperFrames project (index.html + runtime.js + style.css + fonts + gsap.min.js)
+ready to render a crisp 1080x1920 30fps vertical Short.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+EXPLAINER_DIR = Path(__file__).resolve().parent / "explainer"
+SIZES: dict[str, tuple[int, int]] = {"short": (1080, 1920)}
+MOODS = ("base", "sky", "dark")
+THEMES = ("light", "dark")
+
+VISUALS: dict[str, tuple[str, str]] = {
+    "none": ("Headline only", "No visual: the headline fills the screen."),
+    "terminal": ("Terminal", "# window title (optional), then lines; $ prefix = typed command."),
+    "question": ("Question card", "line 1: the question; line 2 (optional): small label."),
+    "checklist": ("Checklist", "# title (optional); one item per line: ✓ good, ✕ bad, - neutral."),
+    "status": ("AI working + steps", "line 1: status; then steps; = badge at the end."),
+    "compare": ("Compare two sides", "line 1: Left | Right; then rows: left | right."),
+    "flow": ("Flow diagram", "2-4 boxes (one per line); ! failure note."),
+    "number": ("Big number", "line 1: number (! prefix = bad); line 2: label."),
+    "grid": ("Dot grid", "line 1: total | marked; line 2: label."),
+    "table": ("Table / key-value", "# title (optional); rows: key | value; * highlights."),
+    "messages": ("Notifications", "cards: title | sub | BADGE; ! prefix = alert."),
+    "comment": ("Comment CTA", "line 1: keyword viewers should comment."),
+    "words": ("Rotating words", "one short punchy line per line."),
+    "file": ("File card", "line 1: filename; following lines: short snippet."),
+    "menu": ("Dropdown / picker", "options: title | sub | new; * prefix = selected."),
+    "brand": ("Logo reveal", "line 1: channel name; line 2: tagline."),
+}
+
+
+def _cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.split("|")]
+
+
+def _lines(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.splitlines()
+    return [" ".join(str(item).split())[:140] for item in (raw or []) if str(item).strip()][:12]
+
+
+def _parse_int(raw: str) -> int | None:
+    cleaned = re.sub(r"[^\d.]", "", raw)
+    if not cleaned:
+        return None
+    try:
+        return int(float(cleaned))
+    except ValueError:
+        return None
+
+
+def _parse_simple_visual(vtype: str, title: str, lines: list[str]) -> dict[str, Any] | None:
+    base: dict[str, Any] = {"type": vtype}
+    if vtype == "question":
+        return base | {"text": lines[0], "label": lines[1] if len(lines) > 1 else ""} if lines else None
+    if vtype == "comment":
+        text = (lines[0] if lines else "").strip("\"'“”") or "INFO"
+        return base | {"text": text[:24]}
+    if vtype == "words":
+        return base | {"items": lines[:6]} if lines else None
+    if vtype == "file":
+        return base | {"title": (lines[0] if lines else title) or "notes.py", "lines": lines[1:7]}
+    if vtype == "brand":
+        return base | {"name": lines[0] if lines else "", "tagline": lines[1] if len(lines) > 1 else ""}
+    if vtype == "number":
+        if not lines or not re.search(r"\d", lines[0]):
+            return None
+        return base | {"value": lines[0].lstrip("! ").strip()[:12], "label": lines[1] if len(lines) > 1 else "", "bad": lines[0].startswith("!")}
+    if vtype == "grid":
+        if not lines:
+            return None
+        nums = [_parse_int(cell) for cell in _cells(lines[0])]
+        if len(nums) < 2 or not nums[0] or nums[1] is None:
+            return None
+        return base | {"total": min(1000, nums[0]), "marked": min(nums[0], nums[1]), "label": lines[1] if len(lines) > 1 else ""}
+    return None
+
+
+def _parse_list_visual(vtype: str, title: str, lines: list[str]) -> dict[str, Any] | None:
+    base: dict[str, Any] = {"type": vtype}
+    if vtype == "terminal":
+        rows = [{"cmd": ln.startswith("$"), "text": ln.lstrip("$ ").strip() if ln.startswith("$") else ln} for ln in lines[:8]]
+        return base | {"path": title or "~", "lines": rows} if rows else None
+    if vtype == "checklist":
+        items = []
+        for ln in lines[:6]:
+            mark, text = "ok", ln
+            if ln[:1] in "✓✔+":
+                text = ln[1:].strip()
+            elif ln[:1] in "✕✗×" or ln[:2].lower() == "x ":
+                mark, text = "bad", ln[1:].strip()
+            elif ln[:1] in "-•":
+                mark, text = "dot", ln[1:].strip()
+            if text:
+                items.append({"mark": mark, "text": text})
+        return base | {"title": title, "items": items} if items else None
+    if vtype == "status":
+        if not lines:
+            return None
+        done = next((ln[1:].strip() for ln in lines[1:] if ln.startswith("=")), "")
+        return base | {"text": lines[0], "items": [ln for ln in lines[1:] if not ln.startswith("=")][:5], "done": done}
+    if vtype == "compare":
+        if not lines:
+            return None
+        head = _cells(lines[0]) + ["", ""]
+        rows = [_cells(ln) + [""] for ln in lines[1:6]]
+        return base | {
+            "left": head[0] or "Before",
+            "right": head[1] or "After",
+            "left_items": [r[0] for r in rows if r[0]],
+            "right_items": [r[1] for r in rows if r[1]],
+        }
+    if vtype == "flow":
+        nodes = [ln for ln in lines if not ln.startswith("!")][:4]
+        fail = next((ln[1:].strip() for ln in lines if ln.startswith("!")), "")
+        return base | {"nodes": nodes, "fail": fail} if len(nodes) >= 2 else None
+    if vtype == "table":
+        rows = []
+        for ln in lines[:6]:
+            is_hit = ln.startswith("*")
+            key, *vals = _cells(ln.lstrip("* "))
+            rows.append({"k": key, "v": vals[0] if vals else "", "hit": is_hit})
+        return base | {"title": title, "rows": rows} if rows else None
+    if vtype == "messages":
+        items = []
+        for ln in lines[:4]:
+            is_alert = ln.startswith("!")
+            cols = _cells(ln.lstrip("! ")) + ["", ""]
+            items.append({"title": cols[0], "sub": cols[1], "badge": cols[2][:16], "alert": is_alert})
+        return base | {"items": items} if items else None
+    if vtype == "menu":
+        items = []
+        for ln in lines[:5]:
+            is_sel = ln.startswith("*")
+            cols = _cells(ln.lstrip("* ")) + ["", ""]
+            items.append({"title": cols[0], "sub": cols[1], "sel": is_sel, "isnew": cols[2].lower() == "new"})
+        return base | {"items": items} if items else None
+    return None
+
+
+def parse_visual(vtype: str, raw_lines: Any) -> dict[str, Any] | None:
+    """Parse plain text visual lines into the JSON shape expected by runtime.js."""
+    if vtype not in VISUALS or vtype == "none":
+        return None
+    lines = _lines(raw_lines)
+    title = ""
+    if lines and lines[0].startswith("# "):
+        title, lines = lines[0][2:].strip(), lines[1:]
+    parsed = _parse_simple_visual(vtype, title, lines)
+    if parsed is not None:
+        return parsed
+    return _parse_list_visual(vtype, title, lines)
+
+
+def item_texts(visual: dict[str, Any] | None) -> list[str]:
+    """Return ordered reveal labels inside a parsed visual for word-sync cue timing."""
+    if not visual:
+        return []
+    vtype = visual["type"]
+    if vtype == "terminal":
+        return [row["text"] for row in visual["lines"]]
+    if vtype in ("checklist", "messages"):
+        return [item.get("text") or item.get("title", "") for item in visual["items"]]
+    if vtype in ("status", "words"):
+        return list(visual["items"]) or [""]
+    if vtype == "compare":
+        return visual["left_items"] + visual["right_items"]
+    if vtype == "flow":
+        return visual["nodes"]
+    if vtype == "table":
+        return [row["k"] for row in visual["rows"]]
+    return [""]
+
+
+def _norm_word(word: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", word.lower()) if ch.isalnum() or unicodedata.category(ch).startswith("M")
+    )
+
+
+def cues(texts: list[str], words: list[list[Any]], t0: float, t1: float) -> list[float]:
+    """Align visual item reveal times to matching spoken words, falling back to even spacing."""
+    count = len(texts)
+    if count == 0:
+        return []
+    span = max(0.6, (t1 - t0) * 0.72)
+    even = [round(t0 + 0.15 + span * idx / max(1, count), 3) for idx in range(count)]
+    heard = [(_norm_word(str(w[0])), float(w[1])) for w in words if len(w) >= 2]
+    out: list[float] = []
+    pos = 0
+    last = t0
+    for idx, text in enumerate(texts):
+        keys = {_norm_word(tok) for tok in re.split(r"[\s|/,.:;]+", text or "") if len(_norm_word(tok)) >= 3}
+        hit = next(
+            (j for j in range(pos, len(heard)) if heard[j][0] and any(heard[j][0].startswith(k[:6]) for k in keys)),
+            None,
+        )
+        at = heard[hit][1] if hit is not None else even[idx]
+        if hit is not None:
+            pos = hit + 1
+        at = min(max(at, last + (0.25 if idx else 0.0)), max(t0, t1 - 0.3))
+        out.append(round(at, 3))
+        last = at
+    return out
+
+
+def video_scenes(
+    beats: list[dict[str, Any]],
+    visuals: list[dict[str, Any] | None],
+    timing: list[tuple[float, float, list[list[Any]]]],
+    topic: str,
+) -> list[dict[str, Any]]:
+    """Convert timed beats and parsed visuals into runtime.js scene objects."""
+    scenes: list[dict[str, Any]] = []
+    for beat, visual, (start, end, words) in zip(beats, visuals, timing, strict=True):
+        scenes.append(
+            {
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "kind": "beat",
+                "kicker": topic.lower()[:32],
+                "title": str(beat.get("title") or ""),
+                "mood": beat.get("mood") if beat.get("mood") in MOODS else "base",
+                "visual": visual,
+                "cues": cues(item_texts(visual), words, start + 0.35, end),
+            }
+        )
+    return scenes
+
+
+def write_project(
+    spec: dict[str, Any],
+    project_dir: Path,
+    gsap_path: Path,
+    staged_files: dict[str, Path] | None = None,
+) -> Path:
+    """Write a self-contained HyperFrames Short project into `project_dir`."""
+    assets_dir = project_dir / "assets"
+    (assets_dir / "fonts").mkdir(parents=True, exist_ok=True)
+    for font_file in (EXPLAINER_DIR / "fonts").glob("*.ttf"):
+        shutil.copyfile(font_file, assets_dir / "fonts" / font_file.name)
+    shutil.copyfile(EXPLAINER_DIR / "runtime.js", assets_dir / "runtime.js")
+    shutil.copyfile(EXPLAINER_DIR / "style.css", assets_dir / "style.css")
+    shutil.copyfile(gsap_path, assets_dir / "gsap.min.js")
+    for name, src in (staged_files or {}).items():
+        if src.exists():
+            shutil.copyfile(src, assets_dir / name)
+
+    width, height = SIZES["short"]
+    theme = spec.get("theme") if spec.get("theme") in THEMES else "light"
+    data_json = json.dumps({**spec, "format": "short", "theme": theme, "w": width, "h": height}, ensure_ascii=False).replace(
+        "</", "<\\/"
+    )
+    (project_dir / "index.html").write_text(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width={width}, height={height}" />
+<title>Creator Studio Short</title>
+<link rel="stylesheet" href="assets/style.css" />
+<style>html, body, #root {{ width: {width}px; height: {height}px; }}</style>
+<script src="assets/gsap.min.js"></script>
+</head>
+<body class="t-{theme} f-short">
+<div id="root" data-composition-id="root" data-start="0" data-duration="{spec['end']:.3f}" data-width="{width}" data-height="{height}" data-fps="30"></div>
+<script>window.PACK = {data_json};</script>
+<script src="assets/runtime.js"></script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    (project_dir / "hyperframes.json").write_text(
+        '{"$schema": "https://hyperframes.heygen.com/schema/hyperframes.json"}',
+        encoding="utf-8",
+    )
+    return project_dir

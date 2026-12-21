@@ -12,11 +12,18 @@ import threading
 
 from sqlalchemy import select
 
+from app.advisor_agent import get_latest_advisor_brief
 from app.config import get_settings
 from app.database import SessionLocal
 from app.date_filters import as_utc
-from app.models import YouTubeChannel
-from app.tasks import is_channel_sync_active, task_sync_youtube_channel
+from app.models import User, YouTubeChannel
+from app.tasks import (
+    is_banner_refresh_active,
+    is_channel_sync_active,
+    task_advisor_review,
+    task_refresh_channel_banner,
+    task_sync_youtube_channel,
+)
 from app.worker import enqueue
 
 logger = logging.getLogger(__name__)
@@ -43,6 +50,8 @@ def run_due_channel_syncs(now: dt.datetime | None = None) -> list[int]:
     try:
         channels = db.execute(select(YouTubeChannel)).scalars().all()
         for channel in channels:
+            if not channel.channel_id or channel.channel_id.startswith("pending-"):
+                continue
             has_token = bool(channel.access_token_enc or channel.refresh_token_enc)
             if not has_token or is_channel_sync_active(channel.id):
                 continue
@@ -63,12 +72,78 @@ def run_due_channel_syncs(now: dt.datetime | None = None) -> list[int]:
     return queued_ids
 
 
+def run_due_banner_refreshes(now: dt.datetime | None = None) -> list[int]:
+    """Enqueue banner refresh jobs for channels whose rotation interval has elapsed."""
+    s = get_settings()
+    if not (s.google_client_id and s.google_client_secret):
+        return []
+
+    ref = as_utc(now) or dt.datetime.now(dt.timezone.utc)
+    queued_ids: list[int] = []
+
+    db = SessionLocal()
+    try:
+        channels = db.execute(select(YouTubeChannel)).scalars().all()
+        for channel in channels:
+            days = int(getattr(channel, "banner_rotation_days", 0) or 0)
+            if days <= 0:
+                continue
+            has_token = bool(channel.access_token_enc or channel.refresh_token_enc)
+            if not has_token or is_banner_refresh_active(channel.id):
+                continue
+            last_banner = as_utc(channel.banner_last_updated_at)
+            if last_banner is not None and (ref - last_banner) < dt.timedelta(days=days):
+                continue
+            enqueue(task_refresh_channel_banner, channel.id)
+            queued_ids.append(channel.id)
+            logger.info(
+                "auto_banner_refresh_enqueued",
+                extra={"channel_db_id": channel.id, "rotation_days": days},
+            )
+    except Exception:
+        logger.warning("auto_banner_check_failed", exc_info=True)
+    finally:
+        db.close()
+
+    return queued_ids
+
+
+def run_due_advisor_briefs(now: dt.datetime | None = None) -> list[int]:
+    """Enqueue the Studio Advisor Agent when advisor_interval_minutes has elapsed."""
+    s = get_settings()
+    interval = int(getattr(s, "advisor_interval_minutes", 0) or 0)
+    if interval <= 0:
+        return []
+
+    ref = as_utc(now) or dt.datetime.now(dt.timezone.utc)
+    queued_ids: list[int] = []
+    db = SessionLocal()
+    try:
+        users = db.execute(select(User)).scalars().all()
+        for user in users:
+            latest = get_latest_advisor_brief(db, user.id)
+            last_dt = as_utc(latest.generated_at) if latest is not None else None
+            if last_dt is not None and (ref - last_dt) < dt.timedelta(minutes=interval):
+                continue
+            enqueue(task_advisor_review, user.id)
+            queued_ids.append(user.id)
+            logger.info("advisor_review_enqueued", extra={"owner_id": user.id, "interval_minutes": interval})
+    except Exception:
+        logger.warning("advisor_schedule_check_failed", exc_info=True)
+    finally:
+        db.close()
+
+    return queued_ids
+
+
 def _scheduler_loop() -> None:
     # Delay slightly on startup so app boot and health checks stay snappy.
     if _stop_event.wait(10):
         return
     while not _stop_event.is_set():
         run_due_channel_syncs()
+        run_due_banner_refreshes()
+        run_due_advisor_briefs()
         if _stop_event.wait(_CHECK_INTERVAL_SECONDS):
             return
 

@@ -66,6 +66,19 @@ class ContentAsset(Base):
     error: Mapped[str] = mapped_column(Text, default="")
 
     output_path: Mapped[str] = mapped_column(String(1000), default="")  # file inside the local workspace folder
+    thumbnail_path: Mapped[str] = mapped_column(String(1000), default="")
+    youtube_description: Mapped[str] = mapped_column(Text, default="")
+    youtube_tags: Mapped[str] = mapped_column(Text, default="")
+    youtube_visibility: Mapped[str] = mapped_column(String(24), default="private")
+    # private | unlisted | public
+
+    scheduled_for: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    upload_status: Mapped[str] = mapped_column(String(32), default="not_scheduled")
+    # not_scheduled | scheduled | uploaded | failed
+    schedule_mode: Mapped[str] = mapped_column(String(32), default="local")
+    # local | youtube
+    youtube_video_id: Mapped[str] = mapped_column(String(64), default="")
+    uploaded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
@@ -74,34 +87,6 @@ class ContentAsset(Base):
     copyright_check: Mapped["CopyrightCheck | None"] = relationship(
         back_populates="asset", uselist=False, cascade="all, delete-orphan"
     )
-
-
-class NewsIdea(Base):
-    """A content idea worth turning into a short — either found automatically
-    (task_research_daily_news, for source_kind='news') or added by hand.
-    Shorts-only by design: long-form isn't in scope for this section.
-    """
-
-    __tablename__ = "news_ideas"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-
-    title: Mapped[str] = mapped_column(String(255))
-    summary: Mapped[str] = mapped_column(Text, default="")
-    source_url: Mapped[str] = mapped_column(String(1000), default="")
-    category: Mapped[str] = mapped_column(String(32), default="tech")
-    # tech | ai | leak | update — only meaningful when source_kind == "news"
-
-    source_kind: Mapped[str] = mapped_column(String(32), default="news")
-    # news | youtube_trend | reference_video | own_idea — the 4 source types
-    # on the /sources page; news rows come from task_research_daily_news or a
-    # manual add, the other 3 are always added by hand
-
-    status: Mapped[str] = mapped_column(String(32), default="new")
-    # new | used
-
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
 class YouTubeChannel(Base):
@@ -119,6 +104,22 @@ class YouTubeChannel(Base):
     channel_id: Mapped[str] = mapped_column(String(64), unique=True)
     channel_title: Mapped[str] = mapped_column(String(255), default="")
     thumbnail_url: Mapped[str] = mapped_column(String(500), default="")
+    handle: Mapped[str] = mapped_column(String(100), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    keywords: Mapped[str] = mapped_column(Text, default="")
+    banner_url: Mapped[str] = mapped_column(String(1000), default="")
+    default_language: Mapped[str] = mapped_column(String(32), default="")
+    country: Mapped[str] = mapped_column(String(16), default="")
+    subscriber_count: Mapped[int] = mapped_column(default=0)
+    channel_view_count: Mapped[int] = mapped_column(default=0)
+    channel_video_count: Mapped[int] = mapped_column(default=0)
+    sections_json: Mapped[str] = mapped_column(Text, default="[]")
+    profile_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    banner_rotation_days: Mapped[int] = mapped_column(default=0)  # 0 = off, else 7 | 15 | 30 | 60 | 90
+    banner_theme_index: Mapped[int] = mapped_column(default=0)
+    banner_tagline: Mapped[str] = mapped_column(String(120), default="")
+    focus_topics: Mapped[str] = mapped_column(Text, default="")  # comma-separated; empty = auto from description/keywords/videos
+    banner_last_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     access_token_enc: Mapped[str] = mapped_column(Text, default="")
     refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
@@ -248,7 +249,7 @@ class BackgroundJob(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     task_name: Mapped[str] = mapped_column(String(100))
     related_kind: Mapped[str] = mapped_column(String(32), default="")
-    # content_asset | youtube_channel | news_research
+    # content_asset | youtube_channel | advisor
     related_id: Mapped[int | None] = mapped_column(nullable=True)
 
     status: Mapped[str] = mapped_column(String(32), default="running")
@@ -257,3 +258,15 @@ class BackgroundJob(Base):
 
     started_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AdvisorBrief(Base):
+    """One-paragraph studio review produced periodically by the Advisor Agent."""
+
+    __tablename__ = "advisor_briefs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    summary_text: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(32), default="smart_summary")  # ai | smart_summary
+    generated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

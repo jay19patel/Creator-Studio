@@ -1,0 +1,207 @@
+"""Convert a ContentAsset script into animated explainer beats for Shorts."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any
+
+from app.config import get_settings
+from app.llm import complete
+from app.studio_engine.explainer import MOODS, VISUALS
+
+logger = logging.getLogger(__name__)
+
+_DARK_STYLES = frozenset({"sci_fi", "trading_breakdown"})
+_NUMBER_RE = re.compile(r"(₹\s?[\d.,]+|\$\s?[\d.,]+|\b\d+(?:\.\d+)?%|\b\d+x\b|\b\d{2,}\b)", re.I)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
+_TRAILING_STOPWORDS = frozenset({"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "by", "with", "at", "from", "your", "this", "that"})
+
+
+def _smart_truncate(text: str, limit: int) -> str:
+    """Truncate text cleanly on a word boundary instead of chopping mid-word."""
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit].rsplit(" ", 1)[0].strip(" ,;:-")
+    return cut or cleaned[:limit].strip()
+
+
+def theme_for_style(style: str) -> str:
+    """Choose the Hello-Guys visual theme ('dark' or 'light') matching a script preset."""
+    return "dark" if (style or "").strip().lower() in _DARK_STYLES else "light"
+
+
+def _highlight_headline(text: str, max_words: int = 5) -> str:
+    words = [w.strip(".,!?;:\"'") for w in text.split() if w.strip(".,!?;:\"'")]
+    if not words:
+        return "*Watch* this"
+    clipped = words[:max_words]
+    while len(clipped) > 2 and clipped[-1].lower() in _TRAILING_STOPWORDS:
+        clipped.pop()
+    clipped[-1] = f"*{clipped[-1]}*"
+    return " ".join(clipped)
+
+
+def _extract_bullets(text: str, limit: int = 4) -> list[str]:
+    parts = [p.strip(" -•✓*1234567890.)") for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    return [_smart_truncate(p, 64) for p in parts[:limit] if p]
+
+
+def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, title: str) -> tuple[dict[str, Any], str]:
+    lower = chunk.lower()
+    if index == 0:
+        num_match = _NUMBER_RE.search(chunk)
+        if num_match:
+            return {"type": "number", "lines": [num_match.group(1).strip(), _smart_truncate(title, 44) or "Key stat"]}, "dark"
+        return {"type": "words", "lines": [_smart_truncate(w, 32) for w in _extract_bullets(chunk, 3)] or [_smart_truncate(title, 36)]}, "base"
+
+    if index == total - 1:
+        keyword = "CODE" if "python" in lower or "code" in lower or "bot" in lower else "GUIDE"
+        if "comment" in lower:
+            after = re.search(r"comment\s+['\"]?([A-Za-z0-9_]{2,16})", chunk, re.I)
+            if after:
+                keyword = after.group(1).upper()
+        return {"type": "comment", "lines": [keyword]}, "sky"
+
+    if "pip " in lower or "npm " in lower or "python " in lower or "error" in lower or "bug" in lower or "fix" in lower:
+        term_lines = ["# terminal"]
+        for line in _extract_bullets(chunk, 4):
+            prefix = "$ " if any(tok in line.lower() for tok in ("pip ", "python ", "npm ", "run ", "git ")) else ""
+            term_lines.append(f"{prefix}{line[:54]}")
+        return {"type": "terminal", "lines": term_lines}, "base"
+
+    if " vs " in lower or "instead of" in lower or "don't" in lower or "avoid" in lower:
+        bullets = _extract_bullets(chunk, 4)
+        rows = ["Mistake | Fix"]
+        for idx, item in enumerate(bullets[:3]):
+            rows.append(f"{item[:36]} | Better rule #{idx + 1}")
+        return {"type": "compare", "lines": rows}, "base"
+
+    num_match = _NUMBER_RE.search(chunk)
+    if num_match and style in ("trading_breakdown", "news_breakdown"):
+        return {"type": "number", "lines": [num_match.group(1).strip(), chunk[:48]]}, "dark"
+
+    bullets = _extract_bullets(chunk, 4)
+    if len(bullets) >= 2:
+        items = [f"✓ {b[:52]}" for b in bullets]
+        return {"type": "checklist", "lines": [f"# {style.replace('_', ' ').title() or 'Key points'}", *items]}, "base"
+
+    return {"type": "question", "lines": [_smart_truncate(chunk, 76), f"Step {index}"]}, "base"
+
+
+def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dict[str, Any]]:
+    raw_segments = [seg.strip() for seg in re.split(r"\n{2,}|\n(?=(?:hook|step|point|tip|cta|fix|problem)\b)", script_text, flags=re.I) if seg.strip()]
+    if len(raw_segments) == 1:
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
+        raw_segments = []
+        buf: list[str] = []
+        for sent in sentences:
+            buf.append(sent)
+            if len(" ".join(buf).split()) >= 16:
+                raw_segments.append(" ".join(buf))
+                buf = []
+        if buf:
+            raw_segments.append(" ".join(buf))
+
+    if len(raw_segments) > 6:
+        merged: list[str] = []
+        step = max(1, (len(raw_segments) + 4) // 5)
+        for idx in range(0, len(raw_segments), step):
+            merged.append(" ".join(raw_segments[idx : idx + step]))
+        raw_segments = merged[:6]
+
+    if not raw_segments:
+        raw_segments = [title or script_text[:120]]
+
+    if len(raw_segments) == 1:
+        raw_segments.append("Follow for more practical breakdowns and comment GUIDE to get the checklist.")
+
+    beats: list[dict[str, Any]] = []
+    total = len(raw_segments)
+    for idx, chunk in enumerate(raw_segments):
+        visual, mood = _pick_visual_for_chunk(chunk, style=style, index=idx, total=total, title=title)
+        headline = title if idx == 0 else chunk
+        beats.append(
+            {
+                "say": " ".join(chunk.split())[:360],
+                "title": _highlight_headline(headline, max_words=6),
+                "visual": visual,
+                "mood": mood,
+            }
+        )
+    return beats
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("LLM response did not contain a JSON object.")
+    data = json.loads(cleaned[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("LLM JSON must be an object.")
+    return data
+
+
+def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_beats, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_beats[:7]:
+        if not isinstance(item, dict):
+            continue
+        say = " ".join(str(item.get("say") or "").split())[:360]
+        title = " ".join(str(item.get("title") or "").split())[:80]
+        raw_vis = item.get("visual") if isinstance(item.get("visual"), dict) else {}
+        vtype = str(raw_vis.get("type") or "none").strip().lower()
+        lines = raw_vis.get("lines") if isinstance(raw_vis.get("lines"), list) else []
+        mood = str(item.get("mood") or "base").strip().lower()
+        if say:
+            cleaned.append(
+                {
+                    "say": say,
+                    "title": title or _highlight_headline(say),
+                    "visual": {
+                        "type": vtype if vtype in VISUALS else "none",
+                        "lines": [str(ln).strip()[:120] for ln in lines if str(ln).strip()][:8],
+                    },
+                    "mood": mood if mood in MOODS else "base",
+                }
+            )
+    return cleaned
+
+
+def build_short_beats(title: str, script_text: str, *, style: str = "explainer") -> tuple[str, list[dict[str, Any]]]:
+    """Build `(topic, beats)` for a 9:16 Short using the configured LLM or deterministic fallback."""
+    topic = " ".join((title or "Creator Short").split()[:3]).strip() or "short"
+    if get_settings().llm_model:
+        visual_guide = "\n".join(f"- {key}: {desc}" for key, (_, desc) in VISUALS.items() if key != "brand")
+        prompt = (
+            "Convert this short-video script into 4-6 punchy animated beats for a 9:16 YouTube Short.\n"
+            "Return ONLY valid JSON: "
+            '{"topic": "1-3 words", "beats": [{"say": "spoken line", "title": "max 6 words with *highlight*", '
+            '"visual": {"type": "...", "lines": ["..."]}, "mood": "base|sky|dark"}]}.\n'
+            "Rules:\n"
+            "- Keep the exact language of the script (English, Hindi, or Hinglish).\n"
+            "- First beat hooks immediately. Last beat uses visual type `comment`.\n"
+            "- Do NOT invent fake numbers.\n"
+            f"Available visual types:\n{visual_guide}\n\n"
+            f"Style: {style or 'explainer'}\nTitle: {title}\nScript:\n{script_text[:2000]}"
+        )
+        try:
+            raw = complete(prompt, max_tokens=900, timeout=45)
+            parsed = _extract_json_object(raw)
+            beats = _sanitize_beats(parsed.get("beats"))
+            if len(beats) >= 2:
+                llm_topic = " ".join(str(parsed.get("topic") or topic).split()[:3])
+                return llm_topic or topic, beats
+        except Exception:
+            logger.warning("llm_beat_plan_failed_using_heuristic", exc_info=True)
+
+    return topic, _build_beats_heuristic(title, script_text, style)
