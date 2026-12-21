@@ -1,0 +1,42 @@
+"""Logs every Celery task run to the BackgroundJob table so /jobs has
+something to show. See app/models.py::BackgroundJob for why this exists
+instead of relying on Celery/Redis alone.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from contextlib import contextmanager
+
+from app.models import BackgroundJob
+
+
+@contextmanager
+def track_job(db, *, task_name: str, related_kind: str = "", related_id: int | None = None):
+    """Wrap a task body with this. Set `job.status` inside the block (e.g. to
+    "needs_implementation") to record a specific outcome; leave it alone and a
+    clean exit is logged as "succeeded". A raised exception is always logged
+    as "failed" and re-raised.
+    """
+    job = BackgroundJob(
+        task_name=task_name,
+        related_kind=related_kind,
+        related_id=related_id,
+        status="running",
+        started_at=dt.datetime.now(dt.timezone.utc),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    try:
+        yield job
+    except Exception as exc:
+        job.status = "failed"
+        job.error = str(exc)[:2000]
+        raise
+    else:
+        if job.status == "running":
+            job.status = "succeeded"
+    finally:
+        job.finished_at = dt.datetime.now(dt.timezone.utc)
+        db.commit()

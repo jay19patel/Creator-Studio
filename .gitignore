@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+*.db
+.pytest_cache/
+.venv/
+media/
+dist/
+build/
+*.spec
+electron/node_modules/
+electron/dist/
