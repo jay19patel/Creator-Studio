@@ -17,17 +17,10 @@ router = APIRouter(prefix="/api", tags=["dashboard"])
 @router.get("/bootstrap")
 def bootstrap(user: User = Depends(get_current_user)):
     s = get_settings()
-    google_configured = bool(s.google_client_id and s.google_client_secret)
     return {
-        "user": {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "picture_url": user.picture_url,
-            "google_connected": bool(user.drive_access_token_enc),
-        },
-        "google_configured": google_configured,
-        "setup_needed": not google_configured and not s.setup_dismissed,
+        "user": {"id": user.id, "name": user.name},
+        "google_configured": bool(s.google_client_id and s.google_client_secret),
+        "setup_needed": not s.setup_dismissed,
         "setup_dismissed": s.setup_dismissed,
         "llm_model": s.llm_model,
         "base_url": s.base_url,
@@ -72,6 +65,12 @@ def dashboard_data(
     tag_breakdown = _tag_breakdown(all_videos)
     max_tag_views = max((r["avg_views"] for r in tag_breakdown), default=0)
     top_videos = sorted(all_videos, key=lambda v: v.view_count, reverse=True)[:4]
+    daily: dict[str, int] = {}
+    for v in all_videos:
+        for snap in v.snapshots:
+            day = snap.snapshot_date.isoformat()
+            daily[day] = daily.get(day, 0) + snap.view_count
+    trend = [{"date": d, "views": daily[d]} for d in sorted(daily)[-14:]]
 
     channel_summary = {
         "connected": len(channels) > 0,
@@ -86,6 +85,7 @@ def dashboard_data(
         "tag_breakdown": tag_breakdown[:5],
         "max_tag_views": max_tag_views,
         "top_videos": [video_to_dict(v) for v in top_videos],
+        "trend": trend,
     }
 
     unused_ideas_count = db.execute(

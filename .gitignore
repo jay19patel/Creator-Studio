@@ -10,3 +10,4 @@ build/
 *.spec
 electron/node_modules/
 electron/dist/
+settings.json

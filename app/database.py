@@ -20,3 +20,23 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+# Google Drive was removed; old databases still carry its NOT NULL columns, which would break inserts.
+_LEGACY_COLUMNS = {
+    "users": ["drive_access_token_enc", "drive_refresh_token_enc", "drive_token_expiry", "drive_folder_id"],
+    "content_assets": ["drive_file_id"],
+}
+
+
+def drop_legacy_columns() -> None:
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    for table, cols in _LEGACY_COLUMNS.items():
+        if not insp.has_table(table):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table)}
+        for col in (c for c in cols if c in existing):
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {col}"))

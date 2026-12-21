@@ -53,7 +53,7 @@ def task_cut_shorts_from_youtube(asset_id: int) -> None:
       4. Cut with ffmpeg (-ss/-to, stream copy where possible).
       5. Burn in captions/typography (e.g. ffmpeg drawtext, or a Remotion-style
          render pipeline) and loudness-normalize audio.
-      6. Save output, upload to the user's Drive via DriveService, run
+      6. Save output into the local workspace folder (app/media_store.py), run
          task_check_copyright on the result before it's shown as ready.
     """
     db = SessionLocal()
@@ -87,7 +87,7 @@ def task_regenerate_video(asset_id: int) -> None:
       3. Generate new narration audio (TTS) and new visuals (kinetic typography,
          stock B-roll, or AI-generated images per scene).
       4. Assemble with ffmpeg/Remotion, mux audio+video, normalize loudness.
-      5. Upload to Drive, then run task_check_copyright — a "regenerated" video
+      5. Save into the local workspace folder, then run task_check_copyright — a "regenerated" video
          still needs a check since source facts/structure may be retained.
     """
     db = SessionLocal()
@@ -120,7 +120,7 @@ def task_render_script_video(asset_id: int) -> None:
       3. Generate narration (TTS) per beat.
       4. Generate or select matching visuals per beat (stock, AI image, or
          kinetic-typography-only depending on style).
-      5. Assemble, mux, export; upload to Drive.
+      5. Assemble, mux, export into the local workspace folder.
     """
     db = SessionLocal()
     try:
@@ -187,7 +187,7 @@ def task_generate_pdf_report(asset_id: int) -> None:
     TODO implementation:
       1. Gather the asset's script/thumbnail/metadata.
       2. Lay it out with reportlab or weasyprint.
-      3. Upload the PDF to Drive.
+      3. Save the PDF into the local workspace folder.
     """
     db = SessionLocal()
     try:
@@ -225,8 +225,7 @@ def task_process_facecam_recording(asset_id: int) -> None:
          (ffmpeg sidechaincompress, or simpler: a fixed -18dB bed level).
       4. Burn in kinetic-typography captions synced to the transcript (same
          rendering approach as task_render_script_video, once that exists).
-      5. Export as a 9:16 short, upload to Drive, clear output_path's local
-         copy once it's safely in Drive.
+      5. Export as a 9:16 short into the same workspace folder.
     """
     db = SessionLocal()
     try:

@@ -1,18 +1,57 @@
-"""Local disk storage for raw facecam recordings, before they're processed
-and uploaded to Drive. Stored under the app's writable data directory so
-packaged Mac builds never write inside the read-only .app bundle.
+"""Everything the app makes lands in one visible workspace folder on disk
+(default ~/Documents/Creator Studio, changeable in Settings):
+
+    Recordings/0007-my-title/recording.webm + script.txt
+    Shorts/ · Videos/ · Reports/   (filled by the render pipelines in app/tasks.py)
+
+The database and settings stay in the app's private data dir; only user-facing
+files live here, so they are easy to find, back up, and move.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import re
 from pathlib import Path
 
 from app.config import get_settings
 
+CATEGORIES = ("Recordings", "Shorts", "Videos", "Reports")
 
-def save_recording(asset_id: int, data: bytes, suffix: str = ".webm") -> str:
-    media_root = get_settings().data_path / "media" / "facecam"
-    media_root.mkdir(parents=True, exist_ok=True)
-    target = media_root / f"{asset_id}{suffix}"
+
+def asset_dir(asset_id: int, title: str, category: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "untitled"
+    folder = get_settings().workspace_path / category / f"{asset_id:04d}-{slug}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def save_recording(asset_id: int, data: bytes, title: str = "", script: str = "") -> str:
+    folder = asset_dir(asset_id, title, "Recordings")
+    if script:
+        (folder / "script.txt").write_text(script, encoding="utf-8")
+    target = folder / "recording.webm"
     target.write_bytes(data)
     return str(target)
+
+
+def list_workspace() -> dict:
+    root = get_settings().workspace_path
+    items = []
+    for category in CATEGORIES:
+        for folder in (root / category).glob("*"):
+            if not folder.is_dir():
+                continue
+            files = [f for f in folder.iterdir() if f.is_file()]
+            items.append(
+                {
+                    "category": category,
+                    "name": folder.name,
+                    "path": str(folder),
+                    "file_count": len(files),
+                    "size_bytes": sum(f.stat().st_size for f in files),
+                    "modified": dt.datetime.fromtimestamp(folder.stat().st_mtime).isoformat(),
+                }
+            )
+    items.sort(key=lambda i: i["modified"], reverse=True)
+    return {"path": str(root), "exists": root.exists(), "items": items}

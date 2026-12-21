@@ -1,12 +1,10 @@
-"""One LLM call: auto-tag a video by content type. Uses LiteLLM so the model
-can be swapped by changing LLM_MODEL in .env (gpt-4o-mini, claude-3-5-haiku,
-gemini/gemini-1.5-flash, ...) without touching this code — LiteLLM reads
-each provider's own API key from the environment (OPENAI_API_KEY,
-ANTHROPIC_API_KEY, etc.), so set whichever one matches LLM_MODEL.
+"""LLM calls via LiteLLM. The model is a LiteLLM string set in Settings — a local
+Ollama model ("ollama/qwen2.5:3b") or a cloud one (gpt-4o-mini, claude-3-5-haiku-...,
+gemini/gemini-2.0-flash); LiteLLM reads each provider's API key from the environment,
+which app/config.py fills from the saved settings.
 
-Never raises: a missing key, a network error, or a malformed reply all just
-mean "leave it untagged" — auto-tagging is a convenience, not a required
-step, and a user can always set the tag by hand on /channel regardless.
+Auto-tagging never raises: a missing model, an unreachable Ollama or a malformed reply
+all mean "leave it untagged" — a user can always tag by hand on the Channel page.
 """
 
 from __future__ import annotations
@@ -21,31 +19,36 @@ logger = logging.getLogger(__name__)
 _OPTIONS = [t for t in VIDEO_TAGS if t != "untagged"]
 
 
+def complete(prompt: str, *, max_tokens: int = 200, timeout: int = 60) -> str:
+    """One chat completion with the configured model. Raises on any failure."""
+    import litellm
+
+    s = get_settings()
+    if not s.llm_model:
+        raise RuntimeError("No AI model selected. Pick one in Settings.")
+    extra = {"api_base": s.ollama_api_base} if s.llm_model.startswith("ollama") else {}
+    resp = litellm.completion(
+        model=s.llm_model,
+        messages=[{"role": "user", "content": prompt}],
+        timeout=timeout,
+        max_tokens=max_tokens,
+        **extra,
+    )
+    return resp["choices"][0]["message"]["content"].strip()
+
+
 def classify_video_tag(title: str, description: str = "") -> str:
-    settings = get_settings()
-    if not settings.llm_model:
+    if not get_settings().llm_model:
         return ""
     try:
-        import litellm
-
-        resp = litellm.completion(
-            model=settings.llm_model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        f"Classify this YouTube video into exactly one of these categories: "
-                        f"{', '.join(_OPTIONS)}.\n"
-                        f"Reply with only the single matching word, nothing else.\n\n"
-                        f"Title: {title}\n"
-                        f"Description: {(description or '')[:500]}"
-                    ),
-                }
-            ],
-            timeout=20,
+        tag = complete(
+            f"Classify this YouTube video into exactly one of these categories: {', '.join(_OPTIONS)}.\n"
+            f"Reply with only the single matching word, nothing else.\n\n"
+            f"Title: {title}\n"
+            f"Description: {(description or '')[:500]}",
             max_tokens=10,
-        )
-        tag = resp["choices"][0]["message"]["content"].strip().lower()
+            timeout=20,
+        ).lower()
         return tag if tag in _OPTIONS else ""
     except Exception:
         logger.warning("LLM tag classification failed for %r", title, exc_info=True)

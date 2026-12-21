@@ -17,7 +17,7 @@ def _utcnow() -> dt.datetime:
 
 
 class User(Base):
-    """A Studio user, authenticated only via 'Sign in with Google' — no passwords."""
+    """The local desktop user. No login: everything stays on this Mac."""
 
     __tablename__ = "users"
 
@@ -26,12 +26,6 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(255), default="")
     picture_url: Mapped[str] = mapped_column(String(500), default="")
-
-    # Encrypted (Fernet) Google OAuth tokens, scoped to Drive access. See app/auth/crypto.py.
-    drive_access_token_enc: Mapped[str] = mapped_column(Text, default="")
-    drive_refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
-    drive_token_expiry: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    drive_folder_id: Mapped[str] = mapped_column(String(128), default="")  # app's root folder in their Drive
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
@@ -71,8 +65,7 @@ class ContentAsset(Base):
     # queued | processing | needs_implementation | done | failed
     error: Mapped[str] = mapped_column(Text, default="")
 
-    output_path: Mapped[str] = mapped_column(String(1000), default="")  # local render output, pre-upload
-    drive_file_id: Mapped[str] = mapped_column(String(128), default="")  # where it landed in Drive
+    output_path: Mapped[str] = mapped_column(String(1000), default="")  # file inside the local workspace folder
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
@@ -114,9 +107,8 @@ class NewsIdea(Base):
 class YouTubeChannel(Base):
     """A YouTube channel connected for upload/analytics/management.
 
-    Separate OAuth grant from Drive login: connecting a channel asks for extra
-    `youtube` scopes on top of the base sign-in, so a user can log in without
-    ever granting channel-management access.
+    Optional Google OAuth grant with `youtube` scopes (needs the user's own
+    Google Client ID/Secret from Settings).
     """
 
     __tablename__ = "youtube_channels"

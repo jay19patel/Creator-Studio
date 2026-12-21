@@ -113,13 +113,27 @@ def test_script_studio_branches_by_create_as():
         db.close()
 
 
-def test_save_recording_writes_file():
-    import pathlib
+def test_save_recording_goes_to_workspace_folder(tmp_path, monkeypatch):
+    from app.config import get_settings
+    from app.media_store import list_workspace, save_recording
 
-    from app.media_store import save_recording
+    monkeypatch.setattr(get_settings(), "workspace_dir", str(tmp_path))
+    path = save_recording(7, b"fake webm bytes", "My First Video!", "hello script")
 
-    path = save_recording(999999, b"fake webm bytes")
-    try:
-        assert pathlib.Path(path).read_bytes() == b"fake webm bytes"
-    finally:
-        pathlib.Path(path).unlink(missing_ok=True)
+    assert path == str(tmp_path / "Recordings" / "0007-my-first-video" / "recording.webm")
+    assert (tmp_path / "Recordings" / "0007-my-first-video" / "script.txt").read_text() == "hello script"
+    items = list_workspace()["items"]
+    assert items[0]["category"] == "Recordings" and items[0]["file_count"] == 2
+
+
+def test_llm_status_when_ollama_is_not_running(monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ollama_api_base", "http://127.0.0.1:1")
+    body = client.get("/api/llm/status").json()
+    assert body["running"] is False and body["models"] == []
+    assert body["recommended"]
+
+
+def test_llm_pull_rejects_bad_model_name():
+    assert client.post("/api/llm/pull", json={"model": "x; rm -rf /"}).status_code == 400

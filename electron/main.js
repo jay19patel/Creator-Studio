@@ -113,9 +113,9 @@ function createWindow() {
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: "#1f1f1f",
+    backgroundColor: "#f6f7f9",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: { x: 16, y: 18 },
+    trafficLightPosition: { x: 16, y: 20 },
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -144,6 +144,17 @@ ipcMain.handle("open-external", (_event, url) => {
   }
   return null;
 });
+
+ipcMain.handle("choose-folder", async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    properties: ["openDirectory", "createDirectory"],
+    title: "Choose where Creator Studio saves your files",
+  });
+  return res.canceled ? null : res.filePaths[0];
+});
+
+// Opens a folder in Finder (or a file in its default app).
+ipcMain.handle("open-path", (_event, target) => (typeof target === "string" ? shell.openPath(target) : null));
 
 app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {

@@ -3,6 +3,8 @@ const desktop = window.studioDesktop || {
   apiBase: "http://127.0.0.1:8084",
   openExternal: (url) => window.open(url, "_blank"),
   onWindowFocus: () => {},
+  chooseFolder: async () => null,
+  openPath: () => {},
 };
 
 if (desktop.platform === "darwin") {
@@ -18,6 +20,8 @@ const state = {
   activeRecordId: null,
   activeCommentsVideoId: null,
   jobsTimer: null,
+  aiTimer: null,
+  refreshAi: null,
 };
 
 function esc(value) {
@@ -64,37 +68,53 @@ function setActiveNav(view) {
 
 async function refreshBootstrap() {
   state.bootstrap = await api("/api/bootstrap");
-  const { user, google_configured } = state.bootstrap;
-  const avatarEl = document.getElementById("profile-avatar");
-  if (user.picture_url) {
-    avatarEl.innerHTML = `<img src="${esc(user.picture_url)}" alt="" />`;
-  } else {
-    avatarEl.textContent = (user.name || user.email || "C")[0].toUpperCase();
-  }
-  document.getElementById("profile-name").textContent = user.name || user.email || "Local workspace";
+  const model = state.bootstrap.llm_model || "";
+  document.getElementById("ai-name").textContent = model ? model.replace(/^ollama\//, "") : "Off";
+  document.getElementById("ai-dot").className = `dot${model ? " on" : ""}`;
+}
 
-  const gBtn = document.getElementById("google-status-btn");
-  if (user.google_connected) {
-    gBtn.textContent = "Google Connected";
-    gBtn.onclick = async () => {
-      await api("/api/auth/disconnect", { method: "POST" });
-      await refreshBootstrap();
-      showToast("Google account disconnected");
-    };
-  } else if (google_configured) {
-    gBtn.textContent = "Connect Google";
-    gBtn.onclick = () => {
-      desktop.openExternal(`${desktop.apiBase}/auth/google/start`);
-    };
-  } else {
-    gBtn.textContent = "Setup Google";
-    gBtn.onclick = () => navigate("settings");
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(0)} KB`;
+  if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+  return `${(n / 1073741824).toFixed(1)} GB`;
+}
+
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+function lineChart(points) {
+  if (points.length < 2) {
+    return `<div class="empty-state">Not enough data yet. Sync your channel on a few different days to see a trend.</div>`;
   }
+  const W = 640, H = 220, L = 44, R = 10, T = 12, B = 26;
+  const max = Math.max(...points.map((p) => p.views)) || 1;
+  const x = (i) => L + (i * (W - L - R)) / (points.length - 1);
+  const y = (v) => T + (H - T - B) * (1 - v / max);
+  const line = "M" + points.map((p, i) => `${x(i).toFixed(1)},${y(p.views).toFixed(1)}`).join(" L");
+  const area = `${line} L${x(points.length - 1)},${H - B} L${x(0)},${H - B} Z`;
+  const grid = [0, 0.5, 1].map((f) => {
+    const yy = y(max * f);
+    return `<line class="grid" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}"/><text x="${L - 8}" y="${yy + 4}" text-anchor="end">${compact.format(Math.round(max * f))}</text>`;
+  }).join("");
+  const d = (iso) => new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Views over time">
+    <defs><linearGradient id="area-grad" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#1a73e8" stop-opacity="0.22"/><stop offset="1" stop-color="#1a73e8" stop-opacity="0"/></linearGradient></defs>
+    ${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>
+    <text x="${L}" y="${H - 6}">${d(points[0].date)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${d(points[points.length - 1].date)}</text>
+  </svg>`;
+}
+
+function bindOpenButtons(root) {
+  root.querySelectorAll("[data-open]").forEach((b) => {
+    b.onclick = () => desktop.openPath(b.getAttribute("data-open"));
+  });
 }
 
 async function navigate(view, opts = {}) {
   clearInterval(state.jobsTimer);
+  clearTimeout(state.aiTimer);
   state.jobsTimer = null;
+  state.refreshAi = null;
   state.view = view;
   if (opts.recordId !== undefined) state.activeRecordId = opts.recordId;
   if (opts.videoId !== undefined) state.activeCommentsVideoId = opts.videoId;
@@ -103,6 +123,7 @@ async function navigate(view, opts = {}) {
   const main = document.getElementById("main-content");
   try {
     if (view === "dashboard") await renderDashboard(main);
+    else if (view === "files") await renderFiles(main);
     else if (view === "channel") await renderChannel(main);
     else if (view === "comments") await renderComments(main);
     else if (view === "sources") await renderSources(main);
@@ -132,16 +153,21 @@ async function renderDashboard(root) {
   const filteredAssets = data.assets.filter((a) =>
     !q || `${a.title} ${a.kind} ${a.source_type} ${a.status}`.toLowerCase().includes(q)
   );
+  const status = [
+    ["Ready", ac.done, "top"],
+    ["In progress", ac.active, ""],
+    ["Drafts", ac.draft, ""],
+    ["Needs attention", ac.attention, ""],
+  ];
 
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Studio dashboard</h1>
-        <p class="page-subtitle">Desktop overview of your channel insights, content pipeline, and background jobs.</p>
+        <h1 class="page-title">Dashboard</h1>
+        <p class="page-subtitle">Your channel and your content at a glance.</p>
       </div>
       <div class="page-actions">
         <button class="btn btn-secondary" onclick="navigate('record')">Record facecam</button>
-        <button class="btn btn-secondary" onclick="navigate('shorts')">Clip Short</button>
         <button class="btn" onclick="navigate('scripts')">+ New script video</button>
       </div>
     </div>
@@ -150,68 +176,40 @@ async function renderDashboard(root) {
       <div class="kpi-card">
         <div class="kpi-label">Channel views</div>
         <div class="kpi-value tabular-nums">${cs.connected ? fmtNum(cs.total_views) : "—"}</div>
-        <div class="kpi-meta">${cs.connected ? `${cs.video_count} synced videos` : "Connect YouTube in Channel analytics"}</div>
+        <div class="kpi-meta">${cs.connected ? `${cs.video_count} videos synced` : "YouTube not connected"}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Engagement rate</div>
+        <div class="kpi-label">Engagement</div>
         <div class="kpi-value tabular-nums">${cs.connected ? `${cs.engagement_rate}%` : "—"}</div>
-        <div class="kpi-meta tabular-nums">${cs.connected ? `${fmtNum(cs.total_likes)} likes · ${fmtNum(cs.total_comments)} comments` : "No channel synced yet"}</div>
+        <div class="kpi-meta tabular-nums">${cs.connected ? `${fmtNum(cs.total_likes)} likes · ${fmtNum(cs.total_comments)} comments` : "Likes + comments per view"}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Content pipeline</div>
+        <div class="kpi-label">Content made</div>
         <div class="kpi-value tabular-nums">${ac.total}</div>
-        <div class="kpi-meta">${ac.done} ready · ${ac.active} active · ${ac.draft} draft</div>
+        <div class="kpi-meta">${ac.done} ready · ${ac.draft} drafts</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Ideas &amp; queue</div>
+        <div class="kpi-label">Ideas waiting</div>
         <div class="kpi-value tabular-nums">${data.unused_ideas_count}</div>
-        <div class="kpi-meta">${data.running_jobs_count} running jobs</div>
+        <div class="kpi-meta">${data.running_jobs_count} jobs running</div>
       </div>
     </div>
 
-    <div class="grid-3">
+    <div class="split-wide">
       <div class="card">
-        <div class="card-header"><h2 class="card-title">What performs best</h2></div>
+        <div class="card-header"><h2 class="card-title">Views · last 14 days</h2></div>
         <div class="card-body">
-          ${cs.tag_breakdown.length ? cs.tag_breakdown.map((r, i) => {
-            const pct = cs.max_tag_views ? Math.max(4, Math.round((r.avg_views / cs.max_tag_views) * 100)) : 4;
-            return `<div class="bar-row">
-              <div class="bar-row-head">
-                <span><span class="badge">${esc(r.tag)}</span> (${r.count})</span>
-                <strong class="tabular-nums">${fmtNum(r.avg_views)} avg</strong>
-              </div>
-              <div class="bar-track"><div class="bar-fill ${i === 0 ? "top" : ""}" style="width:${pct}%"></div></div>
-            </div>`;
-          }).join("") : `<p class="hint">Connect and tag YouTube videos to see top formats.</p>`}
+          ${cs.connected ? lineChart(cs.trend) : `<div class="empty-state"><h3>Connect your YouTube channel</h3>See views, likes and comments here.<br /><br /><button class="btn btn-sm" onclick="navigate('channel')">Open Channel analytics</button></div>`}
         </div>
       </div>
-
       <div class="card">
-        <div class="card-header"><h2 class="card-title">${cs.top_videos.length ? "Top channel videos" : "Fresh ideas"}</h2></div>
+        <div class="card-header"><h2 class="card-title">Content status</h2></div>
         <div class="card-body">
-          ${cs.top_videos.length ? cs.top_videos.map((v) => `
-            <div style="display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);cursor:pointer;" onclick="navigate('comments',{videoId:${v.id}})">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(v.title)}</span>
-              <span class="hint tabular-nums">${fmtNum(v.view_count)}</span>
-            </div>
-          `).join("") : (data.recent_ideas.length ? data.recent_ideas.map((i) => `
-            <div style="padding:7px 0;border-bottom:1px solid var(--border);">
-              <strong style="font-size:13px;">${esc(i.title)}</strong>
-              <div class="hint">${esc(i.source_kind.replace("_", " "))}</div>
-            </div>
-          `).join("") : `<p class="hint">Add ideas in Sources &amp; ideas to get started.</p>`)}
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header"><h2 class="card-title">Recent background jobs</h2></div>
-        <div class="card-body">
-          ${data.recent_jobs.length ? data.recent_jobs.slice(0, 4).map((j) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);">
-              <span style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(j.task_name)}</span>
-              <span class="status-pill status-${esc(j.status)}">${esc(j.status.replace(/_/g, " "))}</span>
-            </div>
-          `).join("") : `<p class="hint">No jobs logged yet.</p>`}
+          ${status.map(([label, n, cls]) => `
+            <div class="bar-row">
+              <div class="bar-row-head"><span>${label}</span><strong class="tabular-nums">${n}</strong></div>
+              <div class="bar-track"><div class="bar-fill ${cls}" style="width:${ac.total ? Math.max(n ? 4 : 0, Math.round((n / ac.total) * 100)) : 0}%"></div></div>
+            </div>`).join("")}
         </div>
       </div>
     </div>
@@ -227,11 +225,11 @@ async function renderDashboard(root) {
       ${filteredAssets.length ? `
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Title</th><th>Format</th><th>Pipeline</th><th>Status</th><th>Updated</th><th style="text-align:right;">Action</th></tr></thead>
+            <thead><tr><th>Title</th><th>Format</th><th>Type</th><th>Status</th><th>Updated</th><th style="text-align:right;"></th></tr></thead>
             <tbody>
               ${filteredAssets.map((a) => `
                 <tr>
-                  <td><strong>${esc(a.title)}</strong>${a.error ? `<div class="hint" style="color:var(--red-text);">${esc(a.error)}</div>` : ""}</td>
+                  <td><strong>${esc(a.title)}</strong>${a.error ? `<div class="hint" style="color:var(--red);">${esc(a.error)}</div>` : ""}</td>
                   <td><span class="badge ${a.kind === "short" ? "badge-red" : "badge-blue"}">${esc(a.kind.toUpperCase())}</span></td>
                   <td><span class="badge">${esc(a.source_type.replace(/_/g, " "))}</span></td>
                   <td><span class="status-pill status-${esc(a.status)}">${esc(a.status.replace(/_/g, " "))}</span></td>
@@ -239,14 +237,16 @@ async function renderDashboard(root) {
                   <td style="text-align:right;">
                     ${a.source_type === "facecam_recording" && a.status === "draft"
                       ? `<button class="btn btn-sm" onclick="navigate('record-session',{recordId:${a.id}})">Resume</button>`
-                      : `<button class="btn btn-secondary btn-sm" onclick="navigate('copyright')">Checks</button>`}
+                      : a.output_path
+                        ? `<button class="btn btn-secondary btn-sm" data-open="${esc(a.output_path.replace(/\/[^/]*$/, ""))}">Open folder</button>`
+                        : ""}
                   </td>
                 </tr>
               `).join("")}
             </tbody>
           </table>
         </div>
-      ` : `<div class="card-body"><div class="empty-state">No content yet. Create a Short, Script, or Facecam video above.</div></div>`}
+      ` : `<div class="empty-state"><h3>Nothing here yet</h3>Create a script video, record with the facecam, or clip a Short.</div>`}
     </div>
   `;
 
@@ -256,6 +256,59 @@ async function renderDashboard(root) {
       renderDashboard(root);
     };
   });
+  bindOpenButtons(root);
+}
+
+async function renderFiles(root) {
+  const d = await api("/api/files");
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">My files</h1>
+        <p class="page-subtitle">Everything Creator Studio makes is saved in one folder on your Mac.</p>
+      </div>
+      <div class="page-actions"><button class="btn" id="btn-open-root">Open in Finder</button></div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="path-box">
+        <code title="${esc(d.path)}">${esc(d.path)}</code>
+        <button class="btn btn-secondary btn-sm" id="btn-change-root">Change folder</button>
+      </div>
+      <p class="hint" style="margin-top:10px;">Sub-folders: Recordings · Shorts · Videos · Reports. Each item gets its own folder with the video and its script. Changing the folder does not move old files.</p>
+    </div>
+
+    <div class="card">
+      ${d.items.length ? `<div class="table-wrap"><table class="data-table">
+        <thead><tr><th>Folder</th><th>Type</th><th>Files</th><th>Size</th><th>Modified</th><th style="text-align:right;"></th></tr></thead>
+        <tbody>
+          ${d.items.map((i) => `
+            <tr>
+              <td><strong>${esc(i.name)}</strong></td>
+              <td><span class="badge">${esc(i.category)}</span></td>
+              <td class="tabular-nums">${i.file_count}</td>
+              <td class="tabular-nums">${fmtBytes(i.size_bytes)}</td>
+              <td class="tabular-nums hint">${fmtDate(i.modified)}</td>
+              <td style="text-align:right;"><button class="btn btn-secondary btn-sm" data-open="${esc(i.path)}">Open</button></td>
+            </tr>`).join("")}
+        </tbody></table></div>`
+      : `<div class="empty-state"><h3>No files yet</h3>Record a facecam video and it will appear here, ready to open.</div>`}
+    </div>
+  `;
+  bindOpenButtons(root);
+  document.getElementById("btn-open-root").onclick = () => {
+    if (!d.exists) return showToast("Nothing saved yet. Create something first.");
+    desktop.openPath(d.path);
+  };
+  document.getElementById("btn-change-root").onclick = () => chooseWorkspace(() => renderFiles(root));
+}
+
+async function chooseWorkspace(done) {
+  const folder = await desktop.chooseFolder();
+  if (!folder) return;
+  await api("/api/settings", { method: "POST", body: JSON.stringify({ workspace_dir: folder }) });
+  showToast("Files will now be saved in the new folder");
+  done();
 }
 
 async function renderChannel(root) {
@@ -274,7 +327,7 @@ async function renderChannel(root) {
     ${!data.channels.length ? `
       <div class="card card-pad"><div class="empty-state">
         <h3>No YouTube channel connected</h3>
-        <p class="hint" style="margin:6px 0 14px;">Connect your channel via Google OAuth to sync video stats, comments, and daily snapshots.</p>
+        <p class="hint" style="margin:6px 0 14px;">Connect your channel to sync video stats and comments. Needs a Google Client ID in Settings.</p>
       </div></div>
     ` : data.channels.map((c) => `
       <div class="card" style="margin-bottom:20px;">
@@ -292,8 +345,12 @@ async function renderChannel(root) {
             <div class="kpi-card" style="background:var(--bg-recessed);"><div class="kpi-label">Comments</div><div class="kpi-value tabular-nums">${fmtNum(c.summary.total_comments)}</div></div>
             <div class="kpi-card" style="background:var(--bg-recessed);"><div class="kpi-label">Engagement</div><div class="kpi-value tabular-nums">${c.summary.engagement_rate}%</div></div>
           </div>
+          <div class="card card-pad" style="box-shadow:none;margin-bottom:18px;">
+            <h3 class="card-title" style="margin-bottom:12px;">Views · last 14 days</h3>
+            ${lineChart(c.summary.trend)}
+          </div>
           ${c.breakdown.length ? `
-            <div class="card card-pad" style="background:var(--bg-recessed);margin-bottom:18px;">
+            <div class="card card-pad" style="background:var(--bg-recessed);box-shadow:none;margin-bottom:18px;">
               <h3 class="card-title" style="margin-bottom:12px;">Audience response by tag</h3>
               ${c.breakdown.map((r, i) => {
                 const pct = c.summary.max_tag_views ? Math.max(4, Math.round((r.avg_views / c.summary.max_tag_views) * 100)) : 4;
@@ -317,7 +374,7 @@ async function renderChannel(root) {
                       <div style="display:flex;align-items:center;gap:12px;">
                         ${v.thumbnail_url ? `<img class="thumb" src="${esc(v.thumbnail_url)}" alt="" />` : ""}
                         <div>
-                          <div style="font-weight:500;cursor:pointer;color:var(--yt-blue);" onclick="navigate('comments',{videoId:${v.id}})">${esc(v.title)}</div>
+                          <div style="font-weight:500;cursor:pointer;color:var(--accent);" onclick="navigate('comments',{videoId:${v.id}})">${esc(v.title)}</div>
                           <div class="hint">${v.published_at ? new Date(v.published_at).toLocaleDateString() : "—"}</div>
                         </div>
                       </div>
@@ -722,174 +779,212 @@ window.runCopyright = async (id) => {
 
 async function renderSettings(root) {
   const s = await api("/api/settings");
-  const presets = [
-    { label: "Disabled (manual tagging)", value: "" },
-    { label: "Ollama Local — qwen2.5:3b (Recommended 8GB)", value: "ollama/qwen2.5:3b" },
-    { label: "Ollama Local — llama3.2:3b", value: "ollama/llama3.2:3b" },
+  const cloud = [
+    { label: "Choose a cloud model...", value: "" },
     { label: "OpenAI — gpt-4o-mini", value: "gpt-4o-mini" },
     { label: "Claude — claude-3-5-haiku-20241022", value: "claude-3-5-haiku-20241022" },
     { label: "Gemini — gemini/gemini-2.0-flash", value: "gemini/gemini-2.0-flash" },
   ];
-  const matchedPreset = presets.some((p) => p.value === s.llm_model) ? s.llm_model : "__custom__";
 
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Setup &amp; Settings</h1>
-        <p class="page-subtitle">Configure everything right here — saved securely inside your Mac app data folder (no .env file needed).</p>
+        <h1 class="page-title">Settings</h1>
+        <p class="page-subtitle">Everything runs on your Mac. Nothing is uploaded unless you add a cloud key.</p>
       </div>
-      <div class="page-actions">
-        <button class="btn btn-secondary" id="btn-continue-local">Continue to Studio</button>
+      <div class="page-actions"><button class="btn btn-secondary" id="btn-continue-local">Continue to Studio</button></div>
+    </div>
+
+    <div class="card" id="ai-card"></div>
+
+    <div class="card card-pad">
+      <h2 class="card-title" style="margin-bottom:4px;">Files folder</h2>
+      <p class="hint" style="margin-bottom:12px;">Recordings, videos and scripts are saved here, so you can find them in Finder.</p>
+      <div class="path-box">
+        <code title="${esc(s.workspace_dir)}">${esc(s.workspace_dir)}</code>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-change-folder">Change</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-folder">Open</button>
       </div>
     </div>
 
-    <div class="kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-      <div class="kpi-card">
-        <div class="kpi-label">Google OAuth (Drive + YouTube)</div>
-        <div class="kpi-value" style="font-size:18px;color:${s.google_configured ? "var(--green-text)" : "var(--amber-text)"};">
-          ${s.google_configured ? "Configured" : "Needs Client ID & Secret"}
+    <details class="card">
+      <summary>Advanced: cloud AI, YouTube connection, tools</summary>
+      <form class="card-body form" id="settings-form">
+        <div class="sub-title">Cloud AI (optional)</div>
+        <div class="field">
+          <label class="field-label">Pick a cloud model</label>
+          <select id="llm-preset">
+            ${cloud.map((c) => `<option value="${esc(c.value)}" ${s.llm_model === c.value ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
+          </select>
         </div>
-        <div class="kpi-meta">${state.bootstrap?.user?.google_connected ? "Account signed in" : "Optional for offline local mode"}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">AI / Local LLM</div>
-        <div class="kpi-value" style="font-size:18px;">${esc(s.llm_model || "Disabled")}</div>
-        <div class="kpi-meta">Used for auto-tagging &amp; future AI scripts</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Storage &amp; Tools</div>
-        <div class="kpi-value" style="font-size:18px;color:var(--green-text);">${s.has_encryption_key ? "Encrypted" : "Ready"}</div>
-        <div class="kpi-meta">${s.ffmpeg_detected ? `ffmpeg: ${esc(s.ffmpeg_detected)}` : "ffmpeg: not detected yet"}</div>
-      </div>
-    </div>
-
-    <form class="form" id="settings-form">
-      <div class="grid-2">
-        <div class="card card-pad">
-          <h2 class="card-title" style="margin-bottom:6px;">1. Google Cloud OAuth</h2>
-          <p class="hint" style="margin-bottom:14px;">Enable Google Drive API &amp; YouTube Data API v3 in Google Cloud Console, then paste this Redirect URI:</p>
-
-          <div class="field" style="margin-bottom:12px;">
-            <label class="field-label">Authorized Redirect URI</label>
-            <div style="display:flex;gap:8px;">
-              <input type="text" readonly value="${esc(s.google_redirect_uri)}" id="redirect-uri-box" />
-              <button type="button" class="btn btn-secondary" id="btn-copy-uri">Copy</button>
-            </div>
-          </div>
-
-          <div class="field" style="margin-bottom:12px;">
-            <label class="field-label">Google Client ID</label>
-            <input type="text" name="google_client_id" value="${esc(s.google_client_id)}" placeholder="1234567890-xxxx.apps.googleusercontent.com" />
-          </div>
-
-          <div class="field">
-            <label class="field-label"><span>Google Client Secret</span><span class="hint">${s.has_google_client_secret ? "Saved" : "Not set"}</span></label>
-            <input type="password" name="google_client_secret" placeholder="${s.has_google_client_secret ? "•••••••• (leave blank to keep existing)" : "GOCSPX-..."}" />
-          </div>
+        <div class="field">
+          <label class="field-label"><span>Active model (LiteLLM name)</span><span class="hint">Set automatically when you pick a local model above</span></label>
+          <input type="text" name="llm_model" id="llm-model-input" value="${esc(s.llm_model)}" placeholder="e.g. ollama/qwen2.5:3b" />
+        </div>
+        <div class="grid-3" style="margin-bottom:0;">
+          <div class="field"><label class="field-label">OpenAI key</label><input type="password" name="openai_api_key" placeholder="${s.has_openai_key ? "•••• saved" : "sk-..."}" /></div>
+          <div class="field"><label class="field-label">Anthropic key</label><input type="password" name="anthropic_api_key" placeholder="${s.has_anthropic_key ? "•••• saved" : "sk-ant-..."}" /></div>
+          <div class="field"><label class="field-label">Gemini key</label><input type="password" name="gemini_api_key" placeholder="${s.has_gemini_key ? "•••• saved" : "AIza..."}" /></div>
+        </div>
+        <div class="field">
+          <label class="field-label">Ollama address</label>
+          <input type="text" name="ollama_api_base" value="${esc(s.ollama_api_base)}" placeholder="http://127.0.0.1:11434" />
         </div>
 
-        <div class="card card-pad">
-          <h2 class="card-title" style="margin-bottom:6px;">2. AI / LLM Configuration</h2>
-          <p class="hint" style="margin-bottom:14px;">Run a local model with Ollama on your Mac (free) or enter a cloud API key.</p>
-
-          <div class="field" style="margin-bottom:12px;">
-            <label class="field-label">Model Preset</label>
-            <select id="llm-preset">
-              ${presets.map((p) => `<option value="${esc(p.value)}" ${matchedPreset === p.value ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
-              <option value="__custom__" ${matchedPreset === "__custom__" ? "selected" : ""}>Custom LiteLLM model string</option>
-            </select>
-          </div>
-
-          <div class="field" style="margin-bottom:12px;">
-            <label class="field-label">LLM Model Identifier</label>
-            <input type="text" name="llm_model" id="llm-model-input" value="${esc(s.llm_model)}" placeholder="e.g. ollama/qwen2.5:3b" />
-          </div>
-
-          <div class="field" style="margin-bottom:12px;">
-            <label class="field-label">Ollama Base URL</label>
-            <input type="text" name="ollama_api_base" value="${esc(s.ollama_api_base)}" placeholder="http://127.0.0.1:11434" />
-          </div>
-
-          <div class="grid-3" style="margin-bottom:0;gap:10px;">
-            <div class="field">
-              <label class="field-label">OpenAI Key</label>
-              <input type="password" name="openai_api_key" placeholder="${s.has_openai_key ? "•••• saved" : "sk-..."}" />
-            </div>
-            <div class="field">
-              <label class="field-label">Anthropic Key</label>
-              <input type="password" name="anthropic_api_key" placeholder="${s.has_anthropic_key ? "•••• saved" : "sk-ant-..."}" />
-            </div>
-            <div class="field">
-              <label class="field-label">Gemini Key</label>
-              <input type="password" name="gemini_api_key" placeholder="${s.has_gemini_key ? "•••• saved" : "AIza..."}" />
-            </div>
+        <div class="sub-title">YouTube connection (optional)</div>
+        <p class="hint">Only needed for Channel analytics. In Google Cloud Console, enable YouTube Data API v3 and add this redirect URI:</p>
+        <div class="field">
+          <div style="display:flex;gap:8px;">
+            <input type="text" readonly value="${esc(s.google_redirect_uri)}" id="redirect-uri-box" />
+            <button type="button" class="btn btn-secondary" id="btn-copy-uri">Copy</button>
           </div>
         </div>
-      </div>
-
-      <div class="card card-pad">
-        <h2 class="card-title" style="margin-bottom:12px;">3. Mac Paths &amp; App Data</h2>
         <div class="grid-2" style="margin-bottom:0;">
-          <div class="field">
-            <label class="field-label"><span>FFmpeg Binary Path (optional override)</span><span class="hint">${s.ffmpeg_detected ? "Detected" : "Auto-detect"}</span></label>
-            <input type="text" name="ffmpeg_path" value="${esc(s.ffmpeg_path)}" placeholder="${esc(s.ffmpeg_detected || "/opt/homebrew/bin/ffmpeg")}" />
-          </div>
-          <div class="field">
-            <label class="field-label">App Data &amp; Settings File (userData)</label>
-            <input type="text" readonly value="${esc(s.settings_file)}" />
-          </div>
+          <div class="field"><label class="field-label">Google Client ID</label><input type="text" name="google_client_id" value="${esc(s.google_client_id)}" placeholder="1234567890-xxxx.apps.googleusercontent.com" /></div>
+          <div class="field"><label class="field-label"><span>Google Client Secret</span><span class="hint">${s.has_google_client_secret ? "Saved" : "Not set"}</span></label><input type="password" name="google_client_secret" placeholder="${s.has_google_client_secret ? "•••••••• (blank keeps existing)" : "GOCSPX-..."}" /></div>
         </div>
-      </div>
 
-      <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <button type="submit" class="btn">Save settings</button>
-        <button type="button" class="btn btn-secondary" id="btn-save-connect">Save &amp; Connect Google</button>
-      </div>
-    </form>
+        <div class="sub-title">Tools</div>
+        <div class="field">
+          <label class="field-label"><span>FFmpeg path</span><span class="hint">${s.ffmpeg_detected ? `Found: ${esc(s.ffmpeg_detected)}` : "Not found. Install with: brew install ffmpeg"}</span></label>
+          <input type="text" name="ffmpeg_path" value="${esc(s.ffmpeg_path)}" placeholder="${esc(s.ffmpeg_detected || "/opt/homebrew/bin/ffmpeg")}" />
+        </div>
+        <div><button type="submit" class="btn">Save settings</button></div>
+      </form>
+    </details>
   `;
 
+  const modelInput = document.getElementById("llm-model-input");
+  document.getElementById("llm-preset").onchange = (e) => { if (e.target.value) modelInput.value = e.target.value; };
   document.getElementById("btn-copy-uri").onclick = async () => {
-    const uri = document.getElementById("redirect-uri-box").value;
-    await navigator.clipboard.writeText(uri).catch(() => {});
+    await navigator.clipboard.writeText(document.getElementById("redirect-uri-box").value).catch(() => {});
     showToast("Redirect URI copied");
   };
-
-  const presetSel = document.getElementById("llm-preset");
-  const modelInput = document.getElementById("llm-model-input");
-  presetSel.onchange = () => {
-    if (presetSel.value !== "__custom__") modelInput.value = presetSel.value;
-  };
-
-  const saveForm = async (dismiss = true) => {
-    const fd = new FormData(document.getElementById("settings-form"));
-    const payload = Object.fromEntries(fd.entries());
-    payload.setup_dismissed = dismiss;
-    const saved = await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
-    await refreshBootstrap();
-    return saved;
-  };
-
+  document.getElementById("btn-change-folder").onclick = () => chooseWorkspace(() => renderSettings(root));
+  document.getElementById("btn-open-folder").onclick = () => desktop.openPath(s.workspace_dir);
   document.getElementById("settings-form").onsubmit = async (e) => {
     e.preventDefault();
-    await saveForm(true);
-    showToast("Settings saved to app data folder");
+    const payload = Object.fromEntries(new FormData(e.target).entries());
+    payload.setup_dismissed = true;
+    await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
+    await refreshBootstrap();
+    showToast("Settings saved");
     renderSettings(root);
   };
-
-  document.getElementById("btn-save-connect").onclick = async () => {
-    const saved = await saveForm(true);
-    if (!saved.google_configured) {
-      showToast("Enter both Google Client ID and Client Secret first.");
-      return;
-    }
-    desktop.openExternal(`${desktop.apiBase}/auth/google/start`);
-  };
-
   document.getElementById("btn-continue-local").onclick = async () => {
     await api("/api/settings", { method: "POST", body: JSON.stringify({ setup_dismissed: true }) });
     await refreshBootstrap();
     navigate("dashboard");
   };
+
+  renderLocalAi(document.getElementById("ai-card"), modelInput);
+}
+
+async function saveModel(model, modelInput) {
+  await api("/api/settings", { method: "POST", body: JSON.stringify({ llm_model: model, setup_dismissed: true }) });
+  modelInput.value = model;
+  await refreshBootstrap();
+}
+
+async function renderLocalAi(card, modelInput) {
+  const st = await api("/api/llm/status");
+  const installed = new Set(st.models.map((m) => m.name));
+  const active = st.active_model.startsWith("ollama/") ? st.active_model.slice(7) : "";
+  const pulling = Object.keys(st.pulling);
+  const cloudActive = st.active_model && !st.active_model.startsWith("ollama/");
+
+  const banner = st.running
+    ? `<div class="notice ok">Ollama is running. ${st.models.length} model${st.models.length === 1 ? "" : "s"} installed.</div>`
+    : st.app_installed
+      ? `<div class="notice">Ollama is installed but not running. Open the <strong>Ollama</strong> app from Applications, then press Refresh.</div>`
+      : `<div class="notice">Ollama is not installed. It is free and runs AI on your Mac, with no API key. Install it, open it once, then press Refresh.</div>`;
+
+  card.innerHTML = `
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Local AI (Ollama)</h2>
+        <div class="hint">Used for auto-tagging videos and future script writing.</div>
+      </div>
+      <div class="page-actions">
+        ${!st.app_installed && !st.running ? `<button class="btn btn-sm" id="ai-install">Download Ollama</button>` : ""}
+        <button class="btn btn-secondary btn-sm" id="ai-refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="card-body">
+      ${banner}
+      ${cloudActive ? `<p class="hint" style="margin-bottom:10px;">Currently using cloud model <strong>${esc(st.active_model)}</strong>. Pick a local model below to switch.</p>` : ""}
+
+      ${st.models.length ? `<div class="sub-title">Installed on this Mac</div>
+        ${st.models.map((m) => `
+          <div class="row-item">
+            <div class="meta"><strong>${esc(m.name)}</strong><span class="hint">${m.size_gb} GB</span></div>
+            <div class="side">${m.name === active
+              ? `<span class="status-pill status-done">In use</span>`
+              : /embed/i.test(m.name)
+                ? `<span class="hint">Search model, not for writing</span>`
+                : `<button class="btn btn-secondary btn-sm" data-use="${esc(m.name)}">Use this model</button>`}</div>
+          </div>`).join("")}` : ""}
+
+      <div class="sub-title">Recommended downloads</div>
+      ${st.recommended.map((r) => {
+        const pull = st.pulling[r.model];
+        const side = installed.has(r.model)
+          ? `<span class="badge">Installed</span>`
+          : pull && !pull.error
+            ? `<div class="progress"><div class="hint tabular-nums" style="margin-bottom:4px;">${pull.percent}% · ${esc(pull.status || "downloading")}</div><div class="bar-track"><div class="bar-fill" style="width:${pull.percent}%"></div></div></div>`
+            : `<button class="btn btn-sm" data-pull="${esc(r.model)}" ${st.running ? "" : "disabled"}>Download</button>`;
+        return `<div class="row-item">
+          <div class="meta"><strong>${esc(r.model)} <span class="hint">· ${esc(r.size)}</span></strong><span class="hint">${esc(r.note)}</span>${pull && pull.error ? `<span class="hint" style="color:var(--red);">${esc(pull.error)}</span>` : ""}</div>
+          <div class="side">${side}</div>
+        </div>`;
+      }).join("")}
+
+      <div style="display:flex;align-items:center;gap:10px;margin-top:18px;flex-wrap:wrap;">
+        <button class="btn btn-secondary btn-sm" id="ai-test" ${st.active_model ? "" : "disabled"}>Test current model</button>
+        ${st.active_model ? `<button class="btn btn-secondary btn-sm" id="ai-off">Turn AI off</button>` : ""}
+        <span class="hint" id="ai-test-out"></span>
+      </div>
+    </div>
+  `;
+
+  const reload = () => renderLocalAi(card, modelInput);
+  state.refreshAi = reload;
+  card.querySelector("#ai-refresh").onclick = reload;
+  const install = card.querySelector("#ai-install");
+  if (install) install.onclick = () => desktop.openExternal("https://ollama.com/download");
+  card.querySelectorAll("[data-use]").forEach((b) => {
+    b.onclick = async () => {
+      await saveModel(`ollama/${b.getAttribute("data-use")}`, modelInput);
+      showToast(`Now using ${b.getAttribute("data-use")}`);
+      reload();
+    };
+  });
+  card.querySelectorAll("[data-pull]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await api("/api/llm/pull", { method: "POST", body: JSON.stringify({ model: b.getAttribute("data-pull") }) });
+      } catch (err) { showToast(err.message); }
+      reload();
+    };
+  });
+  const off = card.querySelector("#ai-off");
+  if (off) off.onclick = async () => { await saveModel("", modelInput); showToast("AI turned off"); reload(); };
+  card.querySelector("#ai-test").onclick = async (e) => {
+    const out = card.querySelector("#ai-test-out");
+    e.target.disabled = true;
+    out.style.color = "";
+    out.textContent = "Testing... the first run can take a minute while the model loads.";
+    const r = await api("/api/llm/test", { method: "POST" });
+    out.style.color = r.ok ? "var(--green)" : "var(--red)";
+    out.textContent = r.ok ? `Works. Model replied: "${r.reply}"` : r.error;
+    e.target.disabled = false;
+  };
+
+  // Keep progress bars live while a download runs; stop once this card leaves the page.
+  clearTimeout(state.aiTimer);
+  if (pulling.some((m) => !st.pulling[m].error)) {
+    state.aiTimer = setTimeout(() => { if (document.body.contains(card)) reload(); }, 1500);
+  }
 }
 
 async function renderJobs(root) {
@@ -909,7 +1004,7 @@ async function renderJobs(root) {
         <tbody>
           ${data.jobs.map((j) => `
             <tr>
-              <td><strong>${esc(j.task_name)}</strong>${j.error ? `<div class="hint" style="color:var(--red-text);">${esc(j.error)}</div>` : ""}</td>
+              <td><strong>${esc(j.task_name)}</strong>${j.error ? `<div class="hint" style="color:var(--red);">${esc(j.error)}</div>` : ""}</td>
               <td><span class="badge">${esc(j.related_kind || "task")}${j.related_id ? ` #${j.related_id}` : ""}</span></td>
               <td><span class="status-pill status-${esc(j.status)}">${esc(j.status.replace(/_/g, " "))}</span></td>
               <td class="tabular-nums hint">${j.started_at ? new Date(j.started_at).toLocaleTimeString() : "—"}</td>
@@ -923,17 +1018,8 @@ async function renderJobs(root) {
 }
 
 document.querySelectorAll("[data-nav]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.getElementById("create-dropdown").classList.remove("open");
-    navigate(btn.getAttribute("data-nav"));
-  });
+  btn.addEventListener("click", () => navigate(btn.getAttribute("data-nav")));
 });
-
-document.getElementById("create-menu-btn").addEventListener("click", (e) => {
-  e.stopPropagation();
-  document.getElementById("create-dropdown").classList.toggle("open");
-});
-document.addEventListener("click", () => document.getElementById("create-dropdown").classList.remove("open"));
 
 const searchEl = document.getElementById("quick-search");
 document.addEventListener("keydown", (e) => {
@@ -950,14 +1036,11 @@ searchEl.addEventListener("input", () => {
 desktop.onWindowFocus(() => {
   refreshBootstrap().then(() => {
     if (["dashboard", "channel"].includes(state.view)) navigate(state.view);
+    else if (state.view === "settings" && state.refreshAi) state.refreshAi();
   }).catch(() => {});
 });
 
 (async function init() {
   await refreshBootstrap();
-  if (state.bootstrap?.setup_needed) {
-    await navigate("settings");
-  } else {
-    await navigate("dashboard");
-  }
+  await navigate(state.bootstrap.setup_needed ? "settings" : "dashboard");
 })();

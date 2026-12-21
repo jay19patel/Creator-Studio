@@ -15,18 +15,26 @@ A minimal **Electron + Python FastAPI Sidecar** desktop application for YouTube 
 ## Local Development
 
 ```bash
-# 1. Python sidecar dependencies
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# 2. Launch Electron desktop app
-cd electron
-npm install
-npm start
+make dev    # venv + dependencies + npm install, then opens the desktop app
+make prod   # freezes the Python backend and builds the .dmg in electron/dist/
 ```
 
-On first launch, the app opens directly on **Setup & Settings** where you can enter Google OAuth credentials, pick a local (`ollama/qwen2.5:3b`) or cloud LLM, or click **Continue to Studio** to use local features immediately.
+Needs `uv`, Node (LTS recommended) and, for local AI, [Ollama](https://ollama.com/download).
+
+## Where your files go
+
+Everything the app makes is saved in one visible folder, **~/Documents/Creator Studio** by default (change it in Settings or My files):
+
+```
+Recordings/0007-my-title/recording.webm + script.txt
+Shorts/  Videos/  Reports/
+```
+
+The database and settings stay private in `~/Library/Application Support/Creator Studio/`. There is no cloud storage and no Google Drive.
+
+## Local AI
+
+Settings → **Local AI (Ollama)** detects Ollama, lists installed models, downloads recommended ones with a progress bar, and tests the model. Cloud keys (OpenAI / Claude / Gemini) are optional under *Advanced*.
 
 ## Packaging for MacBook (`.dmg`)
 
@@ -42,9 +50,9 @@ npm install
 npm run build:mac
 ```
 
-## Google OAuth Setup (Optional)
+## YouTube connection (Optional)
 
 In Google Cloud Console, create an OAuth client and add the redirect URI shown on the in-app **Setup & Settings** page:
 - `http://127.0.0.1:8084/auth/callback`
 
-Enable **Google Drive API** and **YouTube Data API v3**.
+Enable **YouTube Data API v3** (only needed for Channel analytics).

@@ -42,12 +42,17 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     ollama_api_base: str = "http://127.0.0.1:11434"
     ffmpeg_path: str = ""
+    workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
 
     @property
     def data_path(self) -> Path:
         p = Path(self.creator_studio_data_dir).expanduser().resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    @property
+    def workspace_path(self) -> Path:
+        return Path(self.workspace_dir or "~/Documents/Creator Studio").expanduser().resolve()
 
     @property
     def settings_file(self) -> Path:

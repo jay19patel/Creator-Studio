@@ -19,7 +19,6 @@ def asset_to_dict(asset: ContentAsset) -> dict:
         "status": asset.status,
         "error": asset.error,
         "output_path": asset.output_path,
-        "drive_file_id": asset.drive_file_id,
         "created_at": asset.created_at.isoformat() if asset.created_at else None,
         "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
         "copyright_check": {

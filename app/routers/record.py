@@ -64,7 +64,7 @@ def upload_recording(
     data = video.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="empty recording")
-    asset.output_path = save_recording(asset.id, data)
+    asset.output_path = save_recording(asset.id, data, asset.title, asset.script_text)
     asset.status = "queued"
     db.commit()
     db.refresh(asset)

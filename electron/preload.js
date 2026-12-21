@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld("studioDesktop", {
   platform: process.platform,
   apiBase,
   openExternal: (url) => ipcRenderer.invoke("open-external", url),
+  chooseFolder: () => ipcRenderer.invoke("choose-folder"),
+  openPath: (target) => ipcRenderer.invoke("open-path", target),
   onWindowFocus: (handler) => {
     ipcRenderer.on("window-focused", handler);
   },

@@ -19,6 +19,7 @@ class SettingsUpdate(BaseModel):
     gemini_api_key: str | None = None
     ollama_api_base: str | None = None
     ffmpeg_path: str | None = None
+    workspace_dir: str | None = None
     setup_dismissed: bool | None = None
 
 
@@ -36,6 +37,7 @@ def _settings_view(s: Settings) -> dict:
         "ollama_api_base": s.ollama_api_base,
         "ffmpeg_path": s.ffmpeg_path,
         "ffmpeg_detected": s.effective_ffmpeg_path,
+        "workspace_dir": str(s.workspace_path),
         "data_dir": str(s.data_path),
         "settings_file": str(s.settings_file),
         "has_encryption_key": bool(s.encryption_key),
@@ -56,6 +58,7 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
         "llm_model",
         "ollama_api_base",
         "ffmpeg_path",
+        "workspace_dir",
     ):
         val = getattr(payload, field)
         if val is not None:
