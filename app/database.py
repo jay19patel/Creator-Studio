@@ -29,6 +29,30 @@ _LEGACY_COLUMNS = {
 }
 
 
+_ADDED_COLUMNS = {
+    "youtube_channels": [
+        ("thumbnail_url", "VARCHAR(500) NOT NULL DEFAULT ''"),
+        ("last_synced_at", "DATETIME"),
+    ],
+}
+
+
+def ensure_schema_columns() -> None:
+    """Add columns introduced after the initial SQLite schema existed."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    for table, col_defs in _ADDED_COLUMNS.items():
+        if not insp.has_table(table):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table)}
+        for col_name, col_sql in col_defs:
+            if col_name in existing:
+                continue
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_sql}"))
+
+
 def drop_legacy_columns() -> None:
     from sqlalchemy import inspect, text
 

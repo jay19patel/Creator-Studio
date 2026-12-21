@@ -43,7 +43,7 @@ function startSidecar(port) {
     ...process.env,
     CREATOR_STUDIO_DATA_DIR: app.getPath("userData"),
     BASE_URL: `http://127.0.0.1:${port}`,
-    GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/auth/callback`,
+    GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/channel/callback`,
     PYTHONUNBUFFERED: "1",
   };
 
@@ -57,7 +57,7 @@ function startSidecar(port) {
   } else {
     const projectRoot = path.resolve(__dirname, "..");
     const pyBin = resolveDevPython(projectRoot);
-    sidecarProc = spawn(pyBin, ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port)], {
+    sidecarProc = spawn(pyBin, ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port), "--reload"], {
       cwd: projectRoot,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -181,6 +181,13 @@ app.on("activate", () => {
 });
 
 app.on("before-quit", stopSidecar);
+process.on("exit", stopSidecar);
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    stopSidecar();
+    app.quit();
+  });
+}
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     stopSidecar();

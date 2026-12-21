@@ -118,10 +118,12 @@ class YouTubeChannel(Base):
 
     channel_id: Mapped[str] = mapped_column(String(64), unique=True)
     channel_title: Mapped[str] = mapped_column(String(255), default="")
+    thumbnail_url: Mapped[str] = mapped_column(String(500), default="")
 
     access_token_enc: Mapped[str] = mapped_column(Text, default="")
     refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
     token_expiry: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     connected_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 

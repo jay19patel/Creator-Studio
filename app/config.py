@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     google_client_id: str = ""
     google_client_secret: str = ""
-    google_redirect_uri: str = "http://127.0.0.1:8084/auth/callback"
+    google_redirect_uri: str = "http://127.0.0.1:8084/channel/callback"
     base_url: str = "http://127.0.0.1:8084"
 
     desktop_local_mode: bool = True
@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     ollama_api_base: str = "http://127.0.0.1:11434"
     ffmpeg_path: str = ""
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
+    sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
 
     @property
     def data_path(self) -> Path:

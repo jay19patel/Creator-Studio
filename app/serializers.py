@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
-from app.models import BackgroundJob, ContentAsset, NewsIdea, VideoComment, YouTubeVideo
+from app.models import BackgroundJob, ContentAsset, NewsIdea, VideoComment, YouTubeChannel, YouTubeVideo
+from app.youtube.service import build_youtube_studio_url
+
+
+def channel_profile_to_dict(channel: YouTubeChannel) -> dict:
+    """Serialize a linked YouTube channel's identity for the sidebar and status views."""
+    channel_id = channel.channel_id or ""
+    return {
+        "id": channel.id,
+        "channel_id": channel_id,
+        "channel_title": channel.channel_title,
+        "thumbnail_url": channel.thumbnail_url or "",
+        "studio_url": build_youtube_studio_url(channel_id),
+        "last_synced_at": channel.last_synced_at.isoformat() if channel.last_synced_at else None,
+        "is_syncing": not channel_id or channel_id.startswith("pending-"),
+    }
 
 
 def asset_to_dict(asset: ContentAsset) -> dict:

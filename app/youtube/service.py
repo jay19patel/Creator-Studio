@@ -44,6 +44,29 @@ CHANNEL_SCOPES = [
 ]
 
 
+YOUTUBE_STUDIO_BASE_URL = "https://studio.youtube.com/"
+
+
+def extract_channel_thumbnail(channel_info: dict) -> str:
+    """Return the best available avatar URL from a YouTube channels().list item."""
+    thumbnails = channel_info.get("snippet", {}).get("thumbnails", {})
+    if not isinstance(thumbnails, dict):
+        return ""
+    for size in ("medium", "high", "default"):
+        entry = thumbnails.get(size)
+        if isinstance(entry, dict) and entry.get("url"):
+            return str(entry["url"])
+    return ""
+
+
+def build_youtube_studio_url(channel_id: str) -> str:
+    """Build the official YouTube Studio URL for a linked channel."""
+    cleaned_id = (channel_id or "").strip()
+    if not cleaned_id or cleaned_id.startswith("pending-"):
+        return YOUTUBE_STUDIO_BASE_URL
+    return f"https://studio.youtube.com/channel/{cleaned_id}"
+
+
 def _credentials_for(channel: YouTubeChannel) -> Credentials:
     s = get_settings()
     return Credentials(

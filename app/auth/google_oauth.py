@@ -23,8 +23,10 @@ def _client_config() -> dict:
     }
 
 
-def build_flow(scopes: list[str], state: str | None = None) -> Flow:
-    flow = Flow.from_client_config(_client_config(), scopes=scopes, state=state)
+def build_flow(scopes: list[str], state: str | None = None, code_verifier: str | None = None) -> Flow:
+    """`code_verifier` must be the one from the flow that built the sign-in URL (PKCE), or
+    Google rejects the token exchange with "Missing code verifier"."""
+    flow = Flow.from_client_config(_client_config(), scopes=scopes, state=state, code_verifier=code_verifier)
     flow.redirect_uri = get_settings().google_redirect_uri
     return flow
 

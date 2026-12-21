@@ -8,6 +8,8 @@ app.jobs.track_job so the Jobs view shows live status.
 from __future__ import annotations
 
 import datetime as dt
+import logging
+import threading
 
 from app.database import SessionLocal
 from app.jobs import track_job
@@ -22,7 +24,31 @@ from app.models import (
     YouTubeVideo,
 )
 from app.worker import enqueue
-from app.youtube.service import YouTubeService, parse_duration
+from app.youtube.service import YouTubeService, extract_channel_thumbnail, parse_duration
+
+logger = logging.getLogger(__name__)
+
+_active_sync_lock = threading.Lock()
+_active_channel_syncs: set[int] = set()
+
+
+def is_channel_sync_active(channel_db_id: int) -> bool:
+    """Return True if a YouTube sync is currently running for this channel."""
+    with _active_sync_lock:
+        return channel_db_id in _active_channel_syncs
+
+
+def _mark_sync_started(channel_db_id: int) -> bool:
+    with _active_sync_lock:
+        if channel_db_id in _active_channel_syncs:
+            return False
+        _active_channel_syncs.add(channel_db_id)
+        return True
+
+
+def _mark_sync_finished(channel_db_id: int) -> None:
+    with _active_sync_lock:
+        _active_channel_syncs.discard(channel_db_id)
 
 
 def _utcnow() -> dt.datetime:
@@ -330,6 +356,9 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
       - Publishing a rendered ContentAsset to this channel (videos().insert) —
         must be gated behind an explicit user confirmation, never automatic.
     """
+    if not _mark_sync_started(channel_db_id):
+        logger.info("youtube_channel_sync_skipped_already_running", extra={"channel_db_id": channel_db_id})
+        return
     db = SessionLocal()
     try:
         with track_job(db, task_name="sync_youtube_channel", related_kind="youtube_channel", related_id=channel_db_id) as job:
@@ -347,6 +376,7 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
 
             channel.channel_id = info["id"]
             channel.channel_title = info.get("snippet", {}).get("title", channel.channel_title)
+            channel.thumbnail_url = extract_channel_thumbnail(info) or channel.thumbnail_url
             db.commit()
 
             uploads_playlist = info.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
@@ -405,7 +435,31 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                         comment.like_count = c["like_count"]
                         comment.published_at = _parse_rfc3339(c["published_at"])
                         comment.synced_at = _utcnow()
-                db.commit()
+            channel.last_synced_at = _utcnow()
+            db.commit()
+    finally:
+        db.close()
+        _mark_sync_finished(channel_db_id)
+
+
+def task_refresh_channel_profile(channel_db_id: int) -> None:
+    """Refresh only a linked channel's id, title, and avatar thumbnail."""
+    db = SessionLocal()
+    try:
+        channel = db.get(YouTubeChannel, channel_db_id)
+        if channel is None:
+            return
+        svc = YouTubeService(channel, db)
+        info = svc.fetch_my_channel()
+        if not info:
+            logger.warning("youtube_channel_profile_empty", extra={"channel_db_id": channel_db_id})
+            return
+        channel.channel_id = info["id"]
+        channel.channel_title = info.get("snippet", {}).get("title", channel.channel_title)
+        channel.thumbnail_url = extract_channel_thumbnail(info) or channel.thumbnail_url
+        db.commit()
+    except Exception:
+        logger.warning("youtube_channel_profile_refresh_failed", extra={"channel_db_id": channel_db_id}, exc_info=True)
     finally:
         db.close()
 

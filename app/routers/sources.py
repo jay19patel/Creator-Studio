@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -9,6 +9,7 @@ from starlette.exceptions import HTTPException
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.models import ContentAsset, NewsIdea, User, YouTubeChannel
+from app.pagination import paginate_items
 from app.routers.channel import _tag_breakdown
 from app.serializers import asset_to_dict, idea_to_dict
 from app.tasks import task_render_script_video, task_research_daily_news
@@ -33,12 +34,28 @@ def _owned_idea(db: Session, user: User, idea_id: int) -> NewsIdea:
 
 
 @router.get("")
-def sources_home(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def sources_home(
+    source_filter: str = Query("all", alias="filter"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return filtered, paginated content ideas and top-performing tags."""
     ideas = (
         db.execute(select(NewsIdea).where(NewsIdea.owner_id == user.id).order_by(NewsIdea.created_at.desc()))
         .scalars()
         .all()
     )
+    active_filter = source_filter.strip().lower()
+    if active_filter == "news":
+        filtered_ideas = [i for i in ideas if i.source_kind == "news"]
+    elif active_filter in ("new", "used"):
+        filtered_ideas = [i for i in ideas if i.status == active_filter]
+    else:
+        filtered_ideas = ideas
+    ideas_page = paginate_items([idea_to_dict(i) for i in filtered_ideas], page=page, page_size=page_size)
+
     channels = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id)).scalars().all()
     top_tags = []
     for c in channels:
@@ -51,7 +68,8 @@ def sources_home(user: User = Depends(get_current_user), db: Session = Depends(g
         "news": sum(1 for i in ideas if i.source_kind == "news"),
     }
     return {
-        "ideas": [idea_to_dict(i) for i in ideas],
+        "ideas": ideas_page["items"],
+        "ideas_page": ideas_page,
         "top_tags": top_tags[:3],
         "source_counts": source_counts,
     }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections import defaultdict
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -18,9 +18,11 @@ from app.auth.google_oauth import _oauth_done_html, build_flow
 from app.config import get_settings
 from app.content_tags import VIDEO_TAGS
 from app.database import get_db
+from app.date_filters import as_utc, get_range_cutoff, is_in_range, normalize_range, range_label, range_options_payload
 from app.models import User, YouTubeChannel, YouTubeVideo
-from app.serializers import comment_to_dict, video_to_dict
-from app.tasks import task_sync_youtube_channel
+from app.pagination import paginate_items
+from app.serializers import channel_profile_to_dict, comment_to_dict, video_to_dict
+from app.tasks import is_channel_sync_active, task_sync_youtube_channel
 from app.worker import enqueue
 from app.youtube.service import CHANNEL_SCOPES
 
@@ -54,7 +56,18 @@ def _tag_breakdown(videos: list[YouTubeVideo]) -> list[dict]:
     return rows
 
 
-def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict]) -> dict:
+def _compute_trend(videos: list[YouTubeVideo], cutoff: dt.datetime | None) -> list[dict]:
+    daily_totals: dict[str, int] = defaultdict(int)
+    cutoff_date = cutoff.date() if cutoff is not None else None
+    for v in videos:
+        for snap in v.snapshots:
+            if cutoff_date is not None and snap.snapshot_date < cutoff_date:
+                continue
+            daily_totals[snap.snapshot_date.isoformat()] += snap.view_count
+    return [{"date": d, "views": daily_totals[d]} for d in sorted(daily_totals.keys())]
+
+
+def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict], cutoff: dt.datetime | None = None) -> dict:
     total_views = sum(v.view_count for v in videos)
     total_likes = sum(v.like_count for v in videos)
     total_comments = sum(v.comment_count for v in videos)
@@ -63,11 +76,7 @@ def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict]) -> dict:
     avg_views = total_views // count if count else 0
     max_tag_views = max((r["avg_views"] for r in breakdown), default=0)
 
-    daily_totals: dict[str, int] = defaultdict(int)
-    for v in videos:
-        for snap in v.snapshots:
-            daily_totals[snap.snapshot_date.isoformat()] += snap.view_count
-    trend = [{"date": d, "views": daily_totals[d]} for d in sorted(daily_totals.keys())[-14:]]
+    trend = _compute_trend(videos, cutoff)
     top_video = max(videos, key=lambda v: v.view_count, default=None)
 
     return {
@@ -86,24 +95,66 @@ def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict]) -> dict:
 
 
 @router.get("/api/channel")
-def channel_home(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def channel_home(
+    range_key: str = Query("all", alias="range"),
+    videos_page: int = Query(1, ge=1),
+    videos_page_size: int = Query(10, ge=1, le=100),
+    tags_page: int = Query(1, ge=1),
+    tags_page_size: int = Query(5, ge=1, le=50),
+    q: str = Query(""),
+    tag: str = Query("all"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return local-DB analytics, paginated tag breakdown, and paginated videos for linked channels."""
+    active_range = normalize_range(range_key)
+    cutoff = get_range_cutoff(active_range)
+    query_text = q.strip().lower()
+    tag_filter = tag.strip().lower()
+    s = get_settings()
+
     channels = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id)).scalars().all()
     items = []
+    min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     for c in channels:
-        breakdown = _tag_breakdown(c.videos)
-        summary = _channel_summary(c.videos, breakdown)
-        videos_sorted = sorted(c.videos, key=lambda v: v.published_at or dt.datetime.min.replace(tzinfo=dt.timezone.utc), reverse=True)
+        in_range_videos = [v for v in c.videos if is_in_range(v.published_at, cutoff)]
+        breakdown = _tag_breakdown(in_range_videos)
+        breakdown_page = paginate_items(breakdown, page=tags_page, page_size=tags_page_size)
+        summary = _channel_summary(in_range_videos, breakdown, cutoff=cutoff)
+
+        filtered_videos = in_range_videos
+        if tag_filter and tag_filter != "all":
+            filtered_videos = [v for v in filtered_videos if (v.content_tag or "untagged").lower() == tag_filter]
+        if query_text:
+            filtered_videos = [v for v in filtered_videos if query_text in (v.title or "").lower()]
+
+        videos_sorted = sorted(filtered_videos, key=lambda v: as_utc(v.published_at) or min_dt, reverse=True)
+        videos_paged = paginate_items(
+            [video_to_dict(v) for v in videos_sorted],
+            page=videos_page,
+            page_size=videos_page_size,
+        )
+        profile = channel_profile_to_dict(c)
+        profile["is_syncing"] = profile["is_syncing"] or is_channel_sync_active(c.id)
         items.append(
             {
-                "id": c.id,
-                "channel_id": c.channel_id,
-                "channel_title": c.channel_title,
+                **profile,
+                "sync_interval_minutes": s.sync_interval_minutes,
                 "summary": summary,
-                "breakdown": breakdown,
-                "videos": [video_to_dict(v) for v in videos_sorted],
+                "breakdown": breakdown_page["items"],
+                "breakdown_page": breakdown_page,
+                "videos": videos_paged["items"],
+                "videos_page": videos_paged,
             }
         )
-    return {"channels": items, "tags": VIDEO_TAGS}
+    return {
+        "channels": items,
+        "tags": VIDEO_TAGS,
+        "range": active_range,
+        "range_label": range_label(active_range),
+        "range_options": range_options_payload(),
+        "sync_interval_minutes": s.sync_interval_minutes,
+    }
 
 
 @router.get("/channel/connect")
@@ -114,6 +165,7 @@ def connect_channel(request: Request, user: User = Depends(get_current_user)):
     flow = build_flow(CHANNEL_SCOPES)
     auth_url, state = flow.authorization_url(access_type="offline", prompt="consent")
     request.session["channel_oauth_state"] = state
+    request.session["channel_code_verifier"] = flow.code_verifier
     return RedirectResponse(auth_url)
 
 
@@ -124,7 +176,7 @@ def channel_callback(
     if state != request.session.get("channel_oauth_state"):
         return _oauth_done_html("Invalid OAuth state", "Please try connecting your channel again from Creator Studio.")
 
-    flow = build_flow(CHANNEL_SCOPES, state=state)
+    flow = build_flow(CHANNEL_SCOPES, state=state, code_verifier=request.session.get("channel_code_verifier"))
     flow.fetch_token(code=code)
     creds = flow.credentials
 
@@ -141,16 +193,43 @@ def channel_callback(
     db.commit()
     db.refresh(channel)
     request.session.pop("channel_oauth_state", None)
+    request.session.pop("channel_code_verifier", None)
     enqueue(task_sync_youtube_channel, channel.id)
     return _oauth_done_html("YouTube channel connected", "Sync started. Return to Creator Studio to view your videos.")
 
 
+@router.post("/api/channel/sync-all")
+def sync_all_channels(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Queue a background sync for every connected channel not already syncing."""
+    channels = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id)).scalars().all()
+    queued = 0
+    for channel in channels:
+        if is_channel_sync_active(channel.id):
+            continue
+        enqueue(task_sync_youtube_channel, channel.id)
+        queued += 1
+    return {"ok": True, "queued": queued, "total": len(channels)}
+
+
 @router.post("/api/channel/{channel_db_id}/sync")
 def sync_channel(channel_db_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Queue a background sync for one connected channel."""
     channel = db.get(YouTubeChannel, channel_db_id)
     if channel is None or channel.owner_id != user.id:
         raise HTTPException(status_code=404)
+    if is_channel_sync_active(channel.id):
+        return {"ok": True, "already_running": True}
     enqueue(task_sync_youtube_channel, channel.id)
+    return {"ok": True, "already_running": False}
+
+
+@router.delete("/api/channel/{channel_db_id}")
+def disconnect_channel(channel_db_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    channel = db.get(YouTubeChannel, channel_db_id)
+    if channel is None or channel.owner_id != user.id:
+        raise HTTPException(status_code=404)
+    db.delete(channel)
+    db.commit()
     return {"ok": True}
 
 
@@ -175,7 +254,15 @@ def set_video_tag(
 
 
 @router.get("/api/channel/videos/{video_db_id}/comments")
-def video_comments(video_db_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def video_comments(
+    video_db_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return paginated local-DB comments for one synced video."""
     video = _owned_video(db, user, video_db_id)
     comments = sorted(video.comments, key=lambda c: c.like_count, reverse=True)
-    return {"video": video_to_dict(video), "comments": [comment_to_dict(c) for c in comments]}
+    comments_page = paginate_items([comment_to_dict(c) for c in comments], page=page, page_size=page_size)
+    return {"video": video_to_dict(video), "comments": comments_page["items"], "comments_page": comments_page}

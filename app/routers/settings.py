@@ -1,13 +1,31 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import json
+import tempfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
 from app.config import Settings, get_settings, update_user_settings
+from app.db_backup import (
+    MAX_IMPORT_BYTES,
+    DatabaseBackupError,
+    cleanup_temp_export,
+    export_database_to_temp,
+    get_database_info,
+    import_sqlite_database,
+)
 from app.models import User
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+ALLOWED_SYNC_INTERVALS = (0, 5, 15, 60)
 
 
 class SettingsUpdate(BaseModel):
@@ -21,6 +39,7 @@ class SettingsUpdate(BaseModel):
     ffmpeg_path: str | None = None
     workspace_dir: str | None = None
     setup_dismissed: bool | None = None
+    sync_interval_minutes: int | None = None
 
 
 def _settings_view(s: Settings) -> dict:
@@ -42,6 +61,8 @@ def _settings_view(s: Settings) -> dict:
         "settings_file": str(s.settings_file),
         "has_encryption_key": bool(s.encryption_key),
         "setup_dismissed": s.setup_dismissed,
+        "sync_interval_minutes": s.sync_interval_minutes,
+        "sync_interval_options": list(ALLOWED_SYNC_INTERVALS),
     }
 
 
@@ -78,5 +99,102 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
     if payload.setup_dismissed is not None:
         updates["setup_dismissed"] = payload.setup_dismissed
 
+    if payload.sync_interval_minutes is not None:
+        if payload.sync_interval_minutes not in ALLOWED_SYNC_INTERVALS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Auto-sync interval must be one of: {', '.join(str(x) for x in ALLOWED_SYNC_INTERVALS)} minutes.",
+            )
+        updates["sync_interval_minutes"] = payload.sync_interval_minutes
+
     updated = update_user_settings(updates)
     return _settings_view(updated)
+
+
+class GoogleJson(BaseModel):
+    json_text: str
+
+
+@router.post("/google-json")
+def import_google_client_json(payload: GoogleJson, user: User = Depends(get_current_user)):
+    """Fill Client ID/Secret from the OAuth client JSON downloaded in Google Cloud Console."""
+    try:
+        data = json.loads(payload.json_text[:50_000])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="This file is not valid JSON.")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="This file is not valid JSON.")
+    if data.get("type") == "service_account":
+        raise HTTPException(
+            status_code=400,
+            detail="This is a service-account key. Create an OAuth client ID (type: Desktop app) and download that JSON instead.",
+        )
+    kind = "web" if "web" in data else "installed"
+    cfg = data.get(kind)
+    if not isinstance(cfg, dict) or not cfg.get("client_id") or not cfg.get("client_secret"):
+        raise HTTPException(
+            status_code=400,
+            detail="No client_id / client_secret found. Download the OAuth client JSON from Google Cloud Console > APIs & Services > Credentials.",
+        )
+    updated = update_user_settings(
+        {"google_client_id": str(cfg["client_id"]).strip(), "google_client_secret": str(cfg["client_secret"]).strip()}
+    )
+    # Desktop-app clients accept any loopback address; web clients must list ours exactly.
+    warning = ""
+    if kind == "web" and updated.google_redirect_uri not in cfg.get("redirect_uris", []):
+        warning = f"This is a Web client. Add {updated.google_redirect_uri} under Authorized redirect URIs in Google Cloud Console, or use a Desktop app client."
+    return {**_settings_view(updated), "client_type": kind, "project_id": cfg.get("project_id", ""), "warning": warning}
+
+
+@router.get("/database/info")
+def database_info(user: User = Depends(get_current_user)):
+    """Return local SQLite database file details and row counts."""
+    try:
+        return get_database_info()
+    except DatabaseBackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/database/export")
+def export_database(user: User = Depends(get_current_user)):
+    """Download a consistent snapshot backup of the local SQLite database."""
+    try:
+        temp_path, filename = export_database_to_temp()
+    except DatabaseBackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return FileResponse(
+        path=temp_path,
+        filename=filename,
+        media_type="application/octet-stream",
+        background=BackgroundTask(cleanup_temp_export, temp_path),
+    )
+
+
+@router.post("/database/import")
+async def import_database(file: UploadFile = File(...), user: User = Depends(get_current_user)):
+    """Validate and import an uploaded Creator Studio SQLite database backup."""
+    tmp_path: Path | None = None
+    total_bytes = 0
+    chunk_size = 1024 * 1024
+    try:
+        with tempfile.NamedTemporaryFile(prefix="creator-studio-upload-", suffix=".db", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_IMPORT_BYTES:
+                    raise HTTPException(status_code=400, detail="Database file exceeds the 250 MB import limit.")
+                tmp.write(chunk)
+        result = import_sqlite_database(tmp_path)
+        from app.routers.dashboard import _PROFILE_REFRESH_ATTEMPTED
+
+        _PROFILE_REFRESH_ATTEMPTED.clear()
+        return result
+    except DatabaseBackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)

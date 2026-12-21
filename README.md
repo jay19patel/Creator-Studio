@@ -53,6 +53,6 @@ npm run build:mac
 ## YouTube connection (Optional)
 
 In Google Cloud Console, create an OAuth client and add the redirect URI shown on the in-app **Setup & Settings** page:
-- `http://127.0.0.1:8084/auth/callback`
+- `http://127.0.0.1:8084/channel/callback`
 
 Enable **YouTube Data API v3** (only needed for Channel analytics).
