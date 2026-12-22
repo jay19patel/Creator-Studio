@@ -525,7 +525,7 @@ def _build_section_fallback(
         if "instagram" in fb_lower:
             cta_line = "Subscribe for more tutorials & follow us on Instagram for daily updates!"
         elif "email" in fb_lower or "business" in fb_lower or "contact" in fb_lower:
-            cta_line = "Subscribe for weekly videos! Business & collaborations: add-your-email@example.com"
+            cta_line = "Subscribe for weekly videos! For business & collaborations, see the email in the About tab."
         elif "discord" in fb_lower or "community" in fb_lower or "telegram" in fb_lower:
             cta_line = "Subscribe & join our community link in the channel links to learn together!"
         elif fb:

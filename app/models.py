@@ -85,6 +85,10 @@ class ContentAsset(Base):
     approved_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_by: Mapped[str] = mapped_column(String(255), default="")
 
+    # {"script_hash": ..., "scenes": [{"text", "need", "hint", "asset_id"}]}: what each line of the script
+    # should show (B-roll / image / face clip) and which Asset library item fills it. See app/studio_engine/scene_plan.py.
+    scene_media: Mapped[str] = mapped_column(Text, default="")
+
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -125,6 +129,8 @@ class YouTubeChannel(Base):
     banner_tagline: Mapped[str] = mapped_column(String(120), default="")
     focus_topics: Mapped[str] = mapped_column(Text, default="")  # comma-separated; empty = auto from description/keywords/videos
     banner_last_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Banner studio choices (JSON): background (gradient | auto | asset:<id>), logo asset, title / tagline fonts.
+    banner_style: Mapped[str] = mapped_column(Text, default="")
 
     access_token_enc: Mapped[str] = mapped_column(Text, default="")
     refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
@@ -364,3 +370,28 @@ class ContentIdea(Base):
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MediaAsset(Base):
+    """One reusable file in the Asset library: music, B-roll, images, face clips, logos, sound effects.
+
+    Renders pick from here instead of a fixed bundled file. `use_count`/`last_used_at` let the picker
+    rotate, so consecutive videos don't all get the same track or clip.
+    """
+
+    __tablename__ = "media_assets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # music | broll | image | face | logo | sfx
+    title: Mapped[str] = mapped_column(String(255), default="")
+    tags: Mapped[str] = mapped_column(Text, default="")  # comma-separated; matched against script lines
+    file_path: Mapped[str] = mapped_column(String(1000))
+    size_bytes: Mapped[int] = mapped_column(default=0)
+    duration_s: Mapped[float] = mapped_column(default=0.0)
+    rights_confirmed: Mapped[bool] = mapped_column(default=False)  # "I own it or have a licence"
+
+    use_count: Mapped[int] = mapped_column(default=0)
+    last_used_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

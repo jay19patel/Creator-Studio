@@ -76,10 +76,36 @@ def asset_to_dict(asset: ContentAsset) -> dict:
     }
 
 
+TASK_LABELS = {
+    "cut_shorts_from_youtube": "Cutting a Short from a video",
+    "regenerate_video": "Remaking a video",
+    "render_script_video": "Rendering AI video",
+    "extract_script_from_video": "Writing a script from a video",
+    "generate_pdf_report": "Making a PDF pack",
+    "process_facecam_recording": "Editing your facecam video",
+    "check_copyright": "Copyright check",
+    "sync_youtube_channel": "Syncing YouTube channel",
+    "refresh_channel_banner": "Refreshing channel banner",
+    "advisor_review": "Studio advisor review",
+    "refresh_ideas": "Finding new video ideas",
+    "pipeline_research": "Pipeline · Research",
+    "pipeline_script": "Pipeline · Script",
+    "pipeline_production": "Pipeline · Making the video",
+    "pipeline_review": "Pipeline · Review",
+    "pipeline_publish": "Pipeline · Publishing",
+    "pipeline_learn": "Pipeline · Learning from stats",
+}
+
+
+def task_label(task_name: str) -> str:
+    return TASK_LABELS.get(task_name, task_name.replace("_", " ").capitalize())
+
+
 def job_to_dict(job: BackgroundJob) -> dict:
     return {
         "id": job.id,
         "task_name": job.task_name,
+        "label": task_label(job.task_name),
         "related_kind": job.related_kind,
         "related_id": job.related_id,
         "status": job.status,

@@ -9,10 +9,10 @@ from app import job_control, tasks
 from app.agents import growth, pipeline
 from app.auth.deps import get_current_user
 from app.database import get_db
-from app.models import BackgroundJob, ContentAsset, PipelineRun, User
+from app.models import BackgroundJob, ContentAsset, PipelineRun, User, YouTubeChannel
 from app.pagination import paginate_items
 from app.serializers import job_to_dict
-from app.worker import enqueue
+from app.worker import enqueue, pending_count
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -65,6 +65,81 @@ def _get_job(db: Session, job_id: int) -> BackgroundJob:
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return job
+
+
+def _typical_seconds(db: Session) -> dict[str, float]:
+    """Median run time of each task's last 20 successful runs: the basis for "about 2 min left"."""
+    rows = db.execute(
+        select(BackgroundJob.task_name, BackgroundJob.started_at, BackgroundJob.finished_at)
+        .where(BackgroundJob.status == "succeeded", BackgroundJob.finished_at.is_not(None))
+        .order_by(BackgroundJob.id.desc()).limit(400)
+    ).all()
+    by_task: dict[str, list[float]] = {}
+    for name, start, end in rows:
+        if len(by_task.setdefault(name, [])) < 20 and start and end:
+            by_task[name].append((end - start).total_seconds())
+    return {name: sorted(v)[len(v) // 2] for name, v in by_task.items() if v}
+
+
+def _related(db: Session, job: BackgroundJob) -> dict:
+    """What the job is working on, and where the UI should go to see it."""
+    kind, rid = job.related_kind, job.related_id
+    if kind == "content_asset" and rid:
+        a = db.get(ContentAsset, rid)
+        return {"title": a.title if a else f"Item #{rid}", "view": "script-detail", "id": rid}
+    if kind == "pipeline_run" and rid:
+        run = db.get(PipelineRun, rid)
+        asset = db.get(ContentAsset, run.asset_id) if run and run.asset_id else None
+        title = asset.title if asset else (pipeline.run_to_dict(run)["title"] if run else f"Run #{rid}")
+        return {"title": title, "view": "script-detail" if asset else "pipeline", "id": asset.id if asset else rid}
+    if kind == "youtube_channel" and rid:
+        ch = db.get(YouTubeChannel, rid)
+        return {"title": ch.channel_title if ch else "YouTube channel", "view": "channel-profile", "id": rid}
+    if kind == "advisor":
+        return {"title": "Dashboard brief", "view": "dashboard", "id": None}
+    return {"title": "", "view": "jobs", "id": None}
+
+
+@router.get("/active")
+def active_jobs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Everything running or paused right now, for the activity dock: progress, current step, time left."""
+    now = dt.datetime.now(dt.timezone.utc)
+    typical = _typical_seconds(db)
+    rows = db.execute(select(BackgroundJob).where(BackgroundJob.status.in_(_ACTIVE)).order_by(BackgroundJob.id.asc())).scalars().all()
+    items, seen = [], set()
+    for job in rows:
+        snap = job_control.snapshot(job.id)
+        if snap is not None:
+            outer = snap["job_ids"][0]
+            if outer in seen:
+                continue  # a task running inside a pipeline stage: shown once, under the stage
+            seen.add(outer)
+        started = job.started_at if job.started_at.tzinfo else job.started_at.replace(tzinfo=dt.timezone.utc)
+        elapsed = max(0.0, (now - started).total_seconds())
+        progress = snap["progress"] if snap else None
+        usual = typical.get(job.task_name)
+        if progress and progress >= 8 and elapsed > 3:
+            eta = elapsed * (100 - progress) / progress
+        elif usual:
+            eta = max(0.0, usual - elapsed)
+        else:
+            eta = None
+        items.append({
+            **_job_dict(job),
+            "progress": round(progress, 1) if progress is not None else None,
+            "estimated_progress": round(min(95.0, elapsed / usual * 100), 1) if progress is None and usual else None,
+            "step": (snap or {}).get("step") or ("Paused" if job.status == "paused" else "Working…"),
+            "elapsed_s": round(elapsed),
+            "eta_s": round(eta) if eta is not None else None,
+            "usual_s": round(usual) if usual else None,
+            "related": _related(db, job),
+        })
+    return {
+        "items": items,
+        "running": sum(1 for i in items if i["status"] == "running"),
+        "paused": sum(1 for i in items if i["status"] == "paused"),
+        "waiting": pending_count(),
+    }
 
 
 @router.get("")

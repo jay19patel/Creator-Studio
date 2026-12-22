@@ -1386,7 +1386,8 @@ def test_render_script_video_creates_mp4(tmp_path, monkeypatch):
     monkeypatch.setenv("CREATOR_STUDIO_DATA_DIR", str(tmp_path))
     client.post("/api/settings", json={"workspace_dir": str(tmp_path / "ws")})
 
-    def _fake_render(asset, *, workspace_dir, channel_handle="@test", channel_name="Test", requested_voice=""):
+    def _fake_render(asset, *, workspace_dir, channel_handle="@test", channel_name="Test", requested_voice="",
+                     music_path=None, sfx_path=None, scene_media=None):
         out = workspace_dir / "Shorts" / f"{asset.id:04d}-demo" / "video.mp4"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"1" * 2048)

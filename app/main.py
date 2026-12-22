@@ -9,6 +9,7 @@ from app.config import get_settings
 from app.database import Base, SessionLocal, drop_legacy_columns, engine, ensure_schema_columns
 from app.agents.pipeline import resume_interrupted_runs
 from app.jobs import mark_stale_running_jobs_failed
+from app.routers.assets import router as assets_router
 from app.routers.calendar import router as calendar_router
 from app.routers.channel import router as channel_router
 from app.routers.channel_profile import router as channel_profile_router
@@ -26,6 +27,7 @@ from app.routers.shorts import router as shorts_router
 from app.routers.strategy import router as strategy_router
 from app.routers.system import router as system_router
 from app.routers.trends import router as trends_router
+from app.routers.voices import router as voices_router
 from app.scheduler import start_scheduler, stop_scheduler
 from app.worker import shutdown_worker
 
@@ -86,4 +88,6 @@ app.include_router(settings_router)
 app.include_router(llm_router)
 app.include_router(files_router)
 app.include_router(library_router)
+app.include_router(assets_router)
+app.include_router(voices_router)
 app.include_router(system_router)

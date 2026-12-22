@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 from app.agents import growth
 from app.database import SessionLocal
 from app.date_filters import as_utc
-from app.job_control import JobCancelled, checkpoint
+from app.job_control import JobCancelled, checkpoint, report
 from app.jobs import track_job
 from app.llm import complete_with_provider, extract_json
 from app import job_control
@@ -334,6 +334,9 @@ def _learn(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     return None
 
 
+_STAGE_STEP = {S.research: "Researching the idea", S.script: "Writing the script", S.production: "Making the video",
+               S.review: "Checking copyright", S.publish: "Uploading to YouTube", S.learn: "Reading new YouTube stats"}
+
 HANDLERS = {S.research: _research, S.script: _script, S.production: _production, S.review: _review, S.publish: _publish, S.learn: _learn}
 
 
@@ -356,6 +359,7 @@ def advance_run(run_id: int) -> None:
         try:
             with track_job(db, task_name=f"pipeline_{stage.value}", related_kind="pipeline_run", related_id=run_id):
                 checkpoint()
+                report(3, _STAGE_STEP[stage])
                 hold = HANDLERS[stage](db, run, ck)
         except Exception as exc:
             db.rollback()

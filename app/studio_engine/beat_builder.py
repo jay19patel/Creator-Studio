@@ -91,7 +91,12 @@ def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, ti
     return {"type": "question", "lines": [_smart_truncate(chunk, 76), f"Step {index}"]}, "base"
 
 
-def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dict[str, Any]]:
+def _build_beats_heuristic(title: str, script_text: str, style: str, per_line: bool = False) -> list[dict[str, Any]]:
+    if per_line:
+        # One beat per sentence, so each headline matches the file attached to that line (see scene_plan).
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
+        if 1 < len(sentences) <= 12:
+            return _beats_from_segments(title, sentences, style)
     raw_segments = [seg.strip() for seg in re.split(r"\n{2,}|\n(?=(?:hook|step|point|tip|cta|fix|problem)\b)", script_text, flags=re.I) if seg.strip()]
     if len(raw_segments) == 1:
         sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
@@ -117,7 +122,10 @@ def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dic
 
     if len(raw_segments) == 1:
         raw_segments.append("Follow for more practical breakdowns and comment GUIDE to get the checklist.")
+    return _beats_from_segments(title, raw_segments, style)
 
+
+def _beats_from_segments(title: str, raw_segments: list[str], style: str) -> list[dict[str, Any]]:
     beats: list[dict[str, Any]] = []
     total = len(raw_segments)
     for idx, chunk in enumerate(raw_segments):
@@ -177,9 +185,14 @@ def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
-def build_short_beats(title: str, script_text: str, *, style: str = "explainer") -> tuple[str, list[dict[str, Any]]]:
-    """Build `(topic, beats)` for a 9:16 Short using the configured LLM or deterministic fallback."""
+def build_short_beats(title: str, script_text: str, *, style: str = "explainer", per_line: bool = False) -> tuple[str, list[dict[str, Any]]]:
+    """Build `(topic, beats)` for a 9:16 Short using the configured LLM or deterministic fallback.
+
+    `per_line` (used when script lines have Asset library files attached) keeps the script's own words and
+    makes one beat per sentence, so overlays can be timed to the spoken line and match its headline."""
     topic = " ".join((title or "Creator Short").split()[:3]).strip() or "short"
+    if per_line:
+        return topic, _build_beats_heuristic(title, script_text, style, per_line=True)
     if get_settings().llm_model:
         visual_guide = "\n".join(f"- {key}: {desc}" for key, (_, desc) in VISUALS.items() if key != "brand")
         prompt = (

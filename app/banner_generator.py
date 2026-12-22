@@ -76,12 +76,56 @@ BANNER_THEMES: dict[str, dict[str, Any]] = {
 
 THEME_ORDER: list[str] = list(BANNER_THEMES.keys())
 
+_FONT_DIR = Path(__file__).resolve().parent / "studio_engine" / "explainer" / "fonts"
+_GUJARATI_SYSTEM_FONT = Path("/System/Library/Fonts/Supplemental/Gujarati Sangam MN.ttc")
+
+# id -> (label, file, variable-font weight name or None). Bundled under the SIL Open Font Licence.
+BUILTIN_FONTS: dict[str, tuple[str, Path, str | None]] = {
+    "inter-black": ("Inter Tight · Black", _FONT_DIR / "InterTight.ttf", "Black"),
+    "inter-bold": ("Inter Tight · Bold", _FONT_DIR / "InterTight.ttf", "Bold"),
+    "inter-medium": ("Inter Tight · Medium", _FONT_DIR / "InterTight.ttf", "Medium"),
+    "serif": ("Instrument Serif", _FONT_DIR / "InstrumentSerif-Regular.ttf", None),
+    "serif-italic": ("Instrument Serif · Italic", _FONT_DIR / "InstrumentSerif-Italic.ttf", None),
+    "mono": ("JetBrains Mono · Bold", _FONT_DIR / "JetBrainsMono-Variable.ttf", "Bold"),
+    "devanagari": ("Noto Sans Devanagari · Bold (Hindi)", _FONT_DIR / "NotoSansDevanagari.ttf", "Bold"),
+}
+if _GUJARATI_SYSTEM_FONT.exists():
+    BUILTIN_FONTS["gujarati"] = ("Gujarati Sangam (macOS)", _GUJARATI_SYSTEM_FONT, None)
+
 _FONT_CANDIDATES: tuple[str, ...] = (
     "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 )
+_DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+_GUJARATI = re.compile(r"[\u0A80-\u0AFF]")
+
+
+def load_font_file(path: str | Path, size: int, weight: str | None = None) -> ImageFont.FreeTypeFont:
+    font = ImageFont.truetype(str(path), size=size)
+    if weight:
+        try:
+            font.set_variation_by_name(weight)
+        except (OSError, ValueError):
+            pass  # static font or unknown weight: use it as is
+    return font
+
+
+def font_for_text(text: str, choice: tuple[str | Path, str | None] | None, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """The chosen font, swapped for a Hindi / Gujarati one when the text is in that script and needs it."""
+    if _GUJARATI.search(text or "") and "gujarati" in BUILTIN_FONTS:
+        _label, path, weight = BUILTIN_FONTS["gujarati"]
+        return load_font_file(path, size, weight)
+    if _DEVANAGARI.search(text or "") and (choice is None or "Devanagari" not in str(choice[0])):
+        _label, path, weight = BUILTIN_FONTS["devanagari"]
+        return load_font_file(path, size, weight)
+    if choice is None:
+        return _load_font(size)
+    try:
+        return load_font_file(choice[0], size, choice[1])
+    except OSError:
+        return _load_font(size)  # unreadable upload: fall back instead of failing the render
 
 
 def pick_next_theme(current_index: int, forced_theme: str = "") -> tuple[str, int]:
@@ -94,6 +138,11 @@ def pick_next_theme(current_index: int, forced_theme: str = "") -> tuple[str, in
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Default UI font for banners, thumbnails and captions: bundled Inter Tight Bold, else a system font."""
+    try:
+        return load_font_file(BUILTIN_FONTS["inter-bold"][1], size, "Bold")
+    except OSError:
+        pass
     for candidate in _FONT_CANDIDATES:
         path = Path(candidate)
         if path.exists():
@@ -134,15 +183,22 @@ def _slugify(value: str) -> str:
     return cleaned[:40] or "channel"
 
 
-def _fit_title_font(draw: ImageDraw.ImageDraw, text: str, max_width: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    size = 112
-    while size >= 56:
-        font = _load_font(size)
+def _fit_font(draw: ImageDraw.ImageDraw, text: str, max_width: int, choice, start: int, smallest: int):
+    size = start
+    while size >= smallest:
+        font = font_for_text(text, choice, size)
         bbox = draw.textbbox((0, 0), text, font=font)
         if (bbox[2] - bbox[0]) <= max_width:
             return font
         size -= 6
-    return _load_font(56)
+    return font_for_text(text, choice, smallest)
+
+
+def _cover(image: Image.Image, width: int, height: int) -> Image.Image:
+    scale = max(width / image.width, height / image.height)
+    resized = image.resize((max(width, round(image.width * scale)), max(height, round(image.height * scale))), Image.Resampling.LANCZOS)
+    left, top = (resized.width - width) // 2, (resized.height - height) // 2
+    return resized.crop((left, top, left + width, top + height))
 
 
 def render_channel_banner_png(
@@ -152,57 +208,75 @@ def render_channel_banner_png(
     handle: str = "",
     theme_key: str = "tech_blue",
     output_path: Path | None = None,
+    background_path: str | Path | None = None,
+    logo_path: str | Path | None = None,
+    title_font: tuple[str | Path, str | None] | None = None,
+    tagline_font: tuple[str | Path, str | None] | None = None,
+    preview: bool = False,
 ) -> Path:
-    """Render a crisp 2560x1440 YouTube banner PNG and return its file path."""
+    """Render a 2560x1440 YouTube banner PNG (1280x720 JPEG when `preview`) and return its path.
+
+    Optional Asset library inputs: a background photo (tinted with the theme so text stays readable),
+    a logo (left of the text) and title / tagline fonts as `(file, weight)`. All text stays inside
+    YouTube's 1546x423 safe zone, which every device shows.
+    """
     theme = BANNER_THEMES.get(theme_key, BANNER_THEMES["tech_blue"])
     img = _build_diagonal_gradient(theme)
+    if background_path and Path(background_path).is_file():
+        with Image.open(background_path) as photo:
+            img = _cover(photo.convert("RGB"), BANNER_WIDTH, BANNER_HEIGHT).convert("RGBA")
+        tint = _build_diagonal_gradient(theme)
+        tint.putalpha(150)  # brand colour wash keeps the theme and the title contrast
+        img = Image.alpha_composite(img, tint)
     overlay = Image.new("RGBA", (BANNER_WIDTH, BANNER_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Decorative soft translucent circles near edges (outside mobile center focus)
     accent = theme["accent"]
-    draw.ellipse((120, -40, 820, 660), fill=(*theme["bg3"], 70))
-    draw.ellipse((BANNER_WIDTH - 780, BANNER_HEIGHT - 640, BANNER_WIDTH - 80, BANNER_HEIGHT + 60), fill=(*accent, 58))
-    draw.ellipse((60, 520, 520, 980), outline=(255, 255, 255, 36), width=6)
-    draw.ellipse((BANNER_WIDTH - 540, 420, BANNER_WIDTH - 10, 950), outline=(255, 255, 255, 36), width=6)
-
-    # Subtle dot pattern outside the safe area
     safe_x = (BANNER_WIDTH - SAFE_WIDTH) // 2
     safe_y = (BANNER_HEIGHT - SAFE_HEIGHT) // 2
-    for gx in range(120, BANNER_WIDTH - 80, 84):
-        for gy in range(120, BANNER_HEIGHT - 80, 84):
-            if safe_x - 40 <= gx <= safe_x + SAFE_WIDTH + 40 and safe_y - 40 <= gy <= safe_y + SAFE_HEIGHT + 40:
-                continue
-            draw.ellipse((gx - 3, gy - 3, gx + 3, gy + 3), fill=(255, 255, 255, 24))
+    if not background_path:
+        # Decorative soft circles and dots outside the safe area (a photo background brings its own texture).
+        draw.ellipse((120, -40, 820, 660), fill=(*theme["bg3"], 70))
+        draw.ellipse((BANNER_WIDTH - 780, BANNER_HEIGHT - 640, BANNER_WIDTH - 80, BANNER_HEIGHT + 60), fill=(*accent, 58))
+        draw.ellipse((60, 520, 520, 980), outline=(255, 255, 255, 36), width=6)
+        draw.ellipse((BANNER_WIDTH - 540, 420, BANNER_WIDTH - 10, 950), outline=(255, 255, 255, 36), width=6)
+        for gx in range(120, BANNER_WIDTH - 80, 84):
+            for gy in range(120, BANNER_HEIGHT - 80, 84):
+                if safe_x - 40 <= gx <= safe_x + SAFE_WIDTH + 40 and safe_y - 40 <= gy <= safe_y + SAFE_HEIGHT + 40:
+                    continue
+                draw.ellipse((gx - 3, gy - 3, gx + 3, gy + 3), fill=(255, 255, 255, 24))
 
-    # Translucent dark glass panel strictly inside YouTube's 1546x423 safe box
     card_box = (safe_x + 28, safe_y + 24, safe_x + SAFE_WIDTH - 28, safe_y + SAFE_HEIGHT - 24)
-    draw.rounded_rectangle(card_box, radius=36, fill=(9, 13, 26, 92), outline=(255, 255, 255, 58), width=3)
+    draw.rounded_rectangle(card_box, radius=36, fill=(9, 13, 26, 110 if background_path else 92), outline=(255, 255, 255, 58), width=3)
 
-    # Centered title, accent rule, tagline, and @handle
-    display_title = (title or "CREATOR STUDIO").strip().upper()[:42]
-    title_font = _fit_title_font(draw, display_title, SAFE_WIDTH - 180)
-    cx = BANNER_WIDTH // 2
+    text_left, text_right = card_box[0] + 60, card_box[2] - 60
+    if logo_path and Path(logo_path).is_file():
+        with Image.open(logo_path) as raw_logo:
+            logo = raw_logo.convert("RGBA")
+        logo.thumbnail((240, 240), Image.Resampling.LANCZOS)
+        lx = card_box[0] + 56
+        ly = (card_box[1] + card_box[3]) // 2 - logo.height // 2
+        overlay.alpha_composite(logo, (lx, ly))
+        text_left = lx + logo.width + 48
+
+    cx = (text_left + text_right) // 2
     cy = BANNER_HEIGHT // 2
-
-    # Soft shadow behind title for crisp legibility
-    draw.text((cx, cy - 64), display_title, font=title_font, fill=(0, 0, 0, 120), anchor="mm")
-    draw.text((cx, cy - 68), display_title, font=title_font, fill=(*theme["text"], 255), anchor="mm")
-
-    # Accent divider bar
+    display_title = (title or "").strip()[:42]
+    display_title = display_title.upper() if title_font is None and not (_DEVANAGARI.search(display_title) or _GUJARATI.search(display_title)) else display_title
+    t_font = _fit_font(draw, display_title or " ", text_right - text_left, title_font, 120, 56)
+    draw.text((cx, cy - 64), display_title, font=t_font, fill=(0, 0, 0, 120), anchor="mm")
+    draw.text((cx, cy - 68), display_title, font=t_font, fill=(*theme["text"], 255), anchor="mm")
     draw.rounded_rectangle((cx - 95, cy + 8, cx + 95, cy + 17), radius=5, fill=(*accent, 255))
 
-    # Tagline
-    display_tagline = (tagline or "Tutorials • AI Tools • Coding Shorts").strip()[:64]
-    tag_font = _load_font(42)
-    draw.text((cx, cy + 72), display_tagline, font=tag_font, fill=(*theme["sub"], 255), anchor="mm")
+    display_tagline = (tagline or "").strip()[:64]
+    if display_tagline:
+        tag_font = _fit_font(draw, display_tagline, text_right - text_left, tagline_font, 46, 30)
+        draw.text((cx, cy + 74), display_tagline, font=tag_font, fill=(*theme["sub"], 255), anchor="mm")
 
-    # Optional handle
     clean_handle = (handle or "").strip()
     if clean_handle:
         handle_text = clean_handle if clean_handle.startswith("@") else f"@{clean_handle}"
-        handle_font = _load_font(32)
-        draw.text((cx, cy + 132), handle_text, font=handle_font, fill=(*accent, 255), anchor="mm")
+        draw.text((cx, cy + 134), handle_text, font=_load_font(32), fill=(*accent, 255), anchor="mm")
 
     composed = Image.alpha_composite(img, overlay).convert("RGB")
 
@@ -214,6 +288,9 @@ def render_channel_banner_png(
     else:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    composed.save(output_path, format="PNG", optimize=True)
+    if preview:
+        composed.resize((BANNER_WIDTH // 2, BANNER_HEIGHT // 2), Image.Resampling.LANCZOS).save(output_path, format="JPEG", quality=88)
+    else:
+        composed.save(output_path, format="PNG", optimize=True)
     logger.info("banner_png_rendered", extra={"path": str(output_path), "theme": theme_key})
     return output_path

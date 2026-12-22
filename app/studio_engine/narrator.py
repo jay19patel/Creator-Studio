@@ -12,7 +12,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from app.job_control import checkpoint
+from app.job_control import checkpoint, fraction
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,10 @@ _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_WORDS_RE = re.compile(
     r"\b(hai|hain|kya|mein|nahi|nhi|karo|kardo|karna|aap|aapka|hum|humara|"
     r"batao|bataiye|raha|rahi|rahe|hua|hui|chahiye|theek|thik|accha|achha|"
-    r"kaise|kaisa|kaun|kab|kitna|kyun|kyu|samjhe|bhejo|dekho|abhi|yeh|ye|aur)\b",
+    r"kaise|kaisa|kaun|kab|kitna|kyun|kyu|samjhe|bhejo|dekho|abhi|yeh|ye|aur|"
+    r"aaj|kal|ki|ka|ke|ko|se|bhi|toh|tum|aapko|hamara|apna|apni|lekin|kyunki|sirf|bahut|zyada|"
+    r"dekhenge|seekhenge|sikhenge|karenge|banayenge|samjhenge|doston|dosto|bhai|yaar|paisa|paise|"
+    r"kabhi|mat|agar|phir|jab|tab|wala|wali|hota|hoti|hoga|chalo|dekhte|samjho|matlab)\b",
     re.I,
 )
 
@@ -49,12 +52,29 @@ def detect_language(text: str) -> str:
     return "en"
 
 
+def voice_for_language(lang: str) -> str:
+    """The voice chosen in Settings -> Voices for this language (falls back to the built-in default)."""
+    from app.config import get_settings
+
+    return (getattr(get_settings(), f"voice_{lang}", "") or "").strip() or DEFAULT_VOICES.get(lang, DEFAULT_VOICES["en"])
+
+
 def detect_voice(text: str, requested_voice: str = "") -> str:
-    """Pick a matching Microsoft Edge Neural voice for English, Hindi/Hinglish, or Gujarati."""
+    """The voice for a whole script: the requested one, else the Settings voice for its main language."""
     candidate = requested_voice.strip()
     if candidate:
         return candidate
-    return DEFAULT_VOICES[detect_language(text)]
+    return voice_for_language(detect_language(text))
+
+
+def voice_label(voice: str) -> str:
+    if voice == "elevenlabs":
+        return "ElevenLabs"
+    if voice.startswith("openai:"):
+        return f"OpenAI TTS · {voice.split(':', 1)[1]}"
+    if voice.startswith("say:"):
+        return f"macOS · {voice[4:]}"
+    return f"Microsoft Edge · {voice}"
 
 
 def split_sentences(voiceovers: list[str]) -> list[tuple[str, float]]:
@@ -176,12 +196,33 @@ def _synth_openai(api_key: str, voice: str = "alloy"):
     return synth
 
 
-def _synth_macos_say(text: str) -> tuple[bytes, list[list[Any]]]:
-    """Offline last resort (macOS system voice). AIFF bytes: ffmpeg sniffs the real format when decoding."""
+def _synth_macos_say(text: str, voice: str = "") -> tuple[bytes, list[list[Any]]]:
+    """Offline macOS system voice (also the last resort). AIFF bytes: ffmpeg sniffs the real format when decoding."""
     with tempfile.TemporaryDirectory(prefix="cs-say-") as tmp:
         out = Path(tmp) / "line.aiff"
-        subprocess.run(["say", "-o", str(out), text], check=True, capture_output=True, timeout=60)
+        subprocess.run(["say", *(["-v", voice] if voice else []), "-o", str(out), text], check=True, capture_output=True, timeout=60)
         return out.read_bytes(), []
+
+
+def synth_for_voice(voice: str):
+    """A `synth(text) -> (audio_bytes, word_spans)` for any voice id: an Edge ShortName, "say:<Name>",
+    "elevenlabs" or "openai:<voice>". Paid voices raise when their key is missing, so the chain falls back."""
+    from app.config import get_settings
+
+    s = get_settings()
+
+    def missing(name: str):
+        def fail(_text: str):
+            raise RuntimeError(f"{name} key is not set in Settings.")
+        return fail
+
+    if voice == "elevenlabs":
+        return _synth_elevenlabs(s.elevenlabs_api_key, s.elevenlabs_voice_id) if s.elevenlabs_api_key else missing("ElevenLabs")
+    if voice.startswith("openai:"):
+        return _synth_openai(s.openai_api_key, voice.split(":", 1)[1]) if s.openai_api_key else missing("OpenAI")
+    if voice.startswith("say:"):
+        return lambda text: _synth_macos_say(text, voice[4:])
+    return _synth_edge(voice)
 
 
 def _narrate_lines(lines: list[tuple[str, float]], out_wav: Path, ffmpeg_bin: str, synth) -> list[dict[str, Any]]:
@@ -195,8 +236,9 @@ def _narrate_lines(lines: list[tuple[str, float]], out_wav: Path, ffmpeg_bin: st
             writer.setnchannels(1)
             writer.setsampwidth(2)
             writer.setframerate(SAMPLE_RATE)
-            for text, pause_s in lines:
+            for i, (text, pause_s) in enumerate(lines):
                 checkpoint()
+                fraction(i / len(lines), f"Recording voice-over {i + 1}/{len(lines)}")
                 mp3_bytes, word_spans = synth(text)
                 pcm_frames = _decode_mp3_to_pcm24k(mp3_bytes, work, ffmpeg_bin)
                 duration_s = len(pcm_frames) / 2.0 / SAMPLE_RATE
@@ -215,20 +257,28 @@ def _narrate_lines(lines: list[tuple[str, float]], out_wav: Path, ffmpeg_bin: st
 
 
 def narration_attempts(text: str, requested_voice: str = "") -> list[tuple[str, Any]]:
-    """Provider order: paid upgrades whose key is set in Settings (ElevenLabs, OpenAI), then free edge-tts."""
+    """Provider order: the voice chosen in Settings (any provider; ElevenLabs/OpenAI only work with their key),
+    then the free Edge voice for the script's language, then the offline macOS voice.
+
+    voice_mode "per_line" gives each sentence the Settings voice of its own language, for mixed
+    Hindi / Gujarati / English scripts. The whole narration still falls back together.
+    """
     from app.config import get_settings
 
-    s = get_settings()
-    voice = detect_voice(text, requested_voice)
     attempts: list[tuple[str, Any]] = []
-    if s.elevenlabs_api_key:
-        attempts.append(("ElevenLabs", _synth_elevenlabs(s.elevenlabs_api_key, s.elevenlabs_voice_id)))
-    if s.openai_api_key:
-        attempts.append(("OpenAI TTS · alloy", _synth_openai(s.openai_api_key)))
-    attempts.append((f"Microsoft Edge · {voice}", _synth_edge(voice)))
+    if not requested_voice and get_settings().voice_mode == "per_line":
+        langs = sorted({detect_language(t) for t, _ in split_sentences([text])})
+        label = "Per-line voices · " + ", ".join(f"{lang}: {voice_for_language(lang)}" for lang in langs)
+        attempts.append((label, lambda t: synth_for_voice(voice_for_language(detect_language(t)))(t)))
+    else:
+        voice = detect_voice(text, requested_voice)
+        attempts.append((voice_label(voice), synth_for_voice(voice)))
+    fallback = DEFAULT_VOICES[detect_language(text)]
+    attempts.append((voice_label(fallback), _synth_edge(fallback)))
     if shutil.which("say"):
         attempts.append(("macOS system voice", _synth_macos_say))
-    return attempts
+    seen: set[str] = set()
+    return [a for a in attempts if not (a[0] in seen or seen.add(a[0]))]
 
 
 def narrate_beats(

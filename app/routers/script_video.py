@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import re
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from app.models import ContentAsset, User, YouTubeChannel
 from app.pagination import paginate_items
 from app.serializers import asset_to_dict
 from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
+from app.samples import SAMPLES
+from app.studio_engine import scene_plan
 from app.styles import SCRIPT_VIDEO_STYLES
 from app.tasks import task_extract_script_from_video, task_render_script_video
 from app.worker import enqueue
@@ -129,15 +132,106 @@ def list_scripts(
     }
 
 
+class ScenePatch(BaseModel):
+    need: str | None = None
+    hint: str | None = None
+    asset_id: int | None = None
+    clear_asset: bool = False
+
+
+class PlanRequest(BaseModel):
+    use_ai: bool = True
+
+
+@router.get("/samples")
+def list_samples(user: User = Depends(get_current_user)):
+    """Starter scripts: an Hinglish system intro, an English tip and a Gujarati + English mix."""
+    return {"samples": [{"key": k, **v} for k, v in SAMPLES.items()]}
+
+
+@router.post("/samples/{key}")
+def create_from_sample(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sample = SAMPLES.get(key)
+    if sample is None:
+        raise HTTPException(status_code=404, detail="Sample not found.")
+    asset = ContentAsset(owner_id=user.id, title=sample["title"], kind="short", source_type="script",
+                         script_text=sample["text"], style=sample["style"], status="draft")
+    db.add(asset)
+    db.commit()
+    db.refresh(asset)
+    return {"script": _script_item_dict(asset)}
+
+
+@router.get("/{asset_id}/scenes")
+def get_scenes(asset_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Each script line, what it should show, the attached Asset library file, and what is still missing.
+    The first visit plans with quick rules; "Plan with AI" refines it."""
+    asset = _owned_script(db, user, asset_id)
+    plan = scene_plan.load_plan(asset)
+    if plan is None and (asset.script_text or "").strip():
+        plan = scene_plan.build_plan(db, asset, use_ai=False)
+    return scene_plan.describe(db, plan)
+
+
+@router.post("/{asset_id}/scenes/plan")
+def plan_scenes(asset_id: int, payload: PlanRequest | None = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    asset = _owned_script(db, user, asset_id)
+    if not (asset.script_text or "").strip():
+        raise HTTPException(status_code=400, detail="Write the script first.")
+    plan = scene_plan.build_plan(db, asset, use_ai=payload.use_ai if payload else True, keep=scene_plan.load_plan(asset))
+    return scene_plan.describe(db, plan)
+
+
+@router.put("/{asset_id}/scenes/{index}")
+def update_scene(asset_id: int, index: int, payload: ScenePatch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Change what one line needs, or attach / detach an Asset library file. Marks the line as your choice."""
+    from app.models import MediaAsset
+
+    asset = _owned_script(db, user, asset_id)
+    plan = scene_plan.load_plan(asset)
+    if plan is None or not 0 <= index < len(plan["scenes"]):
+        raise HTTPException(status_code=404, detail="Scene not found. Plan the scenes first.")
+    scene = plan["scenes"][index]
+    if payload.need is not None:
+        if payload.need not in scene_plan.NEEDS:
+            raise HTTPException(status_code=400, detail="Unknown scene type.")
+        scene["need"] = payload.need
+    if payload.hint is not None:
+        scene["hint"] = payload.hint.strip()[:200]
+    if payload.clear_asset:
+        scene["asset_id"] = None
+    elif payload.asset_id is not None:
+        media = db.get(MediaAsset, payload.asset_id)
+        if media is None or media.owner_id != user.id:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        scene["asset_id"] = media.id
+        if scene["need"] == "none":
+            scene["need"] = media.kind if media.kind in scene_plan.NEEDS else "image"
+    scene["manual"] = True
+    plan.pop("stale", None)
+    asset.scene_media = json.dumps(plan)
+    db.commit()
+    return scene_plan.describe(db, scene_plan.load_plan(asset))
+
+
 @router.get("/{asset_id}")
 def get_script(
     asset_id: int,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Return one saved script with word count and duration metadata."""
+    """Return one saved script with word count and duration metadata, plus its latest pipeline run
+    (research brief, stage, lesson) when it was made by the pipeline."""
+    from app.agents.pipeline import run_to_dict
+    from app.models import PipelineRun
+
     asset = _owned_script(db, user, asset_id)
-    return {"script": _script_item_dict(asset)}
+    run = db.execute(select(PipelineRun).where(PipelineRun.asset_id == asset.id).order_by(PipelineRun.id.desc())).scalars().first()
+    run_info = None
+    if run is not None:
+        ck = json.loads(run.checkpoint or "{}")
+        run_info = {**run_to_dict(run, asset), "research": ck.get("research"), "learn": ck.get("learn"), "publish": ck.get("publish")}
+    return {"script": _script_item_dict(asset), "run": run_info}
 
 
 @router.patch("/{asset_id}")
@@ -201,7 +295,7 @@ def generate_script_thumbnail(
     ch = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id).order_by(YouTubeChannel.id.asc())).scalars().first()
     asset.thumbnail_path = generate_asset_thumbnail(
         asset,
-        channel_name=ch.channel_title if ch else "NJ Tech Studio",
+        channel_name=ch.channel_title if ch else "",
         prefer_video_frame=prefer_frame,
     )
     db.commit()
@@ -278,7 +372,7 @@ def upload_script_to_youtube(
     asset.youtube_visibility = vis
 
     if not asset.thumbnail_path or not Path(asset.thumbnail_path).exists():
-        asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=channel.channel_title or "NJ Tech Studio")
+        asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=channel.channel_title or "")
     if not (asset.youtube_description or "").strip() or not (asset.youtube_tags or "").strip():
         meta = generate_youtube_metadata(asset, channel)
         asset.youtube_description = asset.youtube_description or meta["description"]

@@ -17,12 +17,13 @@ import threading
 from pathlib import Path
 
 from app.advisor_agent import generate_and_save_advisor_brief
-from app.banner_generator import pick_next_theme, render_channel_banner_png
+from app.banner_generator import pick_next_theme
 from app.channel_analysis import generate_full_brand_kit
 from app.database import SessionLocal
-from app.job_control import JobCancelled, checkpoint
+from app.job_control import JobCancelled, checkpoint, fraction, report, span
 from app.jobs import track_job
 from app.llm import classify_video_tag, complete
+from app import asset_library
 from app.media_store import asset_dir
 from app.models import (
     ChannelStrategy,
@@ -33,7 +34,7 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.studio_engine import audio_mux, media_tools, narrator
+from app.studio_engine import audio_mux, media_tools, narrator, scene_plan
 from app.studio_engine.images import generate_scene_image
 from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
@@ -124,6 +125,7 @@ def _run_asset_task(task_name: str, asset_id: int, body) -> None:
             db.commit()
             try:
                 checkpoint()
+                report(1, "Starting")
                 body(db, asset)
             except Exception as exc:
                 db.rollback()
@@ -177,6 +179,21 @@ def _attach_thumbnail_and_metadata(db, asset: ContentAsset) -> None:
         logger.warning("post_render_thumbnail_or_meta_failed", extra={"asset_id": asset.id}, exc_info=True)
 
 
+def _library_audio(db, asset: ContentAsset, kind: str) -> Path | None:
+    """Rotate background music / transition sound from the Asset library (None if the library has none)."""
+    pick = asset_library.pick(db, asset.owner_id, kind, f"{asset.style} {asset.title} {asset.script_text[:300]}")
+    if pick is None:
+        return None
+    asset_library.mark_used(db, [pick])
+    return Path(pick.file_path)
+
+
+def _scene_media(db, asset: ContentAsset) -> list[dict]:
+    media = scene_plan.attached_media(db, asset)
+    asset_library.mark_used(db, [m["asset"] for m in media])
+    return media
+
+
 def _pick_highlight(segments: list[dict]) -> tuple[float, float]:
     """15-60s highlight window: an LLM pass over the timed transcript, else the speech-density heuristic."""
     timed = "\n".join(f"[{s['start']:.0f}s] {s['text']}" for s in segments)[:6000]
@@ -209,13 +226,18 @@ def task_cut_shorts_from_youtube(asset_id: int) -> None:
         out_dir = asset_dir(asset.id, asset.title, "Shorts")
         with tempfile.TemporaryDirectory(prefix="cs-clip-") as tmp:
             work = Path(tmp)
+            span(2, 30, "Downloading the video")
             src = media_tools.download_media(asset.source_url, work)
+            span(30, 55, "Transcribing speech")
             segments = media_tools.transcribe(src)
+            span(55, 60, "Finding the best moment")
             start, end = _pick_highlight(segments)
             clip = work / "clip.mp4"
+            span(60, 75, "Cutting to 9:16")
             media_tools.cut_to_vertical(src, start, end, clip)
             final = out_dir / "video.mp4"
             cues = media_tools.caption_cues(segments, offset=start, window_end=end)
+            span(75, 97, "Adding captions")
             media_tools.finish_vertical(clip, final, work, cues=cues)
         asset.output_path = str(final)
         asset.script_text = media_tools.transcript_text(segments, start, end)
@@ -267,23 +289,31 @@ def task_regenerate_video(asset_id: int) -> None:
             raise ValueError("Source URL is required.")
         with tempfile.TemporaryDirectory(prefix="cs-regen-") as tmp:
             work = Path(tmp)
-            segments = media_tools.transcribe(media_tools.download_media(asset.source_url, work, audio_only=True))
+            span(2, 12, "Downloading the reference")
+            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
+            span(12, 25, "Transcribing speech")
+            segments = media_tools.transcribe(audio)
             transcript = media_tools.transcript_text(segments)
             if not transcript:
                 raise ValueError("No speech found in the source video.")
+            span(25, 40, "Writing an original script")
             asset.script_text = _rewrite_script(transcript, asset.title, _voice_notes(db, asset.owner_id))
             db.commit()
 
             chunks = _chunk_script(asset.script_text)
             voice_wav = work / "voice.wav"
+            span(40, 60, "Recording voice-over")
             units, _voice = narrator.narrate_beats(chunks, voice_wav, ffmpeg_bin=media_tools.ffmpeg_bin())
             images = []
+            span(60, 80, "Making scene images")
             for i, chunk in enumerate(chunks):
                 checkpoint()
+                fraction(i / len(chunks), f"Making scene images {i + 1}/{len(chunks)}")
                 img = work / f"scene{i:02d}.png"
                 generate_scene_image(chunk, img, index=i)
                 images.append(img)
             final = asset_dir(asset.id, asset.title, "Videos") / "video.mp4"
+            span(80, 97, "Putting the video together")
             media_tools.assemble_slideshow(images, _chunk_durations(chunks, units), voice_wav, final, work)
         asset.output_path = str(final)
         _attach_thumbnail_and_metadata(db, asset)
@@ -307,8 +337,8 @@ def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
         .first()
     )
     if ch is None:
-        return "@njtechstudio", "NJ Tech Studio"
-    title = (ch.channel_title or "NJ Tech Studio").strip()
+        return "", ""  # no channel linked: no made-up brand on the video
+    title = (ch.channel_title or "").strip()
     handle = (ch.handle or "").strip()
     if not handle:
         clean = "".join(c for c in title.lower() if c.isalnum()) or "creatorstudio"
@@ -355,6 +385,9 @@ def task_render_script_video(asset_id: int) -> None:
                     workspace_dir=get_settings().workspace_path,
                     channel_handle=handle,
                     channel_name=name,
+                    music_path=_library_audio(db, asset, "music"),
+                    sfx_path=_library_audio(db, asset, "sfx"),
+                    scene_media=_scene_media(db, asset),
                 )
             except (StudioRenderError, Exception) as exc:
                 asset.status = "failed"
@@ -404,11 +437,13 @@ def task_extract_script_from_video(asset_id: int) -> None:
             raise ValueError("Source URL is required.")
         with tempfile.TemporaryDirectory(prefix="cs-extract-") as tmp:
             work = Path(tmp)
-            transcript = media_tools.transcript_text(
-                media_tools.transcribe(media_tools.download_media(asset.source_url, work, audio_only=True))
-            )
+            span(2, 35, "Downloading the reference")
+            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
+            span(35, 70, "Transcribing speech")
+            transcript = media_tools.transcript_text(media_tools.transcribe(audio))
         if not transcript:
             raise ValueError("No speech found in the reference video.")
+        span(70, 97, "Writing the short script")
         try:
             script = complete(
                 "Condense this transcript into a spoken short-form video script of 120-160 words. Keep the same"
@@ -465,6 +500,7 @@ def task_generate_pdf_report(asset_id: int) -> None:
 
     def body(db, asset):
         out = asset_dir(asset.id, asset.title, "Reports") / "report.pdf"
+        span(10, 95, "Laying out the PDF")
         _render_pdf(asset, out)
         asset.output_path = str(out)
 
@@ -488,17 +524,25 @@ def task_process_facecam_recording(asset_id: int) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-facecam-") as tmp:
             work = Path(tmp)
             trimmed = work / "trimmed.mp4"
+            span(2, 30, "Removing pauses")
             media_tools.trim_to_vertical(src, media_tools.detect_speech_spans(src), trimmed)
+            span(30, 55, "Transcribing for captions")
             try:
-                cues = media_tools.caption_cues(media_tools.transcribe(trimmed))
+                segments = media_tools.transcribe(trimmed)
             except media_tools.MediaToolError:
                 logger.warning("facecam_captions_skipped", extra={"asset_id": asset.id}, exc_info=True)
-                cues = []
-            music = None
-            if audio_mux.BUNDLED_MUSIC.exists():
-                music = audio_mux.level_music_track(audio_mux.BUNDLED_MUSIC, work / "music.wav", ffmpeg)
+                segments = []
+            # B-roll / image cutaways attached to script lines, shown while the matching words are spoken.
+            overlays = scene_plan.timed_overlays(_scene_media(db, asset), [w for s in segments for w in s["words"]])
+            if overlays:
+                span(55, 65, f"Adding {len(overlays)} cutaways")
+                media_tools.overlay_media(trimmed, overlays, work / "cutaways.mp4")
+                trimmed = work / "cutaways.mp4"
+            music_src = _library_audio(db, asset, "music")
+            music = audio_mux.level_music_track(music_src, work / "music.wav", ffmpeg) if music_src else None
             final = out_dir / "video.mp4"
-            media_tools.finish_vertical(trimmed, final, work, cues=cues, music=music)
+            span(65, 97, "Captions, music & loudness")
+            media_tools.finish_vertical(trimmed, final, work, cues=media_tools.caption_cues(segments), music=music)
         asset.output_path = str(final)
         _attach_thumbnail_and_metadata(db, asset)
         db.commit()
@@ -547,6 +591,9 @@ def task_check_copyright(asset_id: int) -> None:
                 issues.append(f"Risky keyword(s) found: {', '.join(matched_terms)}.")
             if not (asset.title or "").strip():
                 issues.append("Title is empty.")
+            unlicensed = [m["asset"].title for m in scene_plan.attached_media(db, asset) if not m["asset"].rights_confirmed]
+            if unlicensed:
+                issues.append(f"Confirm you own or licensed these files in the Asset library: {', '.join(unlicensed[:5])}.")
             if not asset.output_path:
                 issues.append("No rendered video file yet. Record in Facecam or render the video before scheduling.")
             else:
@@ -629,6 +676,7 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                 job.error = "channel not found"
                 return
 
+            span(2, 10, "Reading the channel")
             svc = YouTubeService(channel, db)
             info = svc.fetch_my_channel()
             if not info:
@@ -642,7 +690,10 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
             uploads_playlist = info.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
             if uploads_playlist:
                 video_ids = svc.fetch_uploaded_video_ids(uploads_playlist)
-                for item in svc.fetch_video_stats(video_ids):
+                stats = svc.fetch_video_stats(video_ids)
+                span(10, 98, "Syncing videos")
+                for n, item in enumerate(stats):
+                    fraction(n / max(1, len(stats)), f"Syncing videos {n + 1}/{len(stats)}")
                     video = (
                         db.query(YouTubeVideo)
                         .filter_by(channel_id=channel.id, video_id=item["id"])
@@ -754,11 +805,12 @@ def task_refresh_channel_banner(channel_db_id: int, forced_theme: str = "") -> N
                 kit = generate_full_brand_kit(channel, style=theme_key)
                 tagline = kit["tagline"]
 
-            png_path = render_channel_banner_png(
-                title=channel.channel_title,
-                tagline=tagline,
-                handle=channel.handle or "",
-                theme_key=theme_key,
+            # Same renderer and saved style as the Banner studio; only the colour theme rotates.
+            from app import banner_studio
+
+            png_path, background = banner_studio.render(
+                db, channel, style=banner_studio.load_style(channel), title=channel.channel_title,
+                tagline=tagline, theme_key=theme_key,
             )
 
             svc = YouTubeService(channel, db)
@@ -769,6 +821,8 @@ def task_refresh_channel_banner(channel_db_id: int, forced_theme: str = "") -> N
                 job.status = "failed"
                 job.error = str(exc)
                 return
+            if background is not None:
+                asset_library.mark_used(db, [background])
 
             channel.banner_url = banner_url
             channel.banner_theme_index = next_idx

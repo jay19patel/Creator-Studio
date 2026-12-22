@@ -229,3 +229,39 @@ def assemble_slideshow(images: list[Path], durations: list[float], voice_wav: Pa
     _run([ffmpeg_bin(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(voice_wav),
           "-vf", "format=yuv420p,fps=30", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:v", "libx264", "-preset", "veryfast",
           "-crf", "20", "-c:a", "aac", "-b:a", "160k", "-shortest", str(out)], timeout=1800)
+
+
+# Where a line's B-roll / image sits on an AI Short: the animated visual's area, below the headline.
+MEDIA_BOX = (60, 640, 960, 960)
+
+
+def overlay_media(video: Path, items: list[dict], out: Path, *, backdrop: str = "black@0") -> None:
+    """Lay each item's file over `video` from item["start"] to item["end"] with a short fade.
+    item: {path, media: "image" | "video", start, end, full: bool}. `full` covers the whole 1080x1920 frame
+    (face clips, facecam cutaways); otherwise the file sits in MEDIA_BOX: footage fills it, images fit inside it
+    whole on `backdrop` (a solid card colour hides the animated visual behind letterboxed screenshots).
+    Clip audio is never used."""
+    inputs, chain, prev = ["-i", str(video)], [], "0:v"
+    for i, it in enumerate(items, start=1):
+        dur = max(0.5, float(it["end"]) - float(it["start"]))
+        if it["media"] == "image":
+            inputs += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(it["path"])]
+        else:
+            inputs += ["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(it["path"])]  # short clips loop to fill
+        x, y, w, h = (0, 0, FRAME_W, FRAME_H) if it.get("full") else MEDIA_BOX
+        fade_out = max(0.0, dur - 0.25)
+        if it["media"] == "image" and not it.get("full"):
+            # Screenshots and photos are shown whole (letterboxed on a transparent pad), never cropped.
+            fit = f"scale={w}:{h}:force_original_aspect_ratio=decrease,format=yuva420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={backdrop}"
+        else:
+            fit = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"  # footage fills the box
+        chain.append(
+            f"[{i}:v]{fit},setsar=1,fps=30,format=yuva420p,"
+            f"fade=t=in:st=0:d=0.25:alpha=1,fade=t=out:st={fade_out:.3f}:d=0.25:alpha=1,"
+            f"setpts=PTS-STARTPTS+{float(it['start']):.3f}/TB[m{i}]"
+        )
+        chain.append(f"[{prev}][m{i}]overlay={x}:{y}:eof_action=pass[o{i}]")
+        prev = f"o{i}"
+    chain.append(f"[{prev}]format=yuv420p[v]")
+    _run([ffmpeg_bin(), "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chain), "-map", "[v]", "-map", "0:a?",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-c:a", "copy", str(out)], timeout=1800)

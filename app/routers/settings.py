@@ -48,6 +48,10 @@ class SettingsUpdate(BaseModel):
     sync_interval_minutes: int | None = None
     advisor_interval_minutes: int | None = None
     idea_refresh_minutes: int | None = None
+    voice_en: str | None = None
+    voice_hi: str | None = None
+    voice_gu: str | None = None
+    voice_mode: str | None = None
 
 
 def _settings_view(s: Settings) -> dict:
@@ -77,6 +81,10 @@ def _settings_view(s: Settings) -> dict:
         "advisor_interval_minutes": s.advisor_interval_minutes,
         "advisor_interval_options": list(ALLOWED_ADVISOR_INTERVALS),
         "idea_refresh_minutes": s.idea_refresh_minutes,
+        "voice_en": s.voice_en,
+        "voice_hi": s.voice_hi,
+        "voice_gu": s.voice_gu,
+        "voice_mode": s.voice_mode,
         "idea_refresh_options": list(ALLOWED_IDEA_INTERVALS),
     }
 
@@ -140,6 +148,19 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
                 detail=f"Idea refresh interval must be one of: {', '.join(str(x) for x in ALLOWED_IDEA_INTERVALS)} minutes.",
             )
         updates["idea_refresh_minutes"] = payload.idea_refresh_minutes
+
+    for field in ("voice_en", "voice_hi", "voice_gu"):
+        val = getattr(payload, field)
+        if val is not None:
+            from app.studio_engine.voices import is_known_voice
+
+            if not is_known_voice(val.strip()):
+                raise HTTPException(status_code=400, detail=f"Unknown voice '{val}'.")
+            updates[field] = val.strip()
+    if payload.voice_mode is not None:
+        if payload.voice_mode not in ("single", "per_line"):
+            raise HTTPException(status_code=400, detail="Voice mode must be 'single' or 'per_line'.")
+        updates["voice_mode"] = payload.voice_mode
 
     updated = update_user_settings(updates)
     return _settings_view(updated)

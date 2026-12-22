@@ -70,6 +70,15 @@ def _folder(s) -> dict:
     return _check("folder", "Files folder", "warn" if free_gb < 5 else "ok", detail if free_gb >= 5 else f"{detail}. Low disk space.", "folder-card")
 
 
+def _indic_text() -> dict:
+    from PIL import features
+
+    if features.check("raqm"):
+        return _check("indic", "Hindi & Gujarati text", "ok", "Banners and thumbnails join Hindi / Gujarati letters correctly.")
+    return _check("indic", "Hindi & Gujarati text", "warn",
+                  "Hindi / Gujarati letters may look broken in banners and thumbnails. Install: brew install fribidi, then restart the app.")
+
+
 def _database(s) -> dict:
     try:
         with engine.connect() as conn:
@@ -98,6 +107,7 @@ def system_status(user: User = Depends(get_current_user), db: Session = Depends(
         _database(s),
         _folder(s),
         _ffmpeg(s),
+        _indic_text(),
         *_ollama(s, models),
         google,
     ]

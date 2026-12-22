@@ -12,7 +12,7 @@ import pytest  # noqa: E402
 import app.config as cfg  # noqa: E402
 from app.auth.deps import get_or_create_desktop_user  # noqa: E402
 from app.database import Base, SessionLocal, engine, ensure_schema_columns  # noqa: E402
-from app.models import BackgroundJob, ContentAsset, PipelineRun, YouTubeChannel  # noqa: E402
+from app.models import BackgroundJob, ContentAsset, MediaAsset, PipelineRun, YouTubeChannel  # noqa: E402
 
 
 @pytest.fixture()
@@ -25,6 +25,7 @@ def env(tmp_path, monkeypatch):
     db = SessionLocal()
     user = get_or_create_desktop_user(db)
     db.query(BackgroundJob).filter(BackgroundJob.status.in_(("running", "paused"))).delete(synchronize_session=False)
+    db.query(MediaAsset).filter(MediaAsset.owner_id == user.id).delete(synchronize_session=False)
     db.commit()
     created: list = []
     job_ids: list[int] = []
@@ -40,6 +41,7 @@ def env(tmp_path, monkeypatch):
     yield SimpleNamespace(db=db, user=user, tmp=tmp_path, make_channel=make_channel, track=created.append, jobs=job_ids)
     db.rollback()
     db.query(PipelineRun).filter(PipelineRun.owner_id == user.id).delete()
+    db.query(MediaAsset).filter(MediaAsset.owner_id == user.id).delete(synchronize_session=False)
     db.query(ContentAsset).filter(ContentAsset.title.like("T-%")).delete(synchronize_session=False)
     db.query(BackgroundJob).filter(BackgroundJob.task_name.like("t_%")).delete(synchronize_session=False)
     if job_ids:

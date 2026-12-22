@@ -91,14 +91,22 @@ def test_extract_json_handles_prose_and_fences():
         llm.extract_json("no json here")
 
 
-def test_narration_provider_order_and_fallback(monkeypatch, tmp_path):
-    s = SimpleNamespace(elevenlabs_api_key="e", elevenlabs_voice_id="v", openai_api_key="o")
+def test_narration_uses_the_settings_voice_first_then_free_fallbacks(monkeypatch, tmp_path):
+    s = SimpleNamespace(elevenlabs_api_key="e", elevenlabs_voice_id="v", openai_api_key="", voice_mode="single",
+                        voice_en="elevenlabs", voice_hi="say:Lekha", voice_gu="gu-IN-NiranjanNeural")
     monkeypatch.setattr("app.config.get_settings", lambda: s)
-    labels = [label for label, _ in narrator.narration_attempts("hello there")]
-    assert labels[0] == "ElevenLabs" and labels[1].startswith("OpenAI") and labels[2].startswith("Microsoft Edge")
-    s.elevenlabs_api_key = s.openai_api_key = ""
-    free = [label for label, _ in narrator.narration_attempts("hello there")]
-    assert free[0].startswith("Microsoft Edge") and set(free[1:]) <= {"macOS system voice"}  # free providers only
+    labels = [label for label, _ in narrator.narration_attempts("hello there friends")]
+    assert labels[0] == "ElevenLabs" and labels[1] == "Microsoft Edge · en-US-AndrewMultilingualNeural"
+    assert [l for l, _ in narrator.narration_attempts("aaj hum dekhenge ki ye kaise kaam karta hai")][0] == "macOS · Lekha"
+    assert narrator.detect_voice("નમસ્તે મિત્રો આજે") == "gu-IN-NiranjanNeural"
+
+    s.voice_mode = "per_line"
+    first = narrator.narration_attempts("Hello there. નમસ્તે મિત્રો આજે.")[0][0]
+    assert first.startswith("Per-line voices") and "gu: gu-IN-NiranjanNeural" in first and "en: elevenlabs" in first
+
+    s.elevenlabs_api_key = ""  # chosen paid voice without a key: raises, so the chain moves on
+    with pytest.raises(RuntimeError, match="ElevenLabs"):
+        narrator.synth_for_voice("elevenlabs")("x")
 
     def attempts(_text, _voice=""):
         def bad(_t):

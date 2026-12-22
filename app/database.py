@@ -52,6 +52,7 @@ _ADDED_COLUMNS = {
         ("youtube_visibility", "VARCHAR(24) NOT NULL DEFAULT 'private'"),
         ("approved_at", "DATETIME"),
         ("approved_by", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("scene_media", "TEXT NOT NULL DEFAULT ''"),
     ],
     "channel_strategies": [("ideas_refreshed_at", "DATETIME")],
     "youtube_channels": [
@@ -73,6 +74,7 @@ _ADDED_COLUMNS = {
         ("banner_tagline", "VARCHAR(120) NOT NULL DEFAULT ''"),
         ("focus_topics", "TEXT NOT NULL DEFAULT ''"),
         ("banner_last_updated_at", "DATETIME"),
+        ("banner_style", "TEXT NOT NULL DEFAULT ''"),
     ],
 }
 

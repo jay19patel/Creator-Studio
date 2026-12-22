@@ -16,6 +16,7 @@ from app.agents.pipeline import (
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.models import ContentAsset, PipelineRun, User
+from app.serializers import asset_to_dict
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
@@ -42,6 +43,59 @@ def _dict(db: Session, run: PipelineRun) -> dict:
 def list_runs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     runs = db.execute(select(PipelineRun).where(PipelineRun.owner_id == user.id).order_by(PipelineRun.id.desc()).limit(50)).scalars().all()
     return {"runs": [_dict(db, r) for r in runs]}
+
+
+# A video made by hand (no pipeline run) still sits on the same six stages.
+_MANUAL_STAGE = {"draft": ("script", "draft"), "processing": ("production", "running"), "copyright_check": ("review", "needs_review"),
+                 "ready_to_upload": ("publish", "ready"), "scheduled": ("publish", "scheduled"), "uploaded": ("learn", "published")}
+_NEEDS_YOU = {"awaiting_approval", "blocked", "failed", "needs_review", "ready"}
+
+
+@router.get("/items")
+def pipeline_items(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Every video in one list on the six pipeline stages: AI pipeline runs and the ones you write yourself."""
+    assets = db.execute(select(ContentAsset).where(ContentAsset.owner_id == user.id)).scalars().all()
+    runs = db.execute(select(PipelineRun).where(PipelineRun.owner_id == user.id).order_by(PipelineRun.id.desc())).scalars().all()
+    latest: dict[int, PipelineRun] = {}
+    for run in runs:
+        if run.asset_id and run.asset_id not in latest:
+            latest[run.asset_id] = run
+    items = []
+    for asset in assets:
+        a = asset_to_dict(asset)
+        run = latest.get(asset.id)
+        if run is not None:
+            r = _dict(db, run)
+            stage, status, hold, error = r["stage"], ("paused" if r["job_status"] == "paused" else r["status"]), r["hold"], r["error"]
+        else:
+            stage, status = _MANUAL_STAGE.get(a["pipeline_stage"], ("script", "draft"))
+            if asset.status in ("failed", "needs_implementation"):
+                status = "failed"
+            hold, error = "", asset.error
+        items.append({
+            "key": f"asset-{asset.id}", "asset_id": asset.id, "run_id": run.id if run else None, "mode": "auto" if run else "manual",
+            "title": asset.title, "kind": asset.kind, "source_type": asset.source_type, "stage": stage, "status": status,
+            "needs_you": status in _NEEDS_YOU, "hold": hold, "error": error, "thumbnail_path": a["thumbnail_path"],
+            "lesson": run.lesson if run else "", "performance": run.performance if run else "",
+            "updated_at": max(filter(None, [a["updated_at"], run.updated_at.isoformat() if run and run.updated_at else None])),
+        })
+    for run in runs:
+        if run.asset_id is None:  # still researching / writing: no video item yet
+            r = _dict(db, run)
+            items.append({
+                "key": f"run-{run.id}", "asset_id": None, "run_id": run.id, "mode": "auto", "title": r["title"], "kind": "short",
+                "source_type": "script", "stage": r["stage"], "status": r["status"], "needs_you": r["status"] in _NEEDS_YOU,
+                "hold": r["hold"], "error": r["error"], "thumbnail_path": "", "lesson": "", "performance": "", "updated_at": r["updated_at"],
+            })
+    items.sort(key=lambda i: i["updated_at"] or "", reverse=True)
+    counts = {
+        "all": len(items),
+        "needs_you": sum(i["needs_you"] for i in items),
+        "drafts": sum(i["status"] == "draft" for i in items),
+        "in_progress": sum(i["status"] in ("ready", "running", "waiting", "paused") and i["stage"] not in ("learn", "done") for i in items),
+        "published": sum(i["stage"] in ("learn", "done") for i in items),
+    }
+    return {"items": items, "counts": counts}
 
 
 @router.post("")

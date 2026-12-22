@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
+from app import asset_library, banner_studio
 from app.auth.deps import get_current_user
 from app.banner_generator import ALLOWED_BANNER_ROTATION_DAYS, BANNER_THEMES, pick_next_theme
 from app.channel_analysis import (
@@ -353,6 +356,85 @@ def upload_banner(
             tmp_path.unlink(missing_ok=True)
 
     return {"ok": True, "profile": _serialize_channel_profile(channel)}
+
+
+class BannerDesign(BaseModel):
+    style: dict[str, Any] | None = None
+    title: str | None = None
+    tagline: str | None = None
+
+
+def _design(db: Session, channel: YouTubeChannel, payload: BannerDesign) -> tuple[dict[str, Any], str, str]:
+    try:
+        style = banner_studio.validate_style(db, channel.owner_id, {**banner_studio.load_style(channel), **(payload.style or {})})
+    except banner_studio.BannerStyleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    title = (payload.title if payload.title is not None else channel.channel_title or "").strip()[:42]
+    tagline = (payload.tagline if payload.tagline is not None else channel.banner_tagline or "").strip()[:64]
+    return style, title, tagline
+
+
+@router.get("/{channel_db_id}/banner-studio")
+def banner_studio_options(channel_db_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Saved banner style + every theme, font (built in + your uploads), background and logo to choose from."""
+    from PIL import features
+
+    channel = _owned_channel(db, user, channel_db_id)
+    return {
+        "style": banner_studio.load_style(channel),
+        "title": channel.channel_title,
+        "tagline": channel.banner_tagline or "",
+        "handle": channel.handle or "",
+        "indic_text_ok": bool(features.check("raqm")),
+        **banner_studio.options(db, user.id),
+    }
+
+
+@router.put("/{channel_db_id}/banner-style")
+def save_banner_style(channel_db_id: int, payload: BannerDesign, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Save the style used by the Banner studio and by scheduled banner rotation."""
+    channel = _owned_channel(db, user, channel_db_id)
+    style, _title, tagline = _design(db, channel, payload)
+    channel.banner_style = json.dumps(style)
+    if payload.tagline is not None:
+        channel.banner_tagline = tagline
+    db.commit()
+    return {"ok": True, "style": style}
+
+
+@router.post("/{channel_db_id}/banner-preview")
+def banner_preview(channel_db_id: int, payload: BannerDesign, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """A 1280x720 JPEG of exactly what Publish would send (nothing is saved or uploaded)."""
+    channel = _owned_channel(db, user, channel_db_id)
+    style, title, tagline = _design(db, channel, payload)
+    path, _bg = banner_studio.render(db, channel, style=style, title=title, tagline=tagline, preview=True)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/{channel_db_id}/banner-publish")
+def banner_publish(channel_db_id: int, payload: BannerDesign, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Render the full 2560x1440 banner, upload it to YouTube, and save this style for future rotations."""
+    channel = _owned_channel(db, user, channel_db_id)
+    style, title, tagline = _design(db, channel, payload)
+    path, background = banner_studio.render(db, channel, style=style, title=title, tagline=tagline)
+    try:
+        svc = YouTubeService(channel, db)
+        banner_url = svc.upload_channel_banner(path, "image/png")
+        svc.update_channel_branding(banner_url=banner_url)
+    except YouTubePermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("banner_publish_failed", extra={"channel_db_id": channel_db_id}, exc_info=True)
+        raise HTTPException(status_code=502, detail=f"Banner upload failed: {exc}") from exc
+    channel.banner_url = banner_url
+    channel.banner_last_updated_at = dt.datetime.now(dt.timezone.utc)
+    channel.banner_style = json.dumps(style)
+    channel.banner_tagline = tagline
+    if background is not None:
+        asset_library.mark_used(db, [background])
+    db.commit()
+    db.refresh(channel)
+    return {"ok": True, "file": str(path), "profile": _serialize_channel_profile(channel)}
 
 
 @router.post("/{channel_db_id}/suggest")

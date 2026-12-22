@@ -63,6 +63,10 @@ function startSidecar(port) {
     BASE_URL: `http://127.0.0.1:${port}`,
     GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/channel/callback`,
     PYTHONUNBUFFERED: "1",
+    // Lets Pillow find Homebrew's fribidi, which it needs to join Hindi / Gujarati letters correctly.
+    DYLD_FALLBACK_LIBRARY_PATH: [process.env.DYLD_FALLBACK_LIBRARY_PATH, "/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"]
+      .filter(Boolean)
+      .join(":"),
   };
   const spawnOpts = {
     env,

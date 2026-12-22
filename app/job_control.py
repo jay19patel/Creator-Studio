@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from typing import Sequence
 
 
@@ -31,6 +32,11 @@ class JobControl:
         self.procs: set[subprocess.Popen] = set()
         self.job_ids: set[int] = set()
         self.lock = threading.Lock()
+        self.progress: float | None = None  # 0-100, only ever moves forward
+        self.step = ""
+        self.span = (0.0, 100.0)
+        self.span_started = 0.0
+        self.span_expected: float | None = None  # seconds a silent step usually takes, to move the bar meanwhile
 
     @property
     def paused(self) -> bool:
@@ -55,6 +61,45 @@ def detach(job_id: int, token: contextvars.Token) -> None:
 
 def is_active(job_id: int) -> bool:
     return job_id in _controls
+
+
+def report(progress: float | None = None, step: str | None = None) -> None:
+    """Record how far the current job is (shown in the activity dock). No-op outside a job."""
+    ctl = _current.get()
+    if ctl is None:
+        return
+    if progress is not None:
+        ctl.progress = max(ctl.progress or 0.0, min(100.0, float(progress)))
+    if step:
+        ctl.step = step
+
+
+def span(start: float, end: float, step: str, expected_s: float | None = None) -> None:
+    """Enter a step that covers `start`..`end` percent of the job; `fraction()` moves inside it.
+    For a step that can't report its own progress (one long subprocess), `expected_s` lets the bar
+    creep forward with time, up to 95% of the step, instead of sitting still."""
+    ctl = _current.get()
+    if ctl is not None:
+        ctl.span, ctl.span_started, ctl.span_expected = (start, end), time.monotonic(), expected_s
+    report(start, step)
+
+
+def fraction(done: float, step: str | None = None) -> None:
+    ctl = _current.get()
+    if ctl is not None:
+        a, b = ctl.span
+        report(a + (b - a) * max(0.0, min(1.0, done)), step)
+
+
+def snapshot(job_id: int) -> dict | None:
+    ctl = _controls.get(job_id)
+    if ctl is None:
+        return None
+    progress = ctl.progress
+    if ctl.span_expected and progress is not None and not ctl.paused:
+        a, b = ctl.span
+        progress = max(progress, a + (b - a) * min(0.95, (time.monotonic() - ctl.span_started) / ctl.span_expected))
+    return {"progress": progress, "step": ctl.step, "job_ids": sorted(ctl.job_ids), "paused": ctl.paused}
 
 
 def checkpoint() -> None:

@@ -59,10 +59,6 @@
       <div class="nav-group" data-group="create">
         <div class="group-label">Create</div>
         <div class="nav-group-items">
-          <button type="button" class="nav-link" data-nav="my-scripts" title="Scripts">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>
-            <span class="nav-label">Scripts</span>
-          </button>
           <button type="button" class="nav-link" data-nav="url-video" title="Video from URL">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12"/></svg>
             <span class="nav-label">Video from URL</span>
@@ -78,6 +74,10 @@
           <button type="button" class="nav-link" data-nav="pipeline" title="Pipeline">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><path d="M7 12h3M14 12h3"/></svg>
             <span class="nav-label">Pipeline</span>
+          </button>
+          <button type="button" class="nav-link" data-nav="assets" title="Asset library">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+            <span class="nav-label">Asset library</span>
           </button>
         </div>
       </div>
@@ -113,6 +113,21 @@
   </div>
 
   <div class="toast" id="toast"></div>
+
+  <div class="dock" id="activity-dock" hidden>
+    <section class="dock-panel" id="dock-panel" role="dialog" aria-labelledby="dock-title">
+      <header class="dock-head">
+        <h2 id="dock-title">Activity <span class="badge tabular-nums" id="dock-panel-count">0</span></h2>
+        <button type="button" class="link-btn" id="dock-jobs">Background jobs</button>
+        <button type="button" class="modal-close" id="dock-close" aria-label="Close activity">&times;</button>
+      </header>
+      <div class="dock-list" id="dock-list"></div>
+      <div class="dock-foot hint" id="dock-foot" hidden></div>
+    </section>
+    <button type="button" class="dock-pill" id="dock-pill" aria-expanded="false" aria-controls="dock-panel">
+      <span id="dock-icon" aria-hidden="true"></span><span id="dock-count" aria-live="polite"></span>
+    </button>
+  </div>
   <script src="./app.js"></script>
 </body>
 </html>

@@ -9,7 +9,6 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-BUNDLED_MUSIC = Path(__file__).resolve().parent / "music" / "speed-returns.mp3"
 STEREO_48K = "aformat=sample_rates=48000:channel_layouts=stereo"
 
 

@@ -74,7 +74,7 @@ def _render_branded_thumbnail(
     asset: ContentAsset,
     target: Path,
     *,
-    channel_name: str = "NJ Tech Studio",
+    channel_name: str = "",
 ) -> None:
     is_short = asset.kind == "short"
     width, height = (1080, 1920) if is_short else (1280, 720)
@@ -105,14 +105,14 @@ def _render_branded_thumbnail(
 
     # Footer channel branding
     footer_font = _load_font(34 if is_short else 26)
-    draw.text((width // 2, height - 110), channel_name or "NJ Tech Studio", font=footer_font, fill=muted, anchor="mm")
+    draw.text((width // 2, height - 110), channel_name or "", font=footer_font, fill=muted, anchor="mm")
     img.save(target, format="JPEG", quality=92)
 
 
 def generate_asset_thumbnail(
     asset: ContentAsset,
     *,
-    channel_name: str = "NJ Tech Studio",
+    channel_name: str = "",
     prefer_video_frame: bool = True,
 ) -> str:
     """Create or refresh `thumbnail.jpg` from the rendered video frame or branded Pillow card."""
@@ -154,7 +154,7 @@ def _heuristic_metadata(asset: ContentAsset, channel: YouTubeChannel | None) -> 
     title = (asset.title or "Creator Studio Short").strip()[:100]
     script_lines = [ln.strip() for ln in (asset.script_text or "").splitlines() if ln.strip()]
     summary = " ".join(script_lines[:3])[:320] if script_lines else title
-    handle = (channel.handle or "@njtechstudio").strip() if channel else "@njtechstudio"
+    handle = (channel.handle or "").strip() if channel else ""
 
     raw_words = re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", f"{title} {asset.script_text or ''}".lower())
     tags: list[str] = []
@@ -175,7 +175,7 @@ def _heuristic_metadata(asset: ContentAsset, channel: YouTubeChannel | None) -> 
     hashtags = " ".join(f"#{t}" for t in tags[:5])
     description = (
         f"{summary}\n\n"
-        f"Subscribe to {handle} for more practical videos.\n\n"
+        f"Subscribe{f' to {handle}' if handle else ''} for more practical videos.\n\n"
         f"{hashtags}"
     ).strip()
     return {
@@ -196,7 +196,7 @@ def generate_youtube_metadata(asset: ContentAsset, channel: YouTubeChannel | Non
         "Return ONLY valid JSON: "
         '{"title": "catchy <=90 char title", "description": "2-4 line YouTube description with #hashtags", "tags": ["tag1", "tag2", ...]}.\n'
         f"Format: {'YouTube Short (9:16)' if asset.kind == 'short' else 'YouTube Video (16:9)'}\n"
-        f"Channel: {channel.channel_title if channel else 'NJ Tech Studio'}\n"
+        f"Channel: {channel.channel_title if channel else 'not linked'}\n"
         f"Current title: {asset.title}\n"
         f"Script:\n{(asset.script_text or '')[:1500]}"
     )

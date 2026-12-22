@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
-from app.job_control import run_process
+from app.job_control import run_process, span
 from app.models import ContentAsset
 from app.studio_engine import audio_mux, beat_builder, explainer, narrator
 
@@ -145,11 +145,18 @@ def render_short_video(
     asset: ContentAsset,
     *,
     workspace_dir: Path,
-    channel_handle: str = "@njtechstudio",
-    channel_name: str = "NJ Tech Studio",
+    channel_handle: str = "",
+    channel_name: str = "",
     requested_voice: str = "",
+    music_path: Path | None = None,
+    sfx_path: Path | None = None,
+    scene_media: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Render a Shorts ContentAsset into a voiced, animated 1080x1920 MP4."""
+    """Render a Shorts ContentAsset into a voiced, animated 1080x1920 MP4.
+
+    `music_path` / `sfx_path` come from the Asset library (no bundled default: no library music means no
+    music bed). `scene_media` lists files attached to script lines; each is overlaid while its line is spoken.
+    """
     if asset.kind != "short":
         raise StudioRenderError("Only Shorts (9:16) are supported for script-to-video right now.")
     script_text = (asset.script_text or "").strip()
@@ -168,7 +175,10 @@ def render_short_video(
     hf_root = Path(hf_dir_str)
     gsap_path = _resolve_gsap_path(hf_root)
 
-    topic, beats = beat_builder.build_short_beats(asset.title or "Creator Short", script_text, style=asset.style or "explainer")
+    span(2, 10, "Planning scenes")
+    topic, beats = beat_builder.build_short_beats(
+        asset.title or "Creator Short", script_text, style=asset.style or "explainer", per_line=bool(scene_media)
+    )
     beats = [beat for beat in beats if (beat.get("say") or "").strip()]
     if not beats:
         raise StudioRenderError("Could not build any spoken beats from the script.")
@@ -183,6 +193,7 @@ def render_short_video(
     with tempfile.TemporaryDirectory(prefix="cs-short-") as tmp_dir:
         work = Path(tmp_dir)
         voice_wav = work / "voice.wav"
+        span(10, 35, "Recording voice-over")
         try:
             units, voice_used = narrator.narrate_beats(
                 [str(b["say"]) for b in beats],
@@ -207,8 +218,8 @@ def render_short_video(
                 "theme": theme,
                 "format": "short",
                 "topic": topic,
-                "handle": channel_handle or "@njtechstudio",
-                "brand": channel_name or "NJ Tech Studio",
+                "handle": channel_handle,
+                "brand": channel_name,
                 "logo": "",
                 "end": end_s,
                 "scenes": scenes,
@@ -217,14 +228,25 @@ def render_short_video(
             gsap_path,
         )
         silent_mp4 = work / "silent.mp4"
+        span(35, 85, "Rendering animation", expected_s=max(20.0, end_s * 1.1))  # ~1 s of render per second of video
         _run_hyperframes(hf_root, project_dir, silent_mp4, FPS)
 
-        music_path: Path | None = None
-        if audio_mux.BUNDLED_MUSIC.exists():
-            music_path = audio_mux.level_music_track(audio_mux.BUNDLED_MUSIC, work / "music.wav", ffmpeg_bin)
-        sfx_cache = settings.data_path / "studio_sounds"
-        whoosh = audio_mux.ensure_whoosh_sfx(sfx_cache, ffmpeg_bin)
-        sfx_cues = [(whoosh, float(scene["start"])) for scene in scenes[1:]]
+        overlays = []
+        if scene_media:
+            from app.studio_engine.media_tools import overlay_media
+            from app.studio_engine.scene_plan import timed_overlays
+
+            overlays = timed_overlays(scene_media, [w for unit in units for w in unit.get("words", [])])
+            if overlays:
+                span(85, 90, f"Adding {len(overlays)} of your files")
+                with_media = work / "with_media.mp4"
+                overlay_media(silent_mp4, overlays, with_media, backdrop="0xF6F7FB" if theme == "light" else "0x111827")
+                silent_mp4 = with_media
+
+        span(90, 99, "Mixing voice, music & sound")
+        leveled_music = audio_mux.level_music_track(music_path, work / "music.wav", ffmpeg_bin) if music_path else None
+        transition = sfx_path or audio_mux.ensure_whoosh_sfx(settings.data_path / "studio_sounds", ffmpeg_bin)
+        sfx_cues = [(transition, float(scene["start"])) for scene in scenes[1:]]
 
         tmp_final = out_dir / ".video.tmp.mp4"
         mux_args = audio_mux.build_mux_args(
@@ -233,7 +255,7 @@ def render_short_video(
             tmp_final,
             end_s,
             audio_mux.AudioMixConfig(),
-            music=music_path,
+            music=leveled_music,
             sfx_cues=sfx_cues,
         )
         mix_res = run_process([ffmpeg_bin, "-v", "error", "-y", *mux_args], timeout=300)
@@ -251,4 +273,5 @@ def render_short_video(
         "voice_used": voice_used,
         "duration_s": end_s,
         "scenes_count": len(scenes),
+        "overlays_used": len(overlays),
     }

@@ -20,6 +20,11 @@ def enqueue(fn: Callable[..., Any], *args: Any, heavy: bool = False, **kwargs: A
     return pool.submit(fn, *args, **kwargs)
 
 
+def pending_count() -> int:
+    """Tasks queued but not started yet (each pool runs a few at a time)."""
+    return sum(pool._work_queue.qsize() for pool in (_io_executor, _render_executor))
+
+
 def shutdown_worker(wait: bool = False) -> None:
     """Shut down both background thread pools."""
     _io_executor.shutdown(wait=wait)

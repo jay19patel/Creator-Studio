@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
     sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
     advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
+    # Narration voices (Settings -> Voices). voice_mode: "single" = one voice for the whole video, picked by
+    # the script's main language; "per_line" = each sentence gets the voice of its own language (mixed scripts).
+    voice_en: str = "en-US-AndrewMultilingualNeural"
+    voice_hi: str = "hi-IN-SwaraNeural"
+    voice_gu: str = "gu-IN-DhwaniNeural"
+    voice_mode: str = "single"
     idea_refresh_minutes: int = 0  # 0 = manual only, 360 | 1440 | 10080 = Growth agent idea re-ranking
 
     @property
