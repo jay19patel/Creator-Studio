@@ -3615,7 +3615,7 @@ async function renderScriptDetail(root) {
           ${brief.evidence ? `<p class="hint" style="margin-top:10px;">Why this idea: ${esc(brief.evidence)}</p>` : ""}
           ${Object.keys(run.providers || {}).length ? `<p class="hint" style="margin-top:6px;">Made with ${esc(Object.entries(run.providers).map(([k, v]) => `${k}: ${v}`).join(" · "))}</p>` : ""}`
         : `<div class="empty-state">${emptyIcon("edit")}
-            <p class="hint" style="margin-bottom:12px;">${runActive && !run.research ? "The pipeline is still researching this video." : "You wrote this script yourself, so there was no research step."}</p>
+            <p class="hint" style="margin-bottom:12px;">${run && run.stage === "research" && runActive ? "The pipeline is still researching this video." : run ? "This run started from an existing script, so there was no research step." : "You wrote this script yourself, so there was no research step."}</p>
             ${adoptBtn}
           </div>`}
       </div>
