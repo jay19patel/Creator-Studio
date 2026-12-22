@@ -63,6 +63,8 @@ function startSidecar(port) {
     BASE_URL: `http://127.0.0.1:${port}`,
     GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/channel/callback`,
     PYTHONUNBUFFERED: "1",
+    // The sidecar exits on its own if this process disappears without stopping it (crash, closed terminal).
+    CREATOR_STUDIO_PARENT_PID: String(process.pid),
     // Lets Pillow find Homebrew's fribidi, which it needs to join Hindi / Gujarati letters correctly.
     DYLD_FALLBACK_LIBRARY_PATH: [process.env.DYLD_FALLBACK_LIBRARY_PATH, "/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"]
       .filter(Boolean)
@@ -239,7 +241,7 @@ app.on("activate", () => {
 
 app.on("before-quit", stopSidecar);
 process.on("exit", stopSidecar);
-for (const sig of ["SIGINT", "SIGTERM"]) {
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
     stopSidecar();
     app.quit();

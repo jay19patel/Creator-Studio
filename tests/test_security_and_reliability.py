@@ -202,3 +202,34 @@ def test_execute_with_retry_recovers_from_429(monkeypatch):
 
     assert _execute_with_retry(_FakeReq(), attempts=3) == {"ok": True}
     assert calls["n"] == 2
+
+
+def test_sidecar_stops_itself_when_the_electron_parent_dies():
+    """A crashed / force-killed Electron must not leave the sidecar holding port 8084."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    parent = subprocess.Popen(["sleep", "30"])
+    child = subprocess.Popen(
+        [sys.executable, "-c", f"import time, app.sidecar as s; s.exit_with_parent({parent.pid}, 0.2); time.sleep(30)"],
+        cwd=repo, start_new_session=True,  # Electron starts the sidecar as its own process group too
+    )
+    try:
+        time.sleep(1.0)
+        assert child.poll() is None  # parent alive: keep running
+        parent.kill()
+        parent.wait()
+        assert child.wait(timeout=5) is not None  # parent gone: the watchdog stopped it
+    finally:
+        for p in (parent, child):
+            if p.poll() is None:
+                p.kill()
+
+
+def test_parent_watch_is_off_without_a_parent_pid():
+    from app.sidecar import exit_with_parent
+
+    assert exit_with_parent(0) is None and exit_with_parent(1) is None
