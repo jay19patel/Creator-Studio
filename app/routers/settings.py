@@ -11,6 +11,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
+from app.advisor_agent import ALLOWED_ADVISOR_INTERVALS
 from app.config import Settings, get_settings, update_user_settings
 from app.db_backup import (
     MAX_IMPORT_BYTES,
@@ -27,7 +28,7 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
 ALLOWED_SYNC_INTERVALS = (0, 5, 15, 60)
-ALLOWED_ADVISOR_INTERVALS = (0, 60, 360, 1440)
+ALLOWED_IDEA_INTERVALS = (0, 360, 1440, 10080)
 
 
 class SettingsUpdate(BaseModel):
@@ -37,12 +38,16 @@ class SettingsUpdate(BaseModel):
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
     gemini_api_key: str | None = None
+    elevenlabs_api_key: str | None = None
+    elevenlabs_voice_id: str | None = None
+    llm_fallback_model: str | None = None
     ollama_api_base: str | None = None
     ffmpeg_path: str | None = None
     workspace_dir: str | None = None
     setup_dismissed: bool | None = None
     sync_interval_minutes: int | None = None
     advisor_interval_minutes: int | None = None
+    idea_refresh_minutes: int | None = None
 
 
 def _settings_view(s: Settings) -> dict:
@@ -56,6 +61,9 @@ def _settings_view(s: Settings) -> dict:
         "has_openai_key": bool(s.openai_api_key),
         "has_anthropic_key": bool(s.anthropic_api_key),
         "has_gemini_key": bool(s.gemini_api_key),
+        "has_elevenlabs_key": bool(s.elevenlabs_api_key),
+        "elevenlabs_voice_id": s.elevenlabs_voice_id,
+        "llm_fallback_model": s.llm_fallback_model,
         "ollama_api_base": s.ollama_api_base,
         "ffmpeg_path": s.ffmpeg_path,
         "ffmpeg_detected": s.effective_ffmpeg_path,
@@ -68,6 +76,8 @@ def _settings_view(s: Settings) -> dict:
         "sync_interval_options": list(ALLOWED_SYNC_INTERVALS),
         "advisor_interval_minutes": s.advisor_interval_minutes,
         "advisor_interval_options": list(ALLOWED_ADVISOR_INTERVALS),
+        "idea_refresh_minutes": s.idea_refresh_minutes,
+        "idea_refresh_options": list(ALLOWED_IDEA_INTERVALS),
     }
 
 
@@ -82,6 +92,8 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
     for field in (
         "google_client_id",
         "llm_model",
+        "llm_fallback_model",
+        "elevenlabs_voice_id",
         "ollama_api_base",
         "ffmpeg_path",
         "workspace_dir",
@@ -96,6 +108,7 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
         "openai_api_key",
         "anthropic_api_key",
         "gemini_api_key",
+        "elevenlabs_api_key",
     ):
         val = getattr(payload, secret_field)
         if val is not None and val.strip():
@@ -119,6 +132,14 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
                 detail=f"Advisor interval must be one of: {', '.join(str(x) for x in ALLOWED_ADVISOR_INTERVALS)} minutes.",
             )
         updates["advisor_interval_minutes"] = payload.advisor_interval_minutes
+
+    if payload.idea_refresh_minutes is not None:
+        if payload.idea_refresh_minutes not in ALLOWED_IDEA_INTERVALS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Idea refresh interval must be one of: {', '.join(str(x) for x in ALLOWED_IDEA_INTERVALS)} minutes.",
+            )
+        updates["idea_refresh_minutes"] = payload.idea_refresh_minutes
 
     updated = update_user_settings(updates)
     return _settings_view(updated)

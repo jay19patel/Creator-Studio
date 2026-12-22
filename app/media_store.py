@@ -11,7 +11,9 @@ files live here, so they are easy to find, back up, and move.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
+import shutil
 from pathlib import Path
 
 from app.config import get_settings
@@ -55,3 +57,28 @@ def list_workspace() -> dict:
             )
     items.sort(key=lambda i: i["modified"], reverse=True)
     return {"path": str(root), "exists": root.exists(), "items": items}
+
+
+class WorkspaceDeleteError(ValueError):
+    """The path can't be deleted (outside the workspace, not an item folder, or in use)."""
+
+
+def item_folder(path: str | Path) -> Path:
+    """Resolve `path` to a single item folder (Recordings/0007-title) inside the workspace, or raise.
+    Never the workspace root, a category folder, or anything outside them."""
+    root = get_settings().workspace_path.resolve()
+    p = Path(path).expanduser().resolve()
+    if p.parent.parent != root or p.parent.name not in CATEGORIES or not p.is_dir():
+        raise WorkspaceDeleteError("Only a file folder inside your Creator Studio folder can be deleted.")
+    return p
+
+
+def delete_item_folder(folder: Path) -> int:
+    """Permanently delete one item folder (see `item_folder`). Returns the bytes freed."""
+    freed = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    shutil.rmtree(folder)
+    return freed
+
+
+def is_inside(path: str, folder: Path) -> bool:
+    return bool(path) and os.path.realpath(path).startswith(str(folder) + os.sep)

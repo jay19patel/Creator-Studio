@@ -259,6 +259,23 @@ class YouTubeService:
         items = resp.get("items", [])
         return items[0] if items else {}
 
+    def resolve_channel(self, ref: str) -> dict:
+        """Look up any public channel from a `UC...` id, `@handle`, or a youtube.com URL containing one.
+        Returns `{"id", "title"}`, or `{}` when nothing matches."""
+        ref = (ref or "").strip()
+        match = re.search(r"(UC[\w-]{22})", ref) or re.search(r"(@[\w.\-]+)", ref)
+        token = match.group(1) if match else ref
+        kwargs = {"id": token} if token.startswith("UC") else {"forHandle": token if token.startswith("@") else f"@{token}"}
+        resp = _execute_with_retry(self._client.channels().list(part="snippet", **kwargs))
+        items = resp.get("items", [])
+        return {"id": items[0]["id"], "title": items[0]["snippet"].get("title", "")} if items else {}
+
+    def fetch_recent_channel_videos(self, channel_id: str, max_videos: int = 30) -> list[dict]:
+        """Normalized recent uploads of any public channel. Reads its uploads playlist ("UU" + id[2:]),
+        ~2 quota units, instead of search().list at 100."""
+        ids = self.fetch_uploaded_video_ids("UU" + channel_id[2:], max_videos=max_videos)
+        return [normalize_video_item(item) for item in self.fetch_video_stats(ids)] if ids else []
+
     def fetch_channel_sections(self) -> list[dict]:
         """Fetch homepage shelf sections configured on the authenticated channel."""
         try:

@@ -18,6 +18,8 @@ from app.models import (
     AdvisorBrief,
     BackgroundJob,
     ContentAsset,
+    ContentIdea,
+    PipelineRun,
     YouTubeChannel,
 )
 
@@ -57,7 +59,25 @@ def _gather_studio_snapshot(db: Session, owner_id: int) -> dict[str, Any]:
     primary_title = channels[0].channel_title if channels else ""
     primary_subs = int(channels[0].subscriber_count or 0) if channels else 0
 
+    # Autonomous agents: newest run that is still going, the best open idea, and the latest Learn-stage lesson.
+    run = db.execute(
+        select(PipelineRun).where(PipelineRun.owner_id == owner_id, PipelineRun.status.notin_(("done", "failed")))
+        .order_by(PipelineRun.updated_at.desc())
+    ).scalars().first()
+    run_asset = db.get(ContentAsset, run.asset_id) if run is not None and run.asset_id else None
+    idea = db.execute(
+        select(ContentIdea).where(ContentIdea.channel_id.in_([c.id for c in channels]), ContentIdea.status.in_(("suggested", "approved")))
+        .order_by(ContentIdea.score.desc(), ContentIdea.id.desc())
+    ).scalars().first() if channels else None
+    lesson_run = db.execute(
+        select(PipelineRun).where(PipelineRun.owner_id == owner_id, PipelineRun.lesson != "").order_by(PipelineRun.updated_at.desc())
+    ).scalars().first()
+    lesson_asset = db.get(ContentAsset, lesson_run.asset_id) if lesson_run is not None and lesson_run.asset_id else None
+
     return {
+        "pipeline_run": f"\"{run_asset.title[:60] if run_asset else 'New video'}\" is at the {run.stage.value} stage ({run.status.replace('_', ' ')})" if run else "",
+        "top_idea": f"{idea.title} ({idea.evidence_label})" if idea else "",
+        "latest_lesson": f"\"{lesson_asset.title[:60] if lesson_asset else 'Last video'}\": {lesson_run.lesson}" if lesson_run else "",
         "channel_connected": len(channels) > 0,
         "primary_title": primary_title,
         "primary_subs": primary_subs,
@@ -103,6 +123,13 @@ def _build_smart_paragraph(snap: dict[str, Any]) -> str:
     if action_bits:
         sentences.append(f"In your pipeline, you have {' and '.join(action_bits)}.")
 
+    if snap["pipeline_run"]:
+        sentences.append(f"Autonomous pipeline: {snap['pipeline_run']}.")
+    if snap["top_idea"]:
+        sentences.append(f"Top pending idea: {snap['top_idea']}.")
+    if snap["latest_lesson"]:
+        sentences.append(f"Latest lesson — {snap['latest_lesson']}")
+
     system_bits: list[str] = []
     if not snap["has_ffmpeg"]:
         system_bits.append("FFmpeg is missing")
@@ -125,13 +152,17 @@ def _build_ai_paragraph(snap: dict[str, Any]) -> str | None:
     prompt = (
         "You are a friendly, sharp YouTube Studio Advisor agent. Write ONE single clear paragraph "
         "(3-4 sentences max, plain text, no bullet points, no markdown headings) reviewing the creator's "
-        "system health, channel performance, pipeline, and one clear next action to grow.\n\n"
+        "system health, channel performance, pipeline, and one clear next action to grow — reference the "
+        "pipeline stage, the top pending idea and the latest lesson when they exist.\n\n"
         f"Data:\n"
         f"- Channel: {snap['primary_title'] or 'Not connected'} ({snap['primary_subs']} subs, SEO score: {snap['primary_seo_score']}/100)\n"
         f"- Synced videos: {snap['video_count']}, Total views: {snap['total_views']}, Engagement: {snap['engagement']}%\n"
         f"- Top video: {snap['top_video_title'] or 'none'} ({snap['top_video_views']} views)\n"
         f"- Ready assets: {snap['ready_assets']}, Draft Facecam scripts: {snap['draft_scripts']}, Items needing attention: {snap['attention_assets']}\n"
         f"- Failed jobs: {snap['failed_jobs']}\n"
+        f"- Active pipeline run: {snap['pipeline_run'] or 'none'}\n"
+        f"- Top pending video idea: {snap['top_idea'] or 'none'}\n"
+        f"- Most recent lesson from a published video: {snap['latest_lesson'] or 'none yet'}\n"
         f"- FFmpeg installed: {snap['has_ffmpeg']}"
     )
     try:

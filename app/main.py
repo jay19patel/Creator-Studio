@@ -7,20 +7,23 @@ from starlette.middleware.sessions import SessionMiddleware
 from app.auth.deps import verify_sidecar_token
 from app.config import get_settings
 from app.database import Base, SessionLocal, drop_legacy_columns, engine, ensure_schema_columns
+from app.agents.pipeline import resume_interrupted_runs
 from app.jobs import mark_stale_running_jobs_failed
 from app.routers.calendar import router as calendar_router
 from app.routers.channel import router as channel_router
 from app.routers.channel_profile import router as channel_profile_router
-from app.routers.copyright_check import router as copyright_router
 from app.routers.dashboard import router as dashboard_router
 from app.routers.files import router as files_router
 from app.routers.jobs import router as jobs_router
+from app.routers.library import router as library_router
 from app.routers.llm import router as llm_router
+from app.routers.pipeline import router as pipeline_router
 from app.routers.record import router as record_router
 from app.routers.regenerate import router as regenerate_router
 from app.routers.script_video import router as script_video_router
 from app.routers.settings import router as settings_router
 from app.routers.shorts import router as shorts_router
+from app.routers.strategy import router as strategy_router
 from app.routers.system import router as system_router
 from app.routers.trends import router as trends_router
 from app.scheduler import start_scheduler, stop_scheduler
@@ -37,6 +40,7 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         mark_stale_running_jobs_failed(db)
+        resume_interrupted_runs(db)
     finally:
         db.close()
     start_scheduler()
@@ -75,9 +79,11 @@ app.include_router(calendar_router)
 app.include_router(channel_router)
 app.include_router(channel_profile_router)
 app.include_router(trends_router)
-app.include_router(copyright_router)
+app.include_router(strategy_router)
+app.include_router(pipeline_router)
 app.include_router(jobs_router)
 app.include_router(settings_router)
 app.include_router(llm_router)
 app.include_router(files_router)
+app.include_router(library_router)
 app.include_router(system_router)

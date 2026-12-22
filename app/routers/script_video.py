@@ -8,6 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
+from app.asset_ops import AssetBusy, delete_asset
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.models import ContentAsset, User, YouTubeChannel
@@ -356,13 +357,16 @@ def queue_script_ai_render(
 @router.delete("/{asset_id}")
 def delete_script(
     asset_id: int,
+    delete_files: bool = Query(False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a saved script asset."""
+    """Delete a saved script asset (and, with delete_files, its video folder)."""
     asset = _owned_script(db, user, asset_id)
-    db.delete(asset)
-    db.commit()
+    try:
+        delete_asset(db, asset, delete_files=delete_files)
+    except AssetBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
 
 

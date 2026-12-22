@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import signal
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.job_control import run_process
 from app.models import ContentAsset
 from app.studio_engine import audio_mux, beat_builder, explainer, narrator
 
@@ -88,26 +88,11 @@ def _run_process_group(
     env: dict[str, str],
     timeout_s: int,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess in its own session and kill the full group on timeout."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    """Run a subprocess in its own session (killed as a group on timeout or when the job is cancelled)."""
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return run_process(cmd, cwd=cwd, env=env, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.communicate()
         raise StudioRenderError("HyperFrames render timed out and its process group was terminated.") from exc
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _run_hyperframes(hyperframes_root: Path, project_dir: Path, out_mp4: Path, fps: int) -> None:
@@ -251,12 +236,7 @@ def render_short_video(
             music=music_path,
             sfx_cues=sfx_cues,
         )
-        mix_res = subprocess.run(
-            [ffmpeg_bin, "-v", "error", "-y", *mux_args],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        mix_res = run_process([ffmpeg_bin, "-v", "error", "-y", *mux_args], timeout=300)
         if mix_res.returncode != 0 or not tmp_final.exists():
             tmp_final.unlink(missing_ok=True)
             raise StudioRenderError(f"Audio mux failed: {mix_res.stderr.strip()[-500:]}")

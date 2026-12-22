@@ -50,7 +50,10 @@ _ADDED_COLUMNS = {
         ("youtube_description", "TEXT NOT NULL DEFAULT ''"),
         ("youtube_tags", "TEXT NOT NULL DEFAULT ''"),
         ("youtube_visibility", "VARCHAR(24) NOT NULL DEFAULT 'private'"),
+        ("approved_at", "DATETIME"),
+        ("approved_by", "VARCHAR(255) NOT NULL DEFAULT ''"),
     ],
+    "channel_strategies": [("ideas_refreshed_at", "DATETIME")],
     "youtube_channels": [
         ("thumbnail_url", "VARCHAR(500) NOT NULL DEFAULT ''"),
         ("last_synced_at", "DATETIME"),

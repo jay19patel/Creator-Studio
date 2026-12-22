@@ -13,10 +13,12 @@ import threading
 from sqlalchemy import select
 
 from app.advisor_agent import get_latest_advisor_brief
+from app.agents.growth import get_strategy, is_idea_refresh_active, task_refresh_ideas
+from app.agents.pipeline import advance_run, is_due
 from app.config import get_settings
 from app.database import SessionLocal
 from app.date_filters import as_utc
-from app.models import User, YouTubeChannel
+from app.models import PipelineRun, PipelineStage, User, YouTubeChannel
 from app.tasks import (
     is_banner_refresh_active,
     is_channel_sync_active,
@@ -136,6 +138,52 @@ def run_due_advisor_briefs(now: dt.datetime | None = None) -> list[int]:
     return queued_ids
 
 
+def run_due_pipeline_stages(now: dt.datetime | None = None) -> list[int]:
+    """Enqueue every PipelineRun whose current stage is ready (or whose wait timer has elapsed)."""
+    ref = as_utc(now) or dt.datetime.now(dt.timezone.utc)
+    queued_ids: list[int] = []
+    db = SessionLocal()
+    try:
+        runs = db.execute(select(PipelineRun).where(PipelineRun.status.in_(("ready", "waiting")))).scalars().all()
+        for run in runs:
+            if not is_due(run, ref):
+                continue
+            enqueue(advance_run, run.id, heavy=run.stage == PipelineStage.production)
+            queued_ids.append(run.id)
+            logger.info("pipeline_stage_enqueued", extra={"run_id": run.id, "stage": run.stage.value})
+    except Exception:
+        logger.warning("pipeline_schedule_check_failed", exc_info=True)
+    finally:
+        db.close()
+    return queued_ids
+
+
+def run_due_idea_generation(now: dt.datetime | None = None) -> list[int]:
+    """Re-rank Growth-agent ideas for onboarded channels when idea_refresh_minutes has elapsed."""
+    interval = int(getattr(get_settings(), "idea_refresh_minutes", 0) or 0)
+    if interval <= 0:
+        return []
+    ref = as_utc(now) or dt.datetime.now(dt.timezone.utc)
+    queued_ids: list[int] = []
+    db = SessionLocal()
+    try:
+        for channel in db.execute(select(YouTubeChannel)).scalars().all():
+            strategy = get_strategy(db, channel.id)
+            if strategy is None or not (channel.access_token_enc or channel.refresh_token_enc) or is_idea_refresh_active(channel.id):
+                continue
+            last = as_utc(strategy.ideas_refreshed_at)
+            if last is not None and (ref - last) < dt.timedelta(minutes=interval):
+                continue
+            enqueue(task_refresh_ideas, channel.id)
+            queued_ids.append(channel.id)
+            logger.info("idea_refresh_enqueued", extra={"channel_db_id": channel.id, "interval_minutes": interval})
+    except Exception:
+        logger.warning("idea_schedule_check_failed", exc_info=True)
+    finally:
+        db.close()
+    return queued_ids
+
+
 def _scheduler_loop() -> None:
     # Delay slightly on startup so app boot and health checks stay snappy.
     if _stop_event.wait(10):
@@ -144,6 +192,8 @@ def _scheduler_loop() -> None:
         run_due_channel_syncs()
         run_due_banner_refreshes()
         run_due_advisor_briefs()
+        run_due_pipeline_stages()
+        run_due_idea_generation()
         if _stop_event.wait(_CHECK_INTERVAL_SECONDS):
             return
 

@@ -14,3 +14,5 @@ edge-tts>=7.0
 defusedxml>=0.7
 pytest>=8.3
 itsdangerous>=2.2
+yt-dlp>=2024.10
+faster-whisper>=1.0

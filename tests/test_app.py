@@ -674,7 +674,6 @@ def test_dashboard_and_channel_range_and_pagination():
 
         # Pagination envelopes present on secondary list APIs too
         assert "jobs_page" in client.get("/api/jobs?page=1&page_size=5").json()
-        assert "assets_page" in client.get("/api/copyright?page=1&page_size=5").json()
     finally:
         if created_job_id is not None:
             j = db.get(BackgroundJob, created_job_id)

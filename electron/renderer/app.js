@@ -25,7 +25,6 @@ const state = {
   channelVideoQuery: "",
   channelTagFilter: "all",
   commentsPage: 1,
-  copyrightPage: 1,
   calendarMonth: "",
   calendarSelectedDate: "",
   jobsPage: 1,
@@ -47,6 +46,7 @@ const state = {
   defaultScriptCreateAs: "ai_video",
   activeProfileChannelId: null,
   bootstrap: null,
+  tabs: {},
   activeRecordId: null,
   activeScriptId: null,
   activeCommentsVideoId: null,
@@ -145,6 +145,59 @@ function esc(value) {
     .replace(/'/g, "&#39;");
 }
 
+// Row selection with a "n selected" bar. Returns a function giving the checked boxes.
+function bindBulk(root, { pick, all, bar, count }) {
+  const picks = () => [...root.querySelectorAll(pick)];
+  const chosen = () => picks().filter((c) => c.checked);
+  const allBox = root.querySelector(all);
+  const sync = () => {
+    const n = chosen().length;
+    root.querySelector(bar).hidden = n === 0;
+    root.querySelector(count).textContent = `${n} selected`;
+    allBox.checked = n > 0 && n === picks().length;
+    allBox.indeterminate = n > 0 && n < picks().length;
+  };
+  picks().forEach((c) => { c.onchange = sync; });
+  allBox.onchange = () => { picks().forEach((c) => { c.checked = allBox.checked; }); sync(); };
+  return chosen;
+}
+
+function reportDeletes(res) {
+  const ok = res.results.filter((r) => r.ok).length;
+  const bad = res.results.filter((r) => !r.ok);
+  const freed = res.freed_bytes ? ` · freed ${fmtBytes(res.freed_bytes)}` : "";
+  showToast(bad.length ? `${ok} deleted, ${bad.length} skipped: ${bad[0].error}` : `Deleted ${ok}${freed}`);
+}
+
+// Step tabs: every panel stays in the DOM (hidden), so one Save still reads every field on the page.
+function tabBarHtml(scope, tabs, active) {
+  return `<div class="yt-tabs step-tabs" role="tablist" data-tabs="${scope}">${tabs.map((t, i) => `
+    <button type="button" role="tab" class="yt-tab ${t.key === active ? "active" : ""}" data-tab="${t.key}" aria-selected="${t.key === active}">
+      <span class="step-num ${t.done ? "done" : ""}">${t.done ? "&#10003;" : i + 1}</span>${esc(t.label)}</button>`).join("")}</div>`;
+}
+
+function tabPanelHtml(scope, key, active, intro, body) {
+  return `<section data-tab-panel="${scope}:${key}" ${key === active ? "" : "hidden"}>${intro ? `<p class="tab-intro">${intro}</p>` : ""}${body}</section>`;
+}
+
+function bindTabs(root, scope) {
+  const show = (key) => {
+    state.tabs[scope] = key;
+    root.querySelectorAll(`[data-tabs="${scope}"] [data-tab]`).forEach((b) => {
+      const on = b.dataset.tab === key;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    root.querySelectorAll(`[data-tab-panel^="${scope}:"]`).forEach((p) => { p.hidden = p.dataset.tabPanel !== `${scope}:${key}`; });
+  };
+  root.querySelectorAll(`[data-tabs="${scope}"] [data-tab]`).forEach((b) => { b.onclick = () => show(b.dataset.tab); });
+  root.querySelectorAll("[data-tab-go]").forEach((b) => { b.onclick = () => { show(b.dataset.tabGo); root.scrollIntoView?.({ block: "start" }); }; });
+}
+
+function nextTabButton(key, label) {
+  return `<div style="margin-top:16px;"><button type="button" class="btn btn-secondary" data-tab-go="${key}">${esc(label)} &rarr;</button></div>`;
+}
+
 function fmtNum(n) {
   return Number(n || 0).toLocaleString();
 }
@@ -189,26 +242,8 @@ function initCollapsibleSidebar() {
     localStorage.setItem("cs_sidebar_collapsed", next ? "1" : "0");
   });
 
-  let savedGroups = {};
-  try { savedGroups = JSON.parse(localStorage.getItem("cs_nav_groups") || "{}") || {}; } catch (_) {}
-  document.querySelectorAll(".nav-group[data-group]").forEach((grp) => {
-    const key = grp.getAttribute("data-group");
-    const shouldCollapse = Boolean(savedGroups[key]);
-    grp.classList.toggle("collapsed", shouldCollapse);
-    grp.querySelector(".group-toggle")?.setAttribute("aria-expanded", String(!shouldCollapse));
-  });
-
-  document.querySelectorAll("[data-group-toggle]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.getAttribute("data-group-toggle");
-      const grp = btn.closest(".nav-group");
-      if (!grp) return;
-      const collapsed = grp.classList.toggle("collapsed");
-      btn.setAttribute("aria-expanded", String(!collapsed));
-      savedGroups[key] = collapsed;
-      localStorage.setItem("cs_nav_groups", JSON.stringify(savedGroups));
-    });
-  });
+  // Sections are never folded away, so the open sidebar shows exactly the items the icon rail shows.
+  try { localStorage.removeItem("cs_nav_groups"); } catch (_) {}
 
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
@@ -222,14 +257,6 @@ function setActiveNav(view) {
   document.querySelectorAll(".nav-link[data-nav]").forEach((btn) => {
     const isActive = btn.getAttribute("data-nav") === view;
     btn.classList.toggle("active", isActive);
-    // Auto-expand the parent group when navigating into it so the active item is visible.
-    if (isActive) {
-      const grp = btn.closest(".nav-group");
-      if (grp && grp.classList.contains("collapsed")) {
-        grp.classList.remove("collapsed");
-        grp.querySelector(".group-toggle")?.setAttribute("aria-expanded", "true");
-      }
-    }
   });
 }
 
@@ -399,11 +426,9 @@ async function navigate(view, opts = {}) {
   setActiveNav(
     view === "comments"
       ? "channel"
-      : (view === "script-detail" || view === "scripts" || view === "record-session" || view === "record")
+      : (view === "script-detail" || view === "scripts" || view === "record-session")
         ? "my-scripts"
-        : (view === "shorts" || view === "regenerate")
-          ? "url-video"
-          : view
+        : view
   );
 
   const main = document.getElementById("main-content");
@@ -420,12 +445,15 @@ async function navigate(view, opts = {}) {
     else if (view === "my-scripts") await renderMyScripts(main);
     else if (view === "script-detail") await renderScriptDetail(main);
     else if (view === "url-video") renderUrlVideo(main);
-    else if (view === "shorts") { state.urlVideoMode = "short"; renderUrlVideo(main); }
-    else if (view === "regenerate") { state.urlVideoMode = "regenerate"; renderUrlVideo(main); }
-    else if (view === "record") { state.defaultScriptCreateAs = "facecam"; renderScripts(main); }
     else if (view === "record-session") await renderRecordSession(main);
-    else if (view === "copyright") await renderCopyright(main);
     else if (view === "settings") await renderSettings(main);
+    else if (view === "strategy") await renderStrategy(main);
+    else if (view === "pipeline") {
+      await renderPipeline(main);
+      state.jobsTimer = setInterval(() => {
+        if (state.view === "pipeline") renderPipeline(main).catch(() => {});
+      }, 3000);
+    }
     else if (view === "jobs") {
       await renderJobs(main);
       state.jobsTimer = setInterval(() => {
@@ -718,14 +746,20 @@ async function renderLibrary(root) {
         `).join("")}
       </div>
       ${data.assets.length ? `
+        <div class="bulk-bar" id="lib-bulk" hidden>
+          <span id="lib-bulk-count"></span>
+          <button type="button" class="btn btn-ghost-danger btn-sm" id="lib-bulk-delete">Delete selected</button>
+          <button type="button" class="btn btn-ghost-danger btn-sm" id="lib-bulk-delete-files">Delete selected + files</button>
+        </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Title</th><th>Format</th><th>Type</th><th>Status</th><th>Updated</th><th style="text-align:right;">Actions</th></tr></thead>
+            <thead><tr><th style="width:32px;"><input type="checkbox" id="lib-all" aria-label="Select all" /></th><th>Title</th><th>Format</th><th>Type</th><th>Status</th><th>Updated</th><th style="text-align:right;">Actions</th></tr></thead>
             <tbody>
               ${data.assets.map((a) => {
                 const isScriptItem = Boolean(a.script_text || ["script", "facecam_recording", "news_short", "video_to_script"].includes(a.source_type));
                 return `
                   <tr>
+                    <td><input type="checkbox" class="lib-pick" data-id="${a.id}" aria-label="Select ${esc(a.title)}" /></td>
                     <td>
                       <strong ${isScriptItem ? `style="cursor:pointer;color:var(--text);" onclick="navigate('script-detail',{scriptId:${a.id}})"` : ""}>${esc(a.title)}</strong>
                       ${a.error ? `<div class="hint" style="color:var(--red);">${esc(a.error)}</div>` : ""}
@@ -742,6 +776,17 @@ async function renderLibrary(root) {
                           : a.output_path
                             ? `<button type="button" class="btn btn-secondary btn-sm" data-open="${esc(a.output_path.replace(/\/[^/]*$/, ""))}">Open folder</button>`
                             : ""}
+                        <details class="row-menu">
+                          <summary class="btn btn-secondary btn-sm">More</summary>
+                          <div class="row-menu-list">
+                            ${["failed", "needs_implementation"].includes(a.status) ? `<button type="button" data-lib-act="retry" data-id="${a.id}">Retry</button>` : ""}
+                            <button type="button" data-lib-act="check" data-id="${a.id}">Run copyright check</button>
+                            <button type="button" data-lib-act="pipeline" data-id="${a.id}">Send to Pipeline</button>
+                            <hr />
+                            <button type="button" class="danger" data-lib-act="delete" data-id="${a.id}" data-title="${esc(a.title)}">Delete</button>
+                            ${a.output_path ? `<button type="button" class="danger" data-lib-act="delete-files" data-id="${a.id}" data-title="${esc(a.title)}">Delete + files</button>` : ""}
+                          </div>
+                        </details>
                       </div>
                     </td>
                   </tr>`;
@@ -766,6 +811,61 @@ async function renderLibrary(root) {
     renderLibrary(root);
   });
   bindOpenButtons(root);
+
+  const deleteItems = async (ids, withFiles, label) => {
+    const ask = withFiles
+      ? `Delete ${label} AND their video files from your Mac?\n\nThe files cannot be recovered. Anything already uploaded stays on YouTube.`
+      : `Delete ${label} from your library?\n\nThe video files stay on your Mac. Anything already uploaded stays on YouTube.`;
+    if (!confirm(ask)) return;
+    try {
+      reportDeletes(await api("/api/library/delete", { method: "POST", body: JSON.stringify({ ids, delete_files: withFiles }) }));
+    } catch (err) { showToast(err.message); }
+    renderLibrary(root);
+  };
+  const libActions = {
+    retry: async (id) => { await api(`/api/library/${id}/retry`, { method: "POST" }); showToast("Queued again. Follow it in Background jobs."); },
+    check: async (id) => {
+      const res = await api(`/api/calendar/check/${id}`, { method: "POST" });
+      showToast(res.asset?.copyright_check?.status === "clear" ? "Greenflag: ready to schedule." : "Copyright check flagged this item.");
+    },
+    pipeline: async (id) => { await api("/api/pipeline", { method: "POST", body: JSON.stringify({ asset_id: id }) }); navigate("pipeline"); },
+  };
+  root.querySelectorAll("[data-lib-act]").forEach((b) => {
+    b.onclick = async () => {
+      const act = b.getAttribute("data-lib-act");
+      const id = Number(b.dataset.id);
+      b.closest("details")?.removeAttribute("open");
+      if (act === "delete" || act === "delete-files") return deleteItems([id], act === "delete-files", `"${b.dataset.title}"`);
+      try { await libActions[act](id); } catch (err) { showToast(err.message); }
+      if (act !== "pipeline") renderLibrary(root);
+    };
+  });
+  // The table scrolls sideways, which would clip a normal dropdown, so the open menu is placed with fixed positioning.
+  root.querySelectorAll(".row-menu").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      if (!d.open) return;
+      root.querySelectorAll(".row-menu[open]").forEach((o) => { if (o !== d) o.removeAttribute("open"); });
+      const btn = d.querySelector("summary").getBoundingClientRect();
+      const list = d.querySelector(".row-menu-list");
+      const below = window.innerHeight - btn.bottom > list.offsetHeight + 12;
+      list.style.top = `${below ? btn.bottom + 4 : btn.top - list.offsetHeight - 4}px`;
+      list.style.left = `${Math.max(8, btn.right - list.offsetWidth)}px`;
+    });
+  });
+  if (state.closeRowMenus) document.removeEventListener("click", state.closeRowMenus);
+  state.closeRowMenus = (e) => {
+    if (!e.target.closest(".row-menu")) document.querySelectorAll(".row-menu[open]").forEach((d) => d.removeAttribute("open"));
+  };
+  document.addEventListener("click", state.closeRowMenus);
+  if (data.assets.length) {
+    const chosen = bindBulk(root, { pick: ".lib-pick", all: "#lib-all", bar: "#lib-bulk", count: "#lib-bulk-count" });
+    const bulk = (withFiles) => () => {
+      const ids = chosen().map((c) => Number(c.dataset.id));
+      deleteItems(ids, withFiles, `${ids.length} item${ids.length === 1 ? "" : "s"}`);
+    };
+    document.getElementById("lib-bulk-delete").onclick = bulk(false);
+    document.getElementById("lib-bulk-delete-files").onclick = bulk(true);
+  }
 }
 
 function _currentMonthKey() {
@@ -1294,23 +1394,49 @@ async function renderFiles(root) {
     </div>
 
     <div class="card">
-      ${d.items.length ? `<div class="table-wrap"><table class="data-table">
-        <thead><tr><th>Folder</th><th>Type</th><th>Files</th><th>Size</th><th>Modified</th><th style="text-align:right;"></th></tr></thead>
+      ${d.items.length ? `
+        <div class="bulk-bar" id="files-bulk" hidden>
+          <span id="files-bulk-count"></span>
+          <button type="button" class="btn btn-ghost-danger btn-sm" id="files-bulk-delete">Delete selected</button>
+        </div>
+        <div class="table-wrap"><table class="data-table">
+        <thead><tr><th style="width:32px;"><input type="checkbox" id="files-all" aria-label="Select all folders" /></th><th>Folder</th><th>Type</th><th>Files</th><th>Size</th><th>Modified</th><th style="text-align:right;"></th></tr></thead>
         <tbody>
           ${d.items.map((i) => `
             <tr>
+              <td><input type="checkbox" class="files-pick" data-path="${esc(i.path)}" data-size="${i.size_bytes}" aria-label="Select ${esc(i.name)}" /></td>
               <td><strong>${esc(i.name)}</strong></td>
               <td><span class="badge">${esc(i.category)}</span></td>
               <td class="tabular-nums">${i.file_count}</td>
               <td class="tabular-nums">${fmtBytes(i.size_bytes)}</td>
               <td class="tabular-nums hint">${fmtDate(i.modified)}</td>
-              <td style="text-align:right;"><button class="btn btn-secondary btn-sm" data-open="${esc(i.path)}">Open</button></td>
+              <td style="text-align:right;"><div class="idea-actions">
+                <button class="btn btn-secondary btn-sm" data-open="${esc(i.path)}">Open</button>
+                <button class="btn btn-ghost-danger btn-sm" data-file-delete="${esc(i.path)}" data-size="${i.size_bytes}">Delete</button>
+              </div></td>
             </tr>`).join("")}
         </tbody></table></div>`
       : `<div class="empty-state"><h3>No files yet</h3>Record a facecam video and it will appear here, ready to open.</div>`}
     </div>
   `;
   bindOpenButtons(root);
+  const deleteFolders = async (paths, bytes, label) => {
+    if (!confirm(`Delete ${label} (${fmtBytes(bytes)})?\n\nThis permanently deletes the folder from your Mac and cannot be undone. Items in the Content library keep their script but lose the video.`)) return;
+    try {
+      reportDeletes(await api("/api/files/delete", { method: "POST", body: JSON.stringify({ paths }) }));
+    } catch (err) { showToast(err.message); }
+    renderFiles(root);
+  };
+  root.querySelectorAll("[data-file-delete]").forEach((b) => {
+    b.onclick = () => deleteFolders([b.getAttribute("data-file-delete")], Number(b.getAttribute("data-size")), "this folder");
+  });
+  if (d.items.length) {
+    const chosen = bindBulk(root, { pick: ".files-pick", all: "#files-all", bar: "#files-bulk", count: "#files-bulk-count" });
+    document.getElementById("files-bulk-delete").onclick = () => {
+      const boxes = chosen();
+      deleteFolders(boxes.map((c) => c.dataset.path), boxes.reduce((n, c) => n + Number(c.dataset.size), 0), `${boxes.length} folder${boxes.length === 1 ? "" : "s"}`);
+    };
+  }
   document.getElementById("btn-open-root").onclick = () => {
     if (!d.exists) return showToast("Nothing saved yet. Create something first.");
     desktop.openPath(d.path);
@@ -1648,6 +1774,7 @@ async function renderTrends(root) {
       <div class="page-actions" style="align-items:center;">
         ${items.length ? `<span class="sync-chip"><span class="dot ${data.cached ? "on" : "warn"}"></span><span>${data.cached ? "Cached (10m) · Quota saved" : "Fresh from YouTube"}</span></span>` : ""}
         <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('channel-profile')">Manage topics</button>
+        ${state.trendsMode === "niche" ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('strategy')">Suggest topics for this niche</button>` : ""}
         <button type="button" class="btn btn-secondary btn-sm" id="btn-trends-refresh">Refresh</button>
       </div>
     </div>
@@ -3113,6 +3240,24 @@ async function renderScriptDetail(root) {
   const words = script.word_count || 0;
   const estSec = (wpm) => (words ? Math.round((words / wpm) * 60) : 0);
   const isFacecam = script.source_type === "facecam_recording";
+  const scope = `script-${script.id}`;
+  const done = {
+    scripting: words > 0,
+    creating: !!script.output_path,
+    reviewing: script.copyright_check?.status === "clear",
+    scheduling: ["uploaded", "scheduled"].includes(script.upload_status),
+  };
+  const tabs = [["scripting", "Scripting"], ["creating", "Creating"], ["reviewing", "Reviewing"], ["scheduling", "Scheduling"]]
+    .map(([key, label]) => ({ key, label, done: done[key] }));
+  // Reopen on the tab the user was last on; the first time, on the first unfinished step.
+  const activeTab = state.tabs[scope] || (tabs.find((t) => !t.done) || tabs[tabs.length - 1]).key;
+  const checklist = [
+    ["Script written", done.scripting, "scripting"],
+    ["Video made", done.creating, "creating"],
+    ["Thumbnail ready", !!script.thumbnail_path, "creating"],
+    ["Description and tags filled in", !!((script.youtube_description || "").trim() && (script.youtube_tags || "").trim()), "creating"],
+    ["Copyright check is clear", done.reviewing, "reviewing"],
+  ];
 
   root.innerHTML = `
     <div style="margin-bottom:14px;">
@@ -3138,47 +3283,11 @@ async function renderScriptDetail(root) {
 
     ${script.error ? `<div class="notice bad">${esc(script.error)}</div>` : ""}
 
-    <div class="profile-grid">
-      <div class="stack-col">
-        ${script.output_path ? `
-          <div class="card card-pad">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
-              <h2 class="card-title">Video file ready</h2>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-secondary btn-sm" data-open="${esc(script.output_path.replace(/\/[^/]*$/, ""))}">Open folder</button>
-                <button type="button" class="btn btn-sm" id="sd-upload-yt">${script.youtube_video_id ? "Re-upload to YouTube" : "Upload to YouTube"}</button>
-              </div>
-            </div>
-            <video controls src="file://${encodeURI(script.output_path)}" style="width:100%;max-height:360px;border-radius:10px;background:#000;"></video>
-            <div class="hint" style="margin-top:8px;word-break:break-all;"><code>${esc(script.output_path)}</code></div>
-          </div>
-        ` : ""}
-        <div class="card card-pad">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
-            <h2 class="card-title">YouTube SEO, Tags &amp; Description</h2>
-            <button type="button" class="btn btn-secondary btn-sm" id="sd-gen-meta">Auto-fill SEO</button>
-          </div>
-          <div class="form" style="gap:12px;">
-            <div class="field">
-              <label class="field-label">YouTube description</label>
-              <textarea id="sd-yt-desc" rows="4" placeholder="Video description, links, and #hashtags...">${esc(script.youtube_description || "")}</textarea>
-            </div>
-            <div class="grid-2" style="margin-bottom:0;">
-              <div class="field">
-                <label class="field-label">Tags (comma-separated)</label>
-                <input type="text" id="sd-yt-tags" value="${esc(script.youtube_tags || "")}" placeholder="shorts, python, tutorial" />
-              </div>
-              <div class="field">
-                <label class="field-label">Visibility</label>
-                <select id="sd-yt-vis">
-                  <option value="private" ${script.youtube_visibility === "private" ? "selected" : ""}>Private (safe draft)</option>
-                  <option value="unlisted" ${script.youtube_visibility === "unlisted" ? "selected" : ""}>Unlisted</option>
-                  <option value="public" ${script.youtube_visibility === "public" ? "selected" : ""}>Public</option>
-                </select>
-              </div>
-            </div>
-          </div>
-        </div>
+    ${tabBarHtml(scope, tabs, activeTab)}
+
+    ${tabPanelHtml(scope, "scripting", activeTab, "Step 1. Write or paste what will be said. For a Short aim for about 110-150 words (45-60 seconds). Save when you are happy.", `
+      <div class="profile-grid">
+        <div class="stack-col">
         <div class="card card-pad" style="margin-bottom:0;">
           <form class="form" id="sd-form">
           <div class="field">
@@ -3198,68 +3307,30 @@ async function renderScriptDetail(root) {
           </div>
         </form>
         </div>
-      </div>
-
-      <div class="stack-col">
+          ${nextTabButton("creating", "Next: Creating")}
+        </div>
+        <div class="stack-col">
         <div class="card card-pad">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
-            <h2 class="card-title">Publish &amp; schedule</h2>
-            ${_pipelineStageBadge(script)}
+          <h2 class="card-title" style="margin-bottom:10px;">Speaking time estimate</h2>
+          <div class="row-item" style="padding:7px 0;">
+            <span class="hint">Relaxed pace (130 wpm)</span>
+            <strong class="tabular-nums" id="sd-wpm-130">~${estSec(130)}s</strong>
           </div>
           <div class="row-item" style="padding:7px 0;">
-            <span class="hint">Copyright check</span>
-            ${_greenflagBadge(script.copyright_check)}
+            <span class="hint">Normal Shorts pace (150 wpm)</span>
+            <strong class="tabular-nums" id="sd-wpm-150">~${estSec(150)}s</strong>
           </div>
           <div class="row-item" style="padding:7px 0;">
-            <span class="hint">Upload status</span>
-            ${_uploadStatusBadge(script)}
+            <span class="hint">Fast hook pace (170 wpm)</span>
+            <strong class="tabular-nums" id="sd-wpm-170">~${estSec(170)}s</strong>
           </div>
-          ${script.scheduled_for ? `
-            <div class="row-item" style="padding:7px 0;">
-              <span class="hint">Scheduled for</span>
-              <strong class="tabular-nums">${fmtDate(script.scheduled_for)}</strong>
-            </div>` : ""}
-          ${script.youtube_watch_url ? `
-            <div class="row-item" style="padding:7px 0;">
-              <span class="hint">YouTube</span>
-              <div style="display:flex;gap:12px;align-items:center;">
-                <a href="#" class="sd-ext-link" data-ext-url="${esc(script.youtube_watch_url)}" style="color:var(--accent);font-weight:600;text-decoration:none;">Watch ↗</a>
-                <a href="#" class="sd-ext-link" data-ext-url="https://studio.youtube.com/video/${esc(script.youtube_video_id)}/edit" style="color:var(--accent);font-weight:600;text-decoration:none;">YT Studio ↗</a>
-              </div>
-            </div>` : ""}
-          ${script.output_path ? `
-            <div style="margin-top:12px;padding:12px;border-radius:10px;background:var(--bg-recessed);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
-              <label class="field-label" for="sd-sched-dt" style="margin:0;">Schedule publish on YouTube</label>
-              <input type="datetime-local" id="sd-sched-dt" />
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm" id="sd-schedule-yt" style="flex:1;">Schedule on YouTube</button>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('calendar')">Calendar</button>
-              </div>
-              <span class="hint" style="font-size:11.5px;">Uploads as Private and auto-publishes at this time${script.youtube_video_id ? " (updates existing YouTube video)" : ""}.</span>
-            </div>` : ""}
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;">
-            <button type="button" class="btn btn-secondary btn-sm" id="sd-run-check">${script.copyright_check?.status === "clear" ? "Re-run check" : "Run copyright check"}</button>
-            ${!script.output_path ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('calendar')">Open in Calendar</button>` : ""}
-          </div>
-          ${script.copyright_check?.details ? `<p class="hint" style="margin-top:8px;font-size:11.5px;">${esc(script.copyright_check.details)}</p>` : ""}
         </div>
-
-        <div class="card card-pad">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
-            <h2 class="card-title">Thumbnail</h2>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="btn btn-secondary btn-sm" id="sd-thumb-frame">From video</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="sd-thumb-card">Title card</button>
-            </div>
-          </div>
-          <p class="hint" style="margin-bottom:10px;font-size:11.5px;">Auto-generated from video frame (2s) or branded title card.</p>
-          ${script.thumbnail_path
-            ? `<div style="background:#0f172a;border-radius:10px;padding:8px;display:flex;justify-content:center;">
-                <img src="file://${encodeURI(script.thumbnail_path)}?v=${Date.now()}" alt="Thumbnail" style="max-width:100%;max-height:240px;object-fit:contain;border-radius:6px;display:block;" />
-               </div>`
-            : `<div class="empty-state" style="padding:18px;">No thumbnail yet. Click <strong>From video</strong> or <strong>Title card</strong>.</div>`}
         </div>
+      </div>`)}
 
+    ${tabPanelHtml(scope, "creating", activeTab, "Step 2. Choose how the video is made (AI video or your own facecam recording), then make the thumbnail and the YouTube title text.", `
+      <div class="profile-grid">
+        <div class="stack-col">
         <div class="card card-pad">
           <h2 class="card-title" style="margin-bottom:12px;">Format &amp; output settings</h2>
           <div class="form" style="gap:12px;">
@@ -3305,25 +3376,139 @@ async function renderScriptDetail(root) {
           </div>
         </div>
 
+          ${nextTabButton("reviewing", "Next: Reviewing")}
+        </div>
+        <div class="stack-col">
         <div class="card card-pad">
-          <h2 class="card-title" style="margin-bottom:10px;">Speaking time estimate</h2>
-          <div class="row-item" style="padding:7px 0;">
-            <span class="hint">Relaxed pace (130 wpm)</span>
-            <strong class="tabular-nums" id="sd-wpm-130">~${estSec(130)}s</strong>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <h2 class="card-title">Thumbnail</h2>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="sd-thumb-frame">From video</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="sd-thumb-card">Title card</button>
+            </div>
           </div>
-          <div class="row-item" style="padding:7px 0;">
-            <span class="hint">Normal Shorts pace (150 wpm)</span>
-            <strong class="tabular-nums" id="sd-wpm-150">~${estSec(150)}s</strong>
+          <p class="hint" style="margin-bottom:10px;font-size:11.5px;">Auto-generated from video frame (2s) or branded title card.</p>
+          ${script.thumbnail_path
+            ? `<div style="background:#0f172a;border-radius:10px;padding:8px;display:flex;justify-content:center;">
+                <img src="file://${encodeURI(script.thumbnail_path)}?v=${Date.now()}" alt="Thumbnail" style="max-width:100%;max-height:240px;object-fit:contain;border-radius:6px;display:block;" />
+               </div>`
+            : `<div class="empty-state" style="padding:18px;">No thumbnail yet. Click <strong>From video</strong> or <strong>Title card</strong>.</div>`}
+        </div>
+
+        <div class="card card-pad">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+            <h2 class="card-title">YouTube SEO, Tags &amp; Description</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="sd-gen-meta">Auto-fill SEO</button>
           </div>
-          <div class="row-item" style="padding:7px 0;">
-            <span class="hint">Fast hook pace (170 wpm)</span>
-            <strong class="tabular-nums" id="sd-wpm-170">~${estSec(170)}s</strong>
+          <div class="form" style="gap:12px;">
+            <div class="field">
+              <label class="field-label">YouTube description</label>
+              <textarea id="sd-yt-desc" rows="4" placeholder="Video description, links, and #hashtags...">${esc(script.youtube_description || "")}</textarea>
+            </div>
+            <div>
+              <div class="field">
+                <label class="field-label">Tags (comma-separated)</label>
+                <input type="text" id="sd-yt-tags" value="${esc(script.youtube_tags || "")}" placeholder="shorts, python, tutorial" />
+              </div>
+            </div>
           </div>
         </div>
-      </div>
-    </div>
-  `;
+        </div>
+      </div>`)}
 
+    ${tabPanelHtml(scope, "reviewing", activeTab, "Step 3. Check everything before it goes out: watch the video, tick the checklist, run the copyright check.", `
+      <div class="profile-grid">
+        <div class="stack-col">
+          ${script.output_path ? `
+          <div class="card card-pad">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
+              <h2 class="card-title">Video file ready</h2>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" data-open="${esc(script.output_path.replace(/\/[^/]*$/, ""))}">Open folder</button>
+              </div>
+            </div>
+            <video controls src="file://${encodeURI(script.output_path)}" style="width:100%;max-height:360px;border-radius:10px;background:#000;"></video>
+            <div class="hint" style="margin-top:8px;word-break:break-all;"><code>${esc(script.output_path)}</code></div>
+          </div>
+        ` : `<div class="card card-pad"><div class="empty-state"><h3>No video yet</h3><p class="hint">Make it in the Creating tab first.</p><button type="button" class="btn btn-sm" data-tab-go="creating">Go to Creating</button></div></div>`}
+          ${nextTabButton("scheduling", "Next: Scheduling")}
+        </div>
+        <div class="stack-col">
+          <div class="card card-pad">
+            <h2 class="card-title" style="margin-bottom:8px;">Checklist</h2>
+            ${checklist.map(([label, ok, tab]) => `<div class="row-item" style="padding:7px 0;"><span>${ok ? "&#10003;" : "&#9675;"} ${esc(label)}</span>${ok ? `<span class="badge badge-green">Done</span>` : `<button type="button" class="btn btn-secondary btn-sm" data-tab-go="${tab}">Fix</button>`}</div>`).join("")}
+          </div>
+          <div class="card card-pad">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+              <h2 class="card-title">Copyright check</h2>
+              ${_pipelineStageBadge(script)}
+            </div>
+            <div class="row-item" style="padding:7px 0;">
+              <span class="hint">Result</span>
+              ${_greenflagBadge(script.copyright_check)}
+            </div>
+            <div style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" id="sd-run-check">${script.copyright_check?.status === "clear" ? "Re-run check" : "Run copyright check"}</button></div>
+            ${script.copyright_check?.details ? `<p class="hint" style="margin-top:8px;font-size:11.5px;">${esc(script.copyright_check.details)}</p>` : ""}
+          </div>
+        </div>
+      </div>`)}
+
+    ${tabPanelHtml(scope, "scheduling", activeTab, "Step 4. Pick who can see it, then upload now or schedule it. Nothing is sent to YouTube until you press a button here.", `
+      <div class="profile-grid">
+        <div class="stack-col">
+          <div class="card card-pad">
+            <h2 class="card-title" style="margin-bottom:10px;">Publish &amp; schedule</h2>
+            <div class="row-item" style="padding:7px 0;">
+              <span class="hint">Upload status</span>
+              ${_uploadStatusBadge(script)}
+            </div>
+            ${script.scheduled_for ? `
+              <div class="row-item" style="padding:7px 0;">
+                <span class="hint">Scheduled for</span>
+                <strong class="tabular-nums">${fmtDate(script.scheduled_for)}</strong>
+              </div>` : ""}
+            ${script.youtube_watch_url ? `
+              <div class="row-item" style="padding:7px 0;">
+                <span class="hint">YouTube</span>
+                <div style="display:flex;gap:12px;align-items:center;">
+                  <a href="#" class="sd-ext-link" data-ext-url="${esc(script.youtube_watch_url)}" style="color:var(--accent);font-weight:600;text-decoration:none;">Watch &#8599;</a>
+                  <a href="#" class="sd-ext-link" data-ext-url="https://studio.youtube.com/video/${esc(script.youtube_video_id)}/edit" style="color:var(--accent);font-weight:600;text-decoration:none;">YT Studio &#8599;</a>
+                </div>
+              </div>` : ""}
+            <div class="field" style="margin-top:10px;">
+              <label class="field-label">Visibility</label>
+              <select id="sd-yt-vis">
+                <option value="private" ${script.youtube_visibility === "private" ? "selected" : ""}>Private (safe draft)</option>
+                <option value="unlisted" ${script.youtube_visibility === "unlisted" ? "selected" : ""}>Unlisted</option>
+                <option value="public" ${script.youtube_visibility === "public" ? "selected" : ""}>Public</option>
+              </select>
+            </div>
+            ${script.output_path ? `
+              <div style="margin-top:12px;">
+                <button type="button" class="btn" style="width:100%;" id="sd-upload-yt">${script.youtube_video_id ? "Re-upload to YouTube now" : "Upload to YouTube now"}</button>
+              </div>
+              <div style="margin-top:12px;padding:12px;border-radius:10px;background:var(--bg-recessed);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
+                <label class="field-label" for="sd-sched-dt" style="margin:0;">Or schedule publish on YouTube</label>
+                <input type="datetime-local" id="sd-sched-dt" />
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-secondary btn-sm" id="sd-schedule-yt" style="flex:1;">Schedule on YouTube</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('calendar')">Calendar</button>
+                </div>
+                <span class="hint" style="font-size:11.5px;">Uploads as Private and auto-publishes at this time${script.youtube_video_id ? " (updates existing YouTube video)" : ""}.</span>
+              </div>` : `<div class="empty-state" style="padding:18px;">Make the video first (Creating tab). <button type="button" class="btn btn-sm" data-tab-go="creating" style="margin-left:8px;">Go to Creating</button></div>`}
+          </div>
+        </div>
+        <div class="stack-col">
+          <div class="card card-pad">
+            <h2 class="card-title" style="margin-bottom:6px;">Want it hands-free?</h2>
+            <p class="hint" style="margin-bottom:10px;">The Pipeline tab runs research &rarr; script &rarr; video &rarr; review for you and still waits for your approval before uploading.</p>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('pipeline')">Open Pipeline</button>
+          </div>
+        </div>
+      </div>`)}
+    `;
+
+  bindTabs(root, scope);
   const titleEl = document.getElementById("sd-title");
   const textEl = document.getElementById("sd-text");
   const modeEl = document.getElementById("sd-mode");
@@ -3664,46 +3849,6 @@ async function renderRecordSession(root) {
   };
 }
 
-async function renderCopyright(root) {
-  const data = await api(`/api/copyright?page=${state.copyrightPage}&page_size=10`);
-  root.innerHTML = `
-    <div class="page-header"><div><h1 class="page-title">Copyright checks</h1><p class="page-subtitle">Advisory pre-publish checks for your studio assets.</p></div></div>
-    <div class="kpi-grid">
-      <div class="kpi-card"><div class="kpi-label">Total</div><div class="kpi-value tabular-nums">${data.check_counts.total}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Clear</div><div class="kpi-value tabular-nums">${data.check_counts.clear}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Flagged</div><div class="kpi-value tabular-nums">${data.check_counts.flagged}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Unchecked</div><div class="kpi-value tabular-nums">${data.check_counts.unchecked}</div></div>
-    </div>
-    <div class="card">
-      ${data.assets.length ? `<div class="table-wrap"><table class="data-table">
-        <thead><tr><th>Asset</th><th>Status</th><th>Details</th><th style="text-align:right;">Action</th></tr></thead>
-        <tbody>
-          ${data.assets.map((a) => `
-            <tr>
-              <td><strong>${esc(a.title)}</strong></td>
-              <td><span class="status-pill ${a.copyright_check ? `status-${esc(a.copyright_check.status)}` : ""}">${esc(a.copyright_check ? a.copyright_check.status.replace(/_/g, " ") : "not checked")}</span></td>
-              <td class="hint">${esc(a.copyright_check?.details || "—")}</td>
-              <td style="text-align:right;"><button class="btn btn-secondary btn-sm" onclick="runCopyright(${a.id})">Run check</button></td>
-            </tr>
-          `).join("")}
-        </tbody>
-      </table></div>
-      ${renderPagination(data.assets_page, "copyright")}
-      ` : `<div class="card-body"><div class="empty-state">No assets yet.</div></div>`}
-    </div>
-  `;
-  bindPagination(root, "copyright", (page) => {
-    state.copyrightPage = page;
-    renderCopyright(root);
-  });
-}
-
-window.runCopyright = async (id) => {
-  await api(`/api/copyright/${id}/check`, { method: "POST" });
-  showToast("Copyright check queued");
-  navigate("copyright");
-};
-
 async function renderSettings(root) {
   const s = await api("/api/settings");
   const cloud = [
@@ -3725,6 +3870,16 @@ async function renderSettings(root) {
     <div class="card" id="sys-card"></div>
     <div class="card" id="ai-card"></div>
     <div class="card card-pad" id="yt-card"></div>
+
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <h2 class="card-title" style="margin-bottom:4px;">Channel strategy</h2>
+          <p class="hint">Audience, goals, voice, competitors.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('strategy')">Open Strategy</button>
+      </div>
+    </div>
 
     <div class="card card-pad" id="folder-card">
       <h2 class="card-title" style="margin-bottom:4px;">Files folder</h2>
@@ -3755,6 +3910,15 @@ async function renderSettings(root) {
           <div class="field"><label class="field-label">OpenAI key</label><input type="password" name="openai_api_key" placeholder="${s.has_openai_key ? "•••• saved" : "sk-..."}" /></div>
           <div class="field"><label class="field-label">Anthropic key</label><input type="password" name="anthropic_api_key" placeholder="${s.has_anthropic_key ? "•••• saved" : "sk-ant-..."}" /></div>
           <div class="field"><label class="field-label">Gemini key</label><input type="password" name="gemini_api_key" placeholder="${s.has_gemini_key ? "•••• saved" : "AIza..."}" /></div>
+        </div>
+        <p class="hint">Narration uses free Microsoft Edge voices by default. ElevenLabs and OpenAI keys are optional upgrades; everything falls back to local if unset.</p>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="field"><label class="field-label">ElevenLabs key</label><input type="password" name="elevenlabs_api_key" placeholder="${s.has_elevenlabs_key ? "•••• saved" : "xi-..."}" /></div>
+          <div class="field"><label class="field-label">ElevenLabs voice ID</label><input type="text" name="elevenlabs_voice_id" value="${esc(s.elevenlabs_voice_id)}" /></div>
+        </div>
+        <div class="field">
+          <label class="field-label"><span>Local fallback model</span><span class="hint">Used when the main model is a cloud model without a key, or fails</span></label>
+          <input type="text" name="llm_fallback_model" value="${esc(s.llm_fallback_model)}" placeholder="auto: first installed Ollama model" />
         </div>
         <div class="grid-2" style="margin-bottom:0;">
           <div class="field"><label class="field-label">Ollama address</label><input type="text" name="ollama_api_base" value="${esc(s.ollama_api_base)}" placeholder="http://127.0.0.1:11434" /></div>
@@ -3789,6 +3953,359 @@ async function renderSettings(root) {
   const refreshStatus = () => renderStatus();
   state.refreshStatus = refreshStatus;
   refreshStatus();
+}
+
+// ---------- Strategy ----------
+const EVIDENCE_BADGE = {
+  "competitor-backed": "badge-blue",
+  "trend-backed": "badge-amber",
+  "own-channel-backed": "badge-green",
+};
+
+function ideaRowsHtml(ideas) {
+  if (!ideas.length) return `<p class="hint">No ideas yet. Click "Suggest topics for my niche".</p>`;
+  return ideas.map((i) => `
+    <div class="idea-row">
+      <div style="flex:1;min-width:240px;">
+        <div><strong>${esc(i.title)}</strong> <span class="badge ${EVIDENCE_BADGE[i.evidence_label] || ""}">${esc(i.evidence_label)}</span></div>
+        <div class="hint">${esc(i.evidence_detail)}</div>
+        <div class="hint tabular-nums">Score ${esc(i.score)} · <span class="badge">${esc(i.status)}</span></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${i.status !== "approved" ? `<button type="button" class="btn btn-secondary btn-sm" data-idea-decide="${esc(i.id)}" data-status="approved">Approve</button>` : ""}
+        <button type="button" class="btn btn-secondary btn-sm" data-idea-decide="${esc(i.id)}" data-status="rejected">Reject</button>
+        <button type="button" class="btn btn-sm" data-idea-make="${esc(i.id)}">Make this video</button>
+      </div>
+    </div>`).join("");
+}
+
+function competitorPatternsHtml(c) {
+  const list = (title, items) => (items || []).length
+    ? `<div style="margin-bottom:12px;"><div class="field-label">${title}</div><ul class="hint" style="margin:4px 0 0;padding-left:18px;line-height:1.7;">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
+    : "";
+  const p = c.patterns || {};
+  const src = { ai: "AI", heuristic: "counted from titles" }[c.patterns_source];
+  return `
+    <p class="hint" style="margin-bottom:10px;">${src ? `Patterns: ${src}` : "No patterns yet"} · ${c.cached ? "cached" : "fresh"}. Thumbnails themselves are not analysed, only title text cues.</p>
+    ${list("Title patterns", p.title_patterns)}${list("Hook phrasing", p.hook_phrasing)}${list("Packaging notes", p.packaging_notes)}
+    ${(c.competitors || []).map((co) => `
+      <div style="margin-top:12px;"><strong>${esc(co.title)}</strong>
+        ${(co.top_videos || []).map((v) => `<div class="hint tabular-nums"><a href="#" data-open-url="${esc(v.watch_url)}">${esc(v.title)}</a> · ${fmtNum(Math.round(v.views_per_day || 0))} views/day</div>`).join("")}
+      </div>`).join("")}`;
+}
+
+const DEFAULT_STRATEGY = {
+  audience: "Indian retail traders and beginners (age 20-35) who want to learn Nifty/BankNifty options, intraday and algo trading. Some know a little Python or want to learn. They watch in Hinglish (Hindi + English).",
+  goals: "10k subscribers in 6 months. Be known as the channel that teaches risk management and backtesting first. Post 3 Shorts and 1 long video every week.",
+  voice_tone: "Calm, direct and practical. Simple Hinglish, short sentences. No hype or 'guaranteed profit' language. Talk about risk first, then the opportunity. The first line of every video is a hook.",
+  boundaries: "stock tips, buy/sell calls, guaranteed returns, get rich quick, selling tips, paid group promotion, gambling",
+};
+
+async function renderStrategy(root) {
+  const header = `<div class="page-header"><div><h1 class="page-title">Strategy</h1><p class="page-subtitle">Tell the studio who you make videos for, then get evidence-backed video ideas.</p></div></div>`;
+  let data;
+  try {
+    data = await api("/api/strategy");
+  } catch (err) {
+    root.innerHTML = header + (/connect a youtube channel/i.test(err.message)
+      ? `<div class="card card-pad"><div class="empty-state">
+          <h3>Connect your YouTube channel first</h3>
+          <p class="hint" style="margin:6px 0 14px;">Link a Google/YouTube account in Settings to set up your channel strategy.</p>
+          <button type="button" class="btn btn-sm" onclick="navigate('settings')">Open Settings</button>
+        </div></div>`
+      : `<div class="card card-pad"><div class="empty-state"><h3>Could not load strategy</h3><p class="hint">${esc(err.message)}</p></div></div>`);
+    return;
+  }
+  const st = data.strategy || {};
+  const chips = (list) => (list || []).length ? `<div class="chip-list">${list.map((t) => `<span class="keyword-chip">${esc(t)}</span>`).join("")}</div>` : "";
+  const ta = (name, label, val, hint) => `<div class="field"><label class="field-label"><span>${label}</span>${hint ? `<span class="hint">${hint}</span>` : ""}</label><textarea name="${name}" rows="3">${esc(val)}</textarea></div>`;
+
+  const stTabs = [
+    { key: "setup", label: "Setup", done: data.onboarded },
+    { key: "competitors", label: "Competitors", done: (st.competitors || []).length > 0 },
+    { key: "ideas", label: "Ideas", done: false },
+  ];
+  const stActive = state.tabs.strategy || (data.onboarded ? "ideas" : "setup");
+  root.innerHTML = header + tabBarHtml("strategy", stTabs, stActive) + tabPanelHtml("strategy", "setup", stActive,
+    "Step 1. Tell the studio who your videos are for. Every idea and script uses this. Press Fill default example if you want a starting point.", `
+    <div class="card card-pad" style="margin-bottom:20px;">
+      <h2 class="card-title" style="margin-bottom:4px;">Channel strategy${data.onboarded ? "" : ` <span class="badge badge-amber">Not set up</span>`}</h2>
+      <form class="form" id="strategy-form" style="margin-top:12px;">
+        ${ta("audience", "Audience", st.audience)}
+        ${ta("goals", "Goals", st.goals)}
+        ${ta("voice_tone", "Voice &amp; tone", st.voice_tone)}
+        ${ta("boundaries", "Boundaries: topics/styles to avoid", st.boundaries, "comma or newline separated")}
+        <div class="field">
+          <label class="field-label"><span>Competitor channels</span><span class="hint">3-5 channels as @handle, UC… id or URL, one per line (max 5)</span></label>
+          <textarea name="competitors" rows="4">${esc((st.competitors || []).map((c) => c.id).join("\n"))}</textarea>
+          <div id="strategy-competitor-chips">${chips((st.competitors || []).map((c) => c.title))}</div>
+        </div>
+        <div class="field">
+          <label class="field-label">Niche focus topics</label>
+          ${chips(data.focus_topics) || `<span class="hint">None yet.</span>`}
+          <span class="hint">Edited in Channel profile. <a href="#" onclick="navigate('channel-profile');return false;">Open Channel profile</a></span>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <button type="submit" class="btn" id="btn-strategy-save">Save strategy</button>
+          <button type="button" class="btn btn-secondary" id="btn-strategy-example">Fill default example</button>
+          <span class="hint">Fills the form with a trading-channel example. Edit it, then press Save. Add your own competitor channels.</span>
+        </div>
+      </form>
+    </div>`) + tabPanelHtml("strategy", "competitors", stActive,
+    "Step 2 (optional). See which titles and hooks work for the competitors you added in Setup.", `
+    <div class="card card-pad" style="margin-bottom:20px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+        <h2 class="card-title">Competitor patterns</h2>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-scan-competitors">Scan competitors</button>
+      </div>
+      <div id="competitor-out"><p class="hint">Scan your competitors to see what titles and hooks work for them.</p></div>
+    </div>`) + tabPanelHtml("strategy", "ideas", stActive,
+    "Step 3. Ranked video ideas. The coloured label shows what backs each idea. Approve or reject; Make this video sends it to the Pipeline.", `
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+        <h2 class="card-title">Video ideas</h2>
+        <button type="button" class="btn btn-sm" id="btn-suggest-topics">Suggest topics for my niche</button>
+      </div>
+      <div id="ideas-note"></div>
+      <div id="ideas-list"><p class="hint">Loading...</p></div>
+    </div>`);
+  bindTabs(root, "strategy");
+
+  const form = root.querySelector("#strategy-form");
+  root.querySelector("#btn-strategy-example").onclick = () => {
+    if (form.audience.value.trim() && !confirm("Replace what you have typed with the default example?")) return;
+    for (const [k, v] of Object.entries(DEFAULT_STRATEGY)) form.elements[k].value = v;
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(form);
+    const btn = root.querySelector("#btn-strategy-save");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/strategy", {
+        method: "PUT",
+        body: JSON.stringify({
+          audience: f.get("audience"), goals: f.get("goals"), voice_tone: f.get("voice_tone"), boundaries: f.get("boundaries"),
+          competitors: String(f.get("competitors")).split("\n").map((x) => x.trim()).filter(Boolean),
+        }),
+      });
+      root.querySelector("#strategy-competitor-chips").innerHTML = chips(((res.strategy || {}).competitors || []).map((c) => c.title));
+      showToast("Strategy saved");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  const openLinks = (el) => el.querySelectorAll("[data-open-url]").forEach((a) => {
+    a.onclick = (ev) => { ev.preventDefault(); desktop.openExternal(a.getAttribute("data-open-url")); };
+  });
+  const scanBtn = root.querySelector("#btn-scan-competitors");
+  scanBtn.onclick = async () => {
+    scanBtn.disabled = true;
+    const out = root.querySelector("#competitor-out");
+    out.innerHTML = `<p class="hint">Scanning competitors...</p>`;
+    try {
+      out.innerHTML = competitorPatternsHtml(await api("/api/strategy/competitors?refresh=true"));
+      openLinks(out);
+    } catch (err) {
+      out.innerHTML = "";
+      showToast(err.message);
+    } finally {
+      scanBtn.disabled = false;
+    }
+  };
+
+  const listEl = root.querySelector("#ideas-list");
+  const showIdeas = (ideas) => {
+    listEl.innerHTML = ideaRowsHtml(ideas);
+    listEl.querySelectorAll("[data-idea-decide]").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await api(`/api/strategy/ideas/${b.getAttribute("data-idea-decide")}/decision`, { method: "POST", body: JSON.stringify({ status: b.getAttribute("data-status") }) });
+          loadIdeas();
+        } catch (err) { showToast(err.message); b.disabled = false; }
+      };
+    });
+    listEl.querySelectorAll("[data-idea-make]").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await api("/api/pipeline", { method: "POST", body: JSON.stringify({ idea_id: Number(b.getAttribute("data-idea-make")) }) });
+          navigate("pipeline");
+        } catch (err) { showToast(err.message); b.disabled = false; }
+      };
+    });
+  };
+  const loadIdeas = async () => {
+    try { showIdeas((await api("/api/strategy/ideas")).ideas || []); }
+    catch (err) { listEl.innerHTML = `<p class="hint">${esc(err.message)}</p>`; }
+  };
+  loadIdeas();
+
+  const sugBtn = root.querySelector("#btn-suggest-topics");
+  sugBtn.onclick = async () => {
+    sugBtn.disabled = true;
+    sugBtn.textContent = "Thinking... (can take a couple of minutes)";
+    try {
+      const res = await api("/api/trends/suggest-topics", { method: "POST", body: JSON.stringify({ limit: 10, refresh: true }) });
+      root.querySelector("#ideas-note").innerHTML = res.needs_onboarding
+        ? `<div class="notice">Fill in the strategy form above (audience, goals, voice, competitors) to get better ideas.</div>` : "";
+      showIdeas((res.ideas || []).filter((i) => i.status !== "rejected"));
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      sugBtn.disabled = false;
+      sugBtn.textContent = "Suggest topics for my niche";
+    }
+  };
+}
+
+// ---------- Pipeline ----------
+const PIPELINE_STEPS = ["research", "script", "production", "review", "publish", "learn"];
+
+function pipelineRunHtml(r) {
+  const cur = PIPELINE_STEPS.indexOf(r.stage);
+  const steps = PIPELINE_STEPS.map((name, idx) => {
+    const cls = r.stage === "done" || idx < cur ? "done" : idx === cur ? `current ${esc(r.status)}` : "";
+    return `<span class="step-pill ${cls}">${name}</span>`;
+  }).join("");
+  const frozen = r.status === "running" && r.job_status === "paused";
+  const shown = frozen ? "paused" : r.status;
+  const statusCls = { done: "status-done", failed: "status-failed", blocked: "status-failed", running: "status-running", waiting: "status-queued", awaiting_approval: "status-queued", paused: "status-paused" }[shown] || "";
+  const prov = Object.entries(r.providers || {}).map(([k, v]) => `${k}: ${v}`).join(" · ");
+  const perfCls = { over: "badge-green", on_par: "badge-blue", under: "badge-amber" }[r.performance] || "";
+  return `
+    <div class="card card-pad" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <h3 class="card-title">${esc(r.title)}</h3>
+        <span class="status-pill ${statusCls}">${esc(String(shown).replace("_", " "))}</span>
+      </div>
+      <div class="stepper">${steps}</div>
+      ${r.hold ? `<p class="hint">${esc(r.hold)}</p>` : ""}
+      ${r.status === "failed" && r.error ? `<p class="hint" style="color:var(--red);">${esc(r.error)}</p>` : ""}
+      ${r.status === "waiting" && r.next_run_at ? `<p class="hint">Next check ${esc(fmtDate(r.next_run_at))}</p>` : ""}
+      ${prov ? `<p class="hint">${esc(prov)}</p>` : ""}
+      ${r.lesson ? `<div class="lesson-box"><strong>Lesson</strong> ${r.performance ? `<span class="badge ${perfCls}">${esc(r.performance)}</span>` : ""}<div>${esc(r.lesson)}</div></div>` : ""}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px;">
+        ${r.stage === "review" && r.status === "awaiting_approval" ? `<button type="button" class="btn" data-pipe-approve="${esc(r.id)}">Approve for publishing</button>` : ""}
+        ${r.copyright_status ? `<span class="badge">Copyright: ${esc(r.copyright_status)}</span>` : ""}
+        ${r.status === "failed" || r.status === "blocked" ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-retry="${esc(r.id)}">Retry</button>` : ""}
+        ${r.asset_id ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-open="${esc(r.asset_id)}">Open</button>` : ""}
+        ${r.status === "running" ? (frozen
+          ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-act="resume" data-id="${esc(r.id)}">Resume</button>`
+          : `<button type="button" class="btn btn-secondary btn-sm" data-pipe-act="pause" data-id="${esc(r.id)}">Pause</button>`) : ""}
+        ${r.status === "paused" ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-act="resume" data-id="${esc(r.id)}">Resume</button>` : ""}
+        ${["ready", "waiting"].includes(r.status) ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-act="pause" data-id="${esc(r.id)}">Pause</button>` : ""}
+        ${r.status === "running" ? `<button type="button" class="btn btn-ghost-danger btn-sm" data-pipe-act="cancel" data-id="${esc(r.id)}">Cancel</button>` : `<button type="button" class="btn btn-ghost-danger btn-sm" data-pipe-del="${esc(r.id)}">Delete</button>`}
+      </div>
+    </div>`;
+}
+
+const PIPELINE_EXPLAINER = [
+  ["Research", "AI plans the video: angle, hook and key points, using your Strategy and what worked before."],
+  ["Script", "Writes the 110-150 word spoken script (or pulls it from a reference video)."],
+  ["Production", "Makes the video: voice-over, visuals, music, thumbnail, title, description and tags."],
+  ["Review", "Runs the copyright check. If it is clear, the run STOPS and waits for you."],
+  ["Publish", "Only after you press Approve: uploads to YouTube (private unless you set otherwise)."],
+  ["Learn", "After 24 hours and 7 days it reads the real stats, compares them to your channel average and saves a lesson."],
+];
+const PIPELINE_EXAMPLE_TOPICS = [
+  "Position sizing: how to risk 1% per options trade",
+  "Why most intraday traders lose money in the first hour",
+  "Backtesting a Nifty strategy in Python: 3 mistakes to avoid",
+  "What is stop-loss and why you should never remove it",
+];
+
+async function renderPipeline(root) {
+  // Polling re-renders only the list so the topic input keeps focus and text.
+  const data = await api("/api/pipeline");
+  const runs = data.runs || [];
+  if (!root.querySelector("#pipeline-list")) {
+    const active = state.tabs.pipeline || (runs.length ? "runs" : "new");
+    const tabs = [{ key: "new", label: "New run", done: false }, { key: "runs", label: "Runs", done: runs.length > 0 }];
+    root.innerHTML = `
+      <div class="page-header"><div><h1 class="page-title">Pipeline</h1><p class="page-subtitle">From idea to published video, with your approval before anything is uploaded.</p></div></div>
+      ${tabBarHtml("pipeline", tabs, active)}
+      ${tabPanelHtml("pipeline", "new", active, "Pick a topic and press Start. Steps 1-4 run on their own; you only approve at the end.", `
+      <div class="card card-pad" style="margin-bottom:20px;">
+        <h2 class="card-title" style="margin-bottom:4px;">How it works</h2>
+        <p class="hint" style="margin-bottom:10px;">Six steps run on their own. <strong>Nothing is uploaded until you press Approve.</strong> You can leave the app open; it resumes after a restart.</p>
+        <ol style="margin:0;padding-left:20px;display:grid;gap:6px;">
+          ${PIPELINE_EXPLAINER.map(([n, d]) => `<li><strong>${esc(n)}</strong> <span class="hint">${esc(d)}</span></li>`).join("")}
+        </ol>
+      </div>
+      <div class="card card-pad" style="margin-bottom:20px;">
+        <h2 class="card-title" style="margin-bottom:10px;">Start a run</h2>
+        <form id="pipeline-form" style="display:flex;gap:10px;flex-wrap:wrap;">
+          <input type="text" id="pipeline-topic" placeholder="Topic, e.g. ${esc(PIPELINE_EXAMPLE_TOPICS[0])}" style="flex:1;min-width:220px;" />
+          <button type="submit" class="btn btn-sm">Start pipeline</button>
+        </form>
+        <div style="margin-top:10px;"><span class="hint">Try an example (click to fill, then Start):</span>
+          <div class="chip-list" style="margin-top:6px;">
+            ${PIPELINE_EXAMPLE_TOPICS.map((t) => `<button type="button" class="keyword-chip" data-example-topic="${esc(t)}" style="cursor:pointer;">${esc(t)}</button>`).join("")}
+          </div>
+        </div>
+        <p class="hint" style="margin-top:8px;">Best results: fill the Strategy tab first. You can also start a run from an idea there. Steps 1-4 take a few minutes (a short video render is the slow part).</p>
+      </div>
+      `)}
+      ${tabPanelHtml("pipeline", "runs", active, "Every run and where it is now. Approve it here when it reaches Review.", `<div id="pipeline-list"></div>`)}`;
+    bindTabs(root, "pipeline");
+    root.querySelectorAll("[data-example-topic]").forEach((b) => {
+      b.onclick = () => { const i = root.querySelector("#pipeline-topic"); i.value = b.getAttribute("data-example-topic"); i.focus(); };
+    });
+    root.querySelector("#pipeline-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const input = root.querySelector("#pipeline-topic");
+      const topic = input.value.trim();
+      if (!topic) return;
+      try {
+        await api("/api/pipeline", { method: "POST", body: JSON.stringify({ topic }) });
+        input.value = "";
+        await renderPipeline(root);
+        root.querySelector('[data-tab="runs"]')?.click();
+      } catch (err) { showToast(err.message); }
+    };
+  }
+  const list = root.querySelector("#pipeline-list");
+  if (!list) return;
+  list.innerHTML = runs.length
+    ? runs.map(pipelineRunHtml).join("")
+    : `<div class="card card-pad"><div class="empty-state"><h3>No pipeline runs yet</h3><p class="hint">Start one above or from an idea in Strategy.</p></div></div>`;
+  const act = (attr, path, before) => list.querySelectorAll(`[${attr}]`).forEach((b) => {
+    b.onclick = async () => {
+      if (before && !confirm(before)) return;
+      b.disabled = true;
+      try {
+        await api(`/api/pipeline/${b.getAttribute(attr)}/${path}`, { method: "POST" });
+        renderPipeline(root);
+      } catch (err) { showToast(err.message); b.disabled = false; }
+    };
+  });
+  act("data-pipe-approve", "approve", "Approve this video for publishing?\n\nThis lets the pipeline upload it to YouTube (visibility per the asset's setting, private by default).");
+  act("data-pipe-retry", "retry");
+  list.querySelectorAll("[data-pipe-act]").forEach((b) => {
+    b.onclick = async () => {
+      const kind = b.getAttribute("data-pipe-act");
+      if (kind === "cancel" && !confirm("Cancel the stage that is running? You can press Retry later and it continues from the last finished step.")) return;
+      b.disabled = true;
+      try { await api(`/api/pipeline/${b.dataset.id}/${kind}`, { method: "POST" }); } catch (err) { showToast(err.message); }
+      renderPipeline(root);
+    };
+  });
+  list.querySelectorAll("[data-pipe-del]").forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm("Delete this run from the list?\n\nThe video it made stays in your Content library.")) return;
+      b.disabled = true;
+      try { await api(`/api/pipeline/${b.getAttribute("data-pipe-del")}`, { method: "DELETE" }); } catch (err) { showToast(err.message); }
+      renderPipeline(root);
+    };
+  });
+  list.querySelectorAll("[data-pipe-open]").forEach((b) => {
+    b.onclick = () => navigate("script-detail", { scriptId: Number(b.getAttribute("data-pipe-open")) });
+  });
 }
 
 async function renderDatabaseCard(card) {
@@ -3961,6 +4478,15 @@ async function renderStatus() {
         <option value="1440" ${Number(s.advisor_interval_minutes) === 1440 ? "selected" : ""}>Daily (24 hours)</option>
       </select>
     </div>
+    <div class="path-box" style="margin:0 0 14px;flex-wrap:wrap;justify-content:space-between;">
+      <div style="flex:1;min-width:220px;">
+        <strong>Idea refresh</strong>
+        <div class="hint">How often video ideas for your niche are refreshed in the background.</div>
+      </div>
+      <select id="idea-refresh-select" style="width:auto;min-width:190px;">
+        ${[[0, "Manual only (Off)"], [360, "Every 6 hours"], [1440, "Daily"], [10080, "Weekly"]].map(([v, l]) => `<option value="${v}" ${Number(s.idea_refresh_minutes) === v ? "selected" : ""}>${l}</option>`).join("")}
+      </select>
+    </div>
     ${state.ytWarning ? `<div class="notice">${esc(state.ytWarning)}</div>` : ""}
     <div class="path-box" style="margin:${yt.channels.length ? 16 : 0}px 0 14px;flex-wrap:wrap;">
       <div style="flex:1;min-width:240px;">
@@ -4042,6 +4568,14 @@ async function renderStatus() {
         body: JSON.stringify({ advisor_interval_minutes: minutes }),
       });
       showToast(minutes > 0 ? `Advisor review set to every ${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}` : "Advisor auto-review turned off");
+    };
+  }
+  const ideaRefreshEl = document.getElementById("idea-refresh-select");
+  if (ideaRefreshEl) {
+    ideaRefreshEl.onchange = async () => {
+      const minutes = Number(ideaRefreshEl.value);
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ idea_refresh_minutes: minutes }) });
+      showToast(minutes > 0 ? "Idea refresh schedule saved" : "Idea auto-refresh turned off");
     };
   }
   const syncIntervalEl = document.getElementById("yt-sync-interval");
@@ -4151,7 +4685,15 @@ const JOBS_FILTER_LABELS = {
   all: "All jobs",
   running: "Running",
   succeeded: "Succeeded",
-  failed_or_stub: "Failed / Stub",
+  failed_or_stub: "Failed / Stopped",
+};
+
+const JOB_BUTTONS = {
+  pause: ["Pause", "btn-secondary"],
+  resume: ["Resume", "btn-secondary"],
+  cancel: ["Cancel", "btn-ghost-danger"],
+  restart: ["Restart", "btn-secondary"],
+  delete: ["Delete", "btn-ghost-danger"],
 };
 
 async function renderJobs(root) {
@@ -4163,20 +4705,21 @@ async function renderJobs(root) {
   const data = await api(`/api/jobs?${params.toString()}`);
   const jc = data.job_counts;
   const active = state.jobsFilter;
-  const failedStubCount = jc.failed + jc.needs_implementation;
+  const failedStubCount = jc.failed + jc.needs_implementation + jc.cancelled;
   const cards = [
     { key: "all", label: "Total runs", value: jc.total, meta: "Show all jobs", tone: "" },
-    { key: "running", label: "Running", value: jc.running, meta: "Active right now", tone: "tone-running" },
+    { key: "running", label: "Running", value: jc.running, meta: jc.paused ? `${jc.paused} paused` : "Active right now", tone: "tone-running" },
     { key: "succeeded", label: "Succeeded", value: jc.succeeded, meta: "Completed cleanly", tone: "tone-succeeded" },
-    { key: "failed_or_stub", label: "Failed / Stub", value: failedStubCount, meta: `${jc.failed} failed · ${jc.needs_implementation} stub`, tone: "tone-failed" },
+    { key: "failed_or_stub", label: "Failed / Stopped", value: failedStubCount, meta: `${jc.failed} failed · ${jc.cancelled} stopped · ${jc.needs_implementation} stub`, tone: "tone-failed" },
   ];
 
   root.innerHTML = `
     <div class="page-header">
       <div>
         <h1 class="page-title">Background jobs</h1>
-        <p class="page-subtitle">Click any card to filter jobs by status (auto-refreshes every 3s from local DB).</p>
+        <p class="page-subtitle">Click any card to filter jobs by status (refreshes every 3s). Pause freezes a running render at once; an AI request that is already in flight finishes first.</p>
       </div>
+      <div class="page-actions"><button type="button" class="btn btn-secondary" id="btn-jobs-clear-finished">Clear finished</button></div>
     </div>
     <div class="kpi-grid">
       ${cards.map((c) => `
@@ -4195,7 +4738,7 @@ async function renderJobs(root) {
         </div>
       ` : ""}
       ${data.jobs.length ? `<div class="table-wrap"><table class="data-table">
-        <thead><tr><th>Task</th><th>Target</th><th>Status</th><th>Started</th><th>Finished</th></tr></thead>
+        <thead><tr><th>Task</th><th>Target</th><th>Status</th><th>Started</th><th>Finished</th><th style="text-align:right;">Actions</th></tr></thead>
         <tbody>
           ${data.jobs.map((j) => `
             <tr>
@@ -4204,6 +4747,9 @@ async function renderJobs(root) {
               <td><span class="status-pill status-${esc(j.status)}">${esc(j.status.replace(/_/g, " "))}</span></td>
               <td class="tabular-nums hint">${j.started_at ? new Date(j.started_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"}</td>
               <td class="tabular-nums hint">${j.finished_at ? new Date(j.finished_at).toLocaleTimeString() : "—"}</td>
+              <td style="text-align:right;"><div class="idea-actions" style="flex-wrap:nowrap;justify-content:flex-end;">
+                ${(j.controls || []).map((c) => `<button type="button" class="btn ${JOB_BUTTONS[c][1]} btn-sm" data-job-act="${c}" data-job-id="${j.id}">${JOB_BUTTONS[c][0]}</button>`).join("")}
+              </div></td>
             </tr>
           `).join("")}
         </tbody>
@@ -4224,6 +4770,27 @@ async function renderJobs(root) {
       renderJobs(root);
     };
   });
+  root.querySelectorAll("[data-job-act]").forEach((b) => {
+    b.onclick = async () => {
+      const act = b.getAttribute("data-job-act");
+      const id = b.getAttribute("data-job-id");
+      if (act === "cancel" && !confirm("Cancel this job? Work done so far is discarded. You can Restart it later.")) return;
+      b.disabled = true;
+      try {
+        await api(act === "delete" ? `/api/jobs/${id}` : `/api/jobs/${id}/${act}`, { method: act === "delete" ? "DELETE" : "POST" });
+        if (act === "restart") showToast("Queued again.");
+      } catch (err) { showToast(err.message); }
+      renderJobs(root);
+    };
+  });
+  document.getElementById("btn-jobs-clear-finished").onclick = async () => {
+    if (!confirm("Remove every finished job from this list? Running and paused jobs stay.")) return;
+    try {
+      const res = await api("/api/jobs", { method: "DELETE" });
+      showToast(`Cleared ${res.deleted} finished job${res.deleted === 1 ? "" : "s"}`);
+    } catch (err) { showToast(err.message); }
+    renderJobs(root);
+  };
   const clearFilter = () => {
     state.jobsFilter = "all";
     state.jobsPage = 1;

@@ -5,8 +5,9 @@ schema is still taking shape. Split by domain once it grows past this.
 from __future__ import annotations
 
 import datetime as dt
+import enum
 
-from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, Enum, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -35,7 +36,7 @@ class User(Base):
 
 class ContentAsset(Base):
     """One piece of content moving through a creation pipeline (short, long video,
-    or PDF/thumbnail pack). `kind` and `source_type` select which Celery
+    or PDF/thumbnail pack). `kind` and `source_type` select which background
     task in app/tasks.py processes it.
     """
 
@@ -79,6 +80,10 @@ class ContentAsset(Base):
     # local | youtube
     youtube_video_id: Mapped[str] = mapped_column(String(64), default="")
     uploaded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Human approval gate: the pipeline's Publish stage refuses any asset where this is unset.
+    approved_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by: Mapped[str] = mapped_column(String(255), default="")
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
@@ -238,10 +243,8 @@ class CopyrightCheck(Base):
 
 
 class BackgroundJob(Base):
-    """One Celery task run, logged for the /jobs page. Celery itself doesn't
-    keep history without extra infra (Flower, a result-backend query layer) —
-    this is the simple, DB-backed alternative: every task in app/tasks.py logs
-    itself via app/jobs.py::track_job.
+    """One background task run, logged for the /jobs page: every task in
+    app/tasks.py (and the agents) logs itself via app/jobs.py::track_job.
     """
 
     __tablename__ = "background_jobs"
@@ -270,3 +273,94 @@ class AdvisorBrief(Base):
     summary_text: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(32), default="smart_summary")  # ai | smart_summary
     generated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class PipelineStage(str, enum.Enum):
+    research = "research"
+    script = "script"
+    production = "production"
+    review = "review"
+    publish = "publish"
+    learn = "learn"
+    done = "done"
+
+
+class PipelineRun(Base):
+    """One asset moving through the six-stage autonomous pipeline (app/agents/pipeline.py).
+
+    `checkpoint` (JSON text) holds each finished stage's output, so a crash or restart
+    resumes at `stage` instead of starting over.
+    """
+
+    __tablename__ = "pipeline_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("content_assets.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    idea_id: Mapped[int | None] = mapped_column(
+        ForeignKey("content_ideas.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+
+    stage: Mapped[PipelineStage] = mapped_column(
+        Enum(PipelineStage, native_enum=False, length=16), default=PipelineStage.research
+    )
+    status: Mapped[str] = mapped_column(String(24), default="ready")
+    # ready | running | waiting (timer: next_run_at) | awaiting_approval | blocked | failed | done
+    checkpoint: Mapped[str] = mapped_column(Text, default="{}")
+    error: Mapped[str] = mapped_column(Text, default="")
+    next_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    lesson: Mapped[str] = mapped_column(Text, default="")  # Learn stage: what worked / what to try next
+    performance: Mapped[str] = mapped_column(String(16), default="")  # over | on_par | under vs channel average
+
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ChannelStrategy(Base):
+    """Onboarding answers for the Growth agent (app/agents/growth.py). One row per channel."""
+
+    __tablename__ = "channel_strategies"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(
+        ForeignKey("youtube_channels.id", ondelete="CASCADE"), unique=True, index=True
+    )
+
+    audience: Mapped[str] = mapped_column(Text, default="")
+    goals: Mapped[str] = mapped_column(Text, default="")
+    voice_tone: Mapped[str] = mapped_column(Text, default="")
+    competitors: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of YouTube channel IDs (3-5)
+    boundaries: Mapped[str] = mapped_column(Text, default="")  # topics/styles to avoid
+    ideas_refreshed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ContentIdea(Base):
+    """A ranked video idea. Persistent memory for the Growth agent: rejected/made ideas are
+    never suggested again (unique `title_key` per channel, filtered in the list query).
+    """
+
+    __tablename__ = "content_ideas"
+    __table_args__ = (UniqueConstraint("channel_id", "title_key", name="uq_idea_channel_title"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("youtube_channels.id", ondelete="CASCADE"), index=True)
+    asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("content_assets.id", ondelete="SET NULL"), nullable=True
+    )
+
+    title: Mapped[str] = mapped_column(String(255))
+    title_key: Mapped[str] = mapped_column(String(255))  # lowercased alphanumerics, for dedupe
+    evidence_label: Mapped[str] = mapped_column(String(24))
+    # competitor-backed | trend-backed | own-channel-backed
+    evidence_detail: Mapped[str] = mapped_column(Text, default="")
+    score: Mapped[int] = mapped_column(default=0)  # 0-100, rank within a refresh
+    status: Mapped[str] = mapped_column(String(16), default="suggested")
+    # suggested | approved | rejected | made
+
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

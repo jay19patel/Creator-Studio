@@ -1,6 +1,5 @@
-"""Logs every Celery task run to the BackgroundJob table so /jobs has
-something to show. See app/models.py::BackgroundJob for why this exists
-instead of relying on Celery/Redis alone.
+"""Logs every background task run to the BackgroundJob table so /jobs has
+something to show. See app/models.py::BackgroundJob.
 """
 
 from __future__ import annotations
@@ -8,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 from contextlib import contextmanager
 
+from app.job_control import JobCancelled, attach, detach
 from app.models import BackgroundJob
 
 
@@ -28,6 +28,7 @@ def track_job(db, *, task_name: str, related_kind: str = "", related_id: int | N
     db.add(job)
     db.commit()
     db.refresh(job)
+    ctl, token = attach(job.id)
     try:
         yield job
     except Exception as exc:
@@ -35,21 +36,26 @@ def track_job(db, *, task_name: str, related_kind: str = "", related_id: int | N
         refreshed_job = db.get(BackgroundJob, job.id)
         if refreshed_job is not None:
             job = refreshed_job
-        job.status = "failed"
-        job.error = str(exc)[:2000]
+        if isinstance(exc, JobCancelled) or ctl.cancelled.is_set():
+            job.status, job.error = "cancelled", ""
+        else:
+            job.status = "failed"
+            job.error = str(exc)[:2000]
         raise
     else:
-        if job.status == "running":
+        db.refresh(job)  # the user may have paused/cancelled it from the Jobs page meanwhile
+        if job.status in ("running", "paused"):
             job.status = "succeeded"
     finally:
+        detach(job.id, token)
         job.finished_at = dt.datetime.now(dt.timezone.utc)
         db.add(job)
         db.commit()
 
 
 def mark_stale_running_jobs_failed(db) -> int:
-    """Mark any leftover 'running' jobs from a crashed or killed session as failed."""
-    rows = db.query(BackgroundJob).filter(BackgroundJob.status == "running").all()
+    """Mark any leftover 'running'/'paused' jobs from a crashed or killed session as failed."""
+    rows = db.query(BackgroundJob).filter(BackgroundJob.status.in_(("running", "paused"))).all()
     if not rows:
         return 0
     now = dt.datetime.now(dt.timezone.utc)

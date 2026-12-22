@@ -127,28 +127,6 @@ def get_combined_focus_topics(channels: list[YouTubeChannel], max_topics: int = 
     return merged
 
 
-def topic_match_score(text: str, topics: list[str]) -> int:
-    """Count how many focus topics (or their key words) appear in the given text."""
-    if not topics:
-        return 0
-    haystack = (text or "").lower()
-    if not haystack:
-        return 0
-    score = 0
-    for topic in topics:
-        t = topic.lower().strip()
-        if not t:
-            continue
-        if t in haystack:
-            score += 2
-            continue
-        # For multi-word topics like "algo trading python", allow strong sub-word hits.
-        parts = [p for p in re.split(r"\s+", t) if len(p) >= 3 and p not in _STOP_WORDS]
-        if any(re.search(rf"\b{re.escape(p)}\b", haystack) for p in parts):
-            score += 1
-    return score
-
-
 def parse_sections_json(raw: str) -> list[dict[str, Any]]:
     """Safely deserialize stored channel sections JSON."""
     if not raw:
@@ -164,7 +142,6 @@ def analyze_channel_profile(channel: YouTubeChannel) -> dict[str, Any]:
     """Build a local SEO and content-alignment report from channel metadata and videos."""
     description = (channel.description or "").strip()
     keywords = parse_channel_keywords(channel.keywords)
-    sections = parse_sections_json(channel.sections_json)
     videos = list(channel.videos or [])
     desc_lower = description.lower()
     is_synced = channel.profile_synced_at is not None

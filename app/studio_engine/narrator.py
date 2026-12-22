@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
 from typing import Any
+
+from app.job_control import checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -137,23 +140,55 @@ def _fallback_word_timings(text: str, duration_s: float) -> list[list[Any]]:
     return [[tok, round(idx * step, 3), round((idx + 1) * step, 3)] for idx, tok in enumerate(tokens)]
 
 
-def narrate_beats(
-    voiceovers: list[str],
-    out_wav: Path,
-    *,
-    ffmpeg_bin: str,
-    requested_voice: str = "",
-) -> tuple[list[dict[str, Any]], str]:
-    """Synthesize beat voiceovers into `out_wav` and return per-sentence timed units."""
-    lines = split_sentences(voiceovers)
-    if not lines:
-        raise VoiceSynthesisError("The script has nothing to speak.")
+def _synth_edge(voice: str):
+    return lambda text: asyncio.run(_synthesize_edge_with_words(text, voice))
 
-    chosen_voice = detect_voice(" ".join(text for text, _ in lines), requested_voice)
+
+def _synth_elevenlabs(api_key: str, voice_id: str):
+    def synth(text: str) -> tuple[bytes, list[list[Any]]]:
+        import httpx
+
+        r = httpx.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+            headers={"xi-api-key": api_key, "accept": "audio/mpeg"},
+            json={"text": text, "model_id": "eleven_multilingual_v2"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        return r.content, []  # no word timings: _fallback_word_timings spreads them evenly
+
+    return synth
+
+
+def _synth_openai(api_key: str, voice: str = "alloy"):
+    def synth(text: str) -> tuple[bytes, list[list[Any]]]:
+        import httpx
+
+        r = httpx.post(
+            "https://api.openai.com/v1/audio/speech",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": "gpt-4o-mini-tts", "voice": voice, "input": text, "response_format": "mp3"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        return r.content, []
+
+    return synth
+
+
+def _synth_macos_say(text: str) -> tuple[bytes, list[list[Any]]]:
+    """Offline last resort (macOS system voice). AIFF bytes: ffmpeg sniffs the real format when decoding."""
+    with tempfile.TemporaryDirectory(prefix="cs-say-") as tmp:
+        out = Path(tmp) / "line.aiff"
+        subprocess.run(["say", "-o", str(out), text], check=True, capture_output=True, timeout=60)
+        return out.read_bytes(), []
+
+
+def _narrate_lines(lines: list[tuple[str, float]], out_wav: Path, ffmpeg_bin: str, synth) -> list[dict[str, Any]]:
+    """Run `synth(text) -> (mp3_bytes, word_spans)` over every line into one wav + timed units."""
     units: list[dict[str, Any]] = []
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     cursor = 0.0
-
     with tempfile.TemporaryDirectory(prefix="cs-tts-") as tmp_dir:
         work = Path(tmp_dir)
         with wave.open(str(out_wav), "wb") as writer:
@@ -161,7 +196,8 @@ def narrate_beats(
             writer.setsampwidth(2)
             writer.setframerate(SAMPLE_RATE)
             for text, pause_s in lines:
-                mp3_bytes, word_spans = asyncio.run(_synthesize_edge_with_words(text, chosen_voice))
+                checkpoint()
+                mp3_bytes, word_spans = synth(text)
                 pcm_frames = _decode_mp3_to_pcm24k(mp3_bytes, work, ffmpeg_bin)
                 duration_s = len(pcm_frames) / 2.0 / SAMPLE_RATE
                 writer.writeframes(pcm_frames + (b"\x00\x00" * int(pause_s * SAMPLE_RATE)))
@@ -175,6 +211,51 @@ def narrate_beats(
                     }
                 )
                 cursor += duration_s + pause_s
+    return units
 
-    logger.info("edge_tts_narration_ready", extra={"voice": chosen_voice, "sentences": len(units), "duration_s": round(cursor, 2)})
-    return units, f"Microsoft Edge · {chosen_voice}"
+
+def narration_attempts(text: str, requested_voice: str = "") -> list[tuple[str, Any]]:
+    """Provider order: paid upgrades whose key is set in Settings (ElevenLabs, OpenAI), then free edge-tts."""
+    from app.config import get_settings
+
+    s = get_settings()
+    voice = detect_voice(text, requested_voice)
+    attempts: list[tuple[str, Any]] = []
+    if s.elevenlabs_api_key:
+        attempts.append(("ElevenLabs", _synth_elevenlabs(s.elevenlabs_api_key, s.elevenlabs_voice_id)))
+    if s.openai_api_key:
+        attempts.append(("OpenAI TTS · alloy", _synth_openai(s.openai_api_key)))
+    attempts.append((f"Microsoft Edge · {voice}", _synth_edge(voice)))
+    if shutil.which("say"):
+        attempts.append(("macOS system voice", _synth_macos_say))
+    return attempts
+
+
+def narrate_beats(
+    voiceovers: list[str],
+    out_wav: Path,
+    *,
+    ffmpeg_bin: str,
+    requested_voice: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """Synthesize beat voiceovers into `out_wav` and return per-sentence timed units plus
+    the provider label that actually ran. A whole narration falls back together so the
+    voice never changes mid-video.
+    """
+    from app.providers import ProviderChainError, run_chain
+
+    lines = split_sentences(voiceovers)
+    if not lines:
+        raise VoiceSynthesisError("The script has nothing to speak.")
+
+    spoken = " ".join(text for text, _ in lines)
+    attempts = [
+        (label, lambda synth=synth: _narrate_lines(lines, out_wav, ffmpeg_bin, synth))
+        for label, synth in narration_attempts(spoken, requested_voice)
+    ]
+    try:
+        units, label = run_chain("narration", attempts)
+    except ProviderChainError as exc:
+        raise VoiceSynthesisError(str(exc)) from exc
+    logger.info("narration_ready", extra={"provider": label, "sentences": len(units)})
+    return units, label

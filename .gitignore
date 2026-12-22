@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 *.db
+*.db-shm
+*.db-wal
+studio_sounds/
 .pytest_cache/
 .venv/
 media/

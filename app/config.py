@@ -18,6 +18,7 @@ _ENV_SYNC_MAP = {
     "openai_api_key": "OPENAI_API_KEY",
     "anthropic_api_key": "ANTHROPIC_API_KEY",
     "gemini_api_key": "GEMINI_API_KEY",
+    "elevenlabs_api_key": "ELEVENLABS_API_KEY",
     "ollama_api_base": "OLLAMA_API_BASE",
 }
 
@@ -43,12 +44,16 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    elevenlabs_api_key: str = ""
+    elevenlabs_voice_id: str = "21m00Tcm4TlvDq8ikWAM"
     ollama_api_base: str = "http://127.0.0.1:11434"
+    llm_fallback_model: str = ""  # free local model tried when the main one is unset or fails; empty = first installed Ollama model
     ffmpeg_path: str = ""
     hyperframes_dir: str = ""  # optional; defaults to STUDIO_HYPERFRAMES_DIR or ../Hello-Guys/hyperframes
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
     sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
     advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
+    idea_refresh_minutes: int = 0  # 0 = manual only, 360 | 1440 | 10080 = Growth agent idea re-ranking
 
     @property
     def data_path(self) -> Path:

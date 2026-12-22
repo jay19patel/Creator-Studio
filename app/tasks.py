@@ -8,16 +8,24 @@ app.jobs.track_job so the Jobs view shows live status.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
+import re
+import tempfile
+import textwrap
 import threading
+from pathlib import Path
 
-from app.advisor_agent import ALLOWED_ADVISOR_INTERVALS, generate_and_save_advisor_brief
+from app.advisor_agent import generate_and_save_advisor_brief
 from app.banner_generator import pick_next_theme, render_channel_banner_png
 from app.channel_analysis import generate_full_brand_kit
 from app.database import SessionLocal
+from app.job_control import JobCancelled, checkpoint
 from app.jobs import track_job
-from app.llm import classify_video_tag
+from app.llm import classify_video_tag, complete
+from app.media_store import asset_dir
 from app.models import (
+    ChannelStrategy,
     ContentAsset,
     CopyrightCheck,
     VideoComment,
@@ -25,8 +33,9 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.worker import enqueue
-from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, extract_channel_thumbnail, parse_duration
+from app.studio_engine import audio_mux, media_tools, narrator
+from app.studio_engine.images import generate_scene_image
+from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
 logger = logging.getLogger(__name__)
 
@@ -97,74 +106,191 @@ def _load_asset(db, asset_id: int) -> ContentAsset | None:
     return db.get(ContentAsset, asset_id)
 
 
-def task_cut_shorts_from_youtube(asset_id: int) -> None:
-    """source_type == youtube_url_clip: download a YouTube video, find the best
-    highlight segment(s), cut them, and lay typography over the result.
-
-    TODO implementation:
-      1. Download the source with yt-dlp (respect its ToS; store only what the
-         user has rights to use) -> local tmp file.
-      2. Transcribe with faster-whisper to get a time-aligned script.
-      3. Score segments for "highlight-worthiness" (an LLM pass over the
-         transcript, or a simple heuristic: keyword density / audio energy
-         peaks) and pick the best 15-60s window(s).
-      4. Cut with ffmpeg (-ss/-to, stream copy where possible).
-      5. Burn in captions/typography (e.g. ffmpeg drawtext, or a Remotion-style
-         render pipeline) and loudness-normalize audio.
-      6. Save output into the local workspace folder (app/media_store.py), run
-         task_check_copyright on the result before it's shown as ready.
+def _run_asset_task(task_name: str, asset_id: int, body) -> None:
+    """Shared shell for the asset pipelines: load, mark processing, run `body(db, asset)`, then
+    mark done or failed. `body` sets output fields and commits before calling other tasks
+    (SQLite allows one writer, so a nested task would otherwise wait on this session's lock).
     """
     db = SessionLocal()
     try:
-        with track_job(db, task_name="cut_shorts_from_youtube", related_kind="content_asset", related_id=asset_id) as job:
+        with track_job(db, task_name=task_name, related_kind="content_asset", related_id=asset_id) as job:
             asset = _load_asset(db, asset_id)
             if asset is None:
+                job.status = "failed"
                 job.error = "asset not found"
                 return
             asset.status = "processing"
+            asset.error = ""
             db.commit()
-
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = "Shorts-from-URL pipeline not implemented yet."
-            job.status = "needs_implementation"
+            try:
+                checkpoint()
+                body(db, asset)
+            except Exception as exc:
+                db.rollback()
+                cancelled = isinstance(exc, JobCancelled)
+                if not cancelled:
+                    logger.warning("asset_task_failed", extra={"task": task_name, "asset_id": asset_id}, exc_info=True)
+                asset = _load_asset(db, asset_id)
+                asset.status = "failed"
+                asset.error = "Cancelled by you." if cancelled else str(exc)[:500]
+                job.status = "cancelled" if cancelled else "failed"
+                job.error = "" if cancelled else asset.error
+                db.commit()
+                return
+            if asset.status == "processing":
+                asset.status = "done"
             db.commit()
     finally:
         db.close()
+
+
+def _voice_notes(db, owner_id: int) -> str:
+    """The primary channel's onboarding voice/boundaries, as prompt text ("" if not onboarded)."""
+    strat = (
+        db.query(ChannelStrategy)
+        .join(YouTubeChannel, YouTubeChannel.id == ChannelStrategy.channel_id)
+        .filter(YouTubeChannel.owner_id == owner_id)
+        .order_by(YouTubeChannel.id.asc())
+        .first()
+    )
+    if strat is None:
+        return ""
+    bits = [f"Voice and tone: {strat.voice_tone}" if strat.voice_tone else "",
+            f"Never cover or imitate: {strat.boundaries}" if strat.boundaries else ""]
+    return "\n".join(b for b in bits if b)
+
+
+def _attach_thumbnail_and_metadata(db, asset: ContentAsset) -> None:
+    """Best-effort thumbnail + YouTube description/tags for a freshly produced video."""
+    try:
+        from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
+
+        _handle, name = _channel_branding(db, asset.owner_id)
+        if not asset.thumbnail_path:
+            asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=name)
+        if not (asset.youtube_description or "").strip() or not (asset.youtube_tags or "").strip():
+            primary = db.query(YouTubeChannel).filter_by(owner_id=asset.owner_id).order_by(YouTubeChannel.id.asc()).first()
+            meta = generate_youtube_metadata(asset, primary)
+            asset.youtube_description = asset.youtube_description or meta["description"]
+            asset.youtube_tags = asset.youtube_tags or meta["tags"]
+    except Exception:
+        logger.warning("post_render_thumbnail_or_meta_failed", extra={"asset_id": asset.id}, exc_info=True)
+
+
+def _pick_highlight(segments: list[dict]) -> tuple[float, float]:
+    """15-60s highlight window: an LLM pass over the timed transcript, else the speech-density heuristic."""
+    timed = "\n".join(f"[{s['start']:.0f}s] {s['text']}" for s in segments)[:6000]
+    try:
+        raw = complete(
+            "Pick the single most engaging, self-contained 20-50 second moment of this transcript for a YouTube "
+            'Short. Reply with only JSON: {"start": <seconds>, "end": <seconds>}.\n\n' + timed,
+            max_tokens=60, timeout=40,
+        )
+        win = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))
+        start, end = float(win["start"]), float(win["end"])
+        if 10 <= end - start <= 60 and start >= 0 and end <= segments[-1]["end"] + 1:
+            return start, end
+    except Exception:
+        logger.info("highlight_llm_unavailable_using_heuristic", exc_info=True)
+    return media_tools.heuristic_window(segments)
+
+
+def task_cut_shorts_from_youtube(asset_id: int) -> None:
+    """source_type == youtube_url_clip: download with yt-dlp, transcribe with faster-whisper,
+    pick the best 15-60s highlight (LLM, else a speech-density heuristic), cut it to 9:16 with
+    FFmpeg, burn word-group captions, loudness-normalise, save under Shorts/, then run
+    task_check_copyright so the result is never shown as ready unchecked. Only use sources
+    you have the rights to — the check is advisory and a human approves before publishing.
+    """
+
+    def body(db, asset):
+        if not (asset.source_url or "").strip():
+            raise ValueError("Source URL is required.")
+        out_dir = asset_dir(asset.id, asset.title, "Shorts")
+        with tempfile.TemporaryDirectory(prefix="cs-clip-") as tmp:
+            work = Path(tmp)
+            src = media_tools.download_media(asset.source_url, work)
+            segments = media_tools.transcribe(src)
+            start, end = _pick_highlight(segments)
+            clip = work / "clip.mp4"
+            media_tools.cut_to_vertical(src, start, end, clip)
+            final = out_dir / "video.mp4"
+            cues = media_tools.caption_cues(segments, offset=start, window_end=end)
+            media_tools.finish_vertical(clip, final, work, cues=cues)
+        asset.output_path = str(final)
+        asset.script_text = media_tools.transcript_text(segments, start, end)
+        _attach_thumbnail_and_metadata(db, asset)
+        db.commit()
+        task_check_copyright(asset.id)
+
+    _run_asset_task("cut_shorts_from_youtube", asset_id, body)
+
+
+def _rewrite_script(transcript: str, title: str, voice_notes: str) -> str:
+    """LLM rewrite into an original narration: same facts, new wording. No heuristic fallback —
+    reusing the transcript verbatim would be a copy, so an unavailable model is an error.
+    """
+    target = max(60, min(800, int(len(transcript.split()) * 1.1)))  # never pad a short source into a long video
+    return complete(
+        "Rewrite this video transcript as an ORIGINAL narration script for a new YouTube video"
+        f" titled '{title}'. Keep the facts and the order of ideas, but use completely different wording and"
+        " do not reuse any sentence. Plain spoken text only: no markdown, headings, stage directions or"
+        f" timestamps. About {target} words, and add no facts that are not in the transcript.\n{voice_notes}\n\nTranscript:\n{transcript[:12000]}",
+        max_tokens=1800, timeout=240,
+    )
+
+
+def _chunk_script(script: str, per_chunk: int = 2) -> list[str]:
+    sentences = [t for t, _ in narrator.split_sentences([script])]
+    return [" ".join(sentences[i : i + per_chunk]) for i in range(0, len(sentences), per_chunk)]
+
+
+def _chunk_durations(chunks: list[str], units: list[dict], tail_s: float = 0.45) -> list[float]:
+    """Seconds each chunk's image stays on screen: from its first sentence to the next chunk's first sentence."""
+    starts, cursor = [], 0
+    for chunk in chunks:
+        starts.append(units[cursor]["start"])
+        cursor += len(narrator.split_sentences([chunk]))
+    ends = starts[1:] + [units[-1]["end"] + tail_s]
+    return [round(e - s, 3) for s, e in zip(starts, ends)]
 
 
 def task_regenerate_video(asset_id: int) -> None:
-    """source_type == youtube_url_regenerate: recreate a whole video from a
-    reference link using original audio (TTS) and visuals.
-
-    TODO implementation:
-      1. Download + transcribe the source (shares step 1-2 with the shorts task
-         — factor into a shared helper once both are implemented).
-      2. Rewrite the script in the user's voice/brand via an LLM pass, keeping
-         facts but changing wording enough to be original, not a copy.
-      3. Generate new narration audio (TTS) and new visuals (kinetic typography,
-         stock B-roll, or AI-generated images per scene).
-      4. Assemble with ffmpeg/Remotion, mux audio+video, normalize loudness.
-      5. Save into the local workspace folder, then run task_check_copyright — a "regenerated" video
-         still needs a check since source facts/structure may be retained.
+    """source_type == youtube_url_regenerate: download + transcribe the reference, rewrite it as an
+    original script in the channel's voice (LLM required), narrate it through the TTS provider chain,
+    give every 1-2 sentence scene an image from the image provider chain, assemble a 16:9 video with
+    FFmpeg (narration muxed, loudness-normalised), then run task_check_copyright.
     """
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="regenerate_video", related_kind="content_asset", related_id=asset_id) as job:
-            asset = _load_asset(db, asset_id)
-            if asset is None:
-                job.error = "asset not found"
-                return
-            asset.status = "processing"
+
+    def body(db, asset):
+        if not (asset.source_url or "").strip():
+            raise ValueError("Source URL is required.")
+        with tempfile.TemporaryDirectory(prefix="cs-regen-") as tmp:
+            work = Path(tmp)
+            segments = media_tools.transcribe(media_tools.download_media(asset.source_url, work, audio_only=True))
+            transcript = media_tools.transcript_text(segments)
+            if not transcript:
+                raise ValueError("No speech found in the source video.")
+            asset.script_text = _rewrite_script(transcript, asset.title, _voice_notes(db, asset.owner_id))
             db.commit()
 
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = "Regenerate pipeline not implemented yet."
-            job.status = "needs_implementation"
-            db.commit()
-    finally:
-        db.close()
+            chunks = _chunk_script(asset.script_text)
+            voice_wav = work / "voice.wav"
+            units, _voice = narrator.narrate_beats(chunks, voice_wav, ffmpeg_bin=media_tools.ffmpeg_bin())
+            images = []
+            for i, chunk in enumerate(chunks):
+                checkpoint()
+                img = work / f"scene{i:02d}.png"
+                generate_scene_image(chunk, img, index=i)
+                images.append(img)
+            final = asset_dir(asset.id, asset.title, "Videos") / "video.mp4"
+            media_tools.assemble_slideshow(images, _chunk_durations(chunks, units), voice_wav, final, work)
+        asset.output_path = str(final)
+        _attach_thumbnail_and_metadata(db, asset)
+        db.commit()
+        task_check_copyright(asset.id)
+
+    _run_asset_task("regenerate_video", asset_id, body)
 
 
 def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
@@ -241,25 +367,7 @@ def task_render_script_video(asset_id: int) -> None:
             asset.output_path = result["output_path"]
             asset.status = "done"
             asset.error = ""
-            try:
-                from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
-
-                if not asset.thumbnail_path:
-                    asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=name)
-                if not (asset.youtube_description or "").strip() or not (asset.youtube_tags or "").strip():
-                    primary_ch = (
-                        db.query(YouTubeChannel)
-                        .filter_by(owner_id=asset.owner_id)
-                        .order_by(YouTubeChannel.id.asc())
-                        .first()
-                    )
-                    meta = generate_youtube_metadata(asset, primary_ch)
-                    if not (asset.youtube_description or "").strip():
-                        asset.youtube_description = meta["description"]
-                    if not (asset.youtube_tags or "").strip():
-                        asset.youtube_tags = meta["tags"]
-            except Exception:
-                logger.warning("post_render_thumbnail_or_meta_failed", extra={"asset_id": asset_id}, exc_info=True)
+            _attach_thumbnail_and_metadata(db, asset)
             db.commit()
             logger.info(
                 "script_video_rendered",
@@ -269,109 +377,134 @@ def task_render_script_video(asset_id: int) -> None:
         db.close()
 
 
+def _extractive_summary(text: str, max_words: int = 140) -> str:
+    """Fallback condense: keep the opening sentences, then evenly spaced ones, in order, up to `max_words`."""
+    sentences = [t for t, _ in narrator.split_sentences([text])]
+    picked, words = [], 0
+    step = max(1, len(sentences) // 8)
+    for i, sent in enumerate(sentences):
+        if i < 2 or i % step == 0:
+            n = len(sent.split())
+            if words + n > max_words:
+                break
+            picked.append(sent)
+            words += n
+    return " ".join(picked)
+
+
 def task_extract_script_from_video(asset_id: int) -> None:
-    """source_type == video_to_script: given asset.source_url (a reference
-    video), produce a condensed short-form script in asset.script_text that
-    covers the same content as the original, just long -> short.
-    asset.target_output ("ai_video" or "facecam") says what the Script Studio
-    page should offer once this script exists — this task only produces the
-    script, it never renders or redirects.
-
-    TODO implementation:
-      1. Download the video (yt-dlp) and transcribe it (faster-whisper).
-      2. Have an LLM condense the transcript into a short-form script that
-         keeps the same point/structure but cuts it down to short length —
-         not a highlight clip (that's task_cut_shorts_from_youtube), a
-         rewritten script.
-      3. Save the result into asset.script_text and flip status to "done" —
-         at that point the Script Studio asset page can offer "Render as AI
-         video" (-> task_render_script_video) or "Record as facecam"
-         (-> redirect into app/routers/record.py's flow) based on
-         asset.target_output.
+    """source_type == video_to_script: download the reference audio with yt-dlp, transcribe with
+    faster-whisper, and condense it to a 120-160 word short-form script in asset.script_text (LLM,
+    else an extractive summary). It never renders — asset.target_output ("ai_video" | "facecam")
+    tells the Script Studio page (or the pipeline's Production stage) what to build next.
     """
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="extract_script_from_video", related_kind="content_asset", related_id=asset_id) as job:
-            asset = _load_asset(db, asset_id)
-            if asset is None:
-                job.error = "asset not found"
-                return
-            asset.status = "processing"
-            db.commit()
 
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = "Script extraction from a reference video not implemented yet."
-            job.status = "needs_implementation"
-            db.commit()
-    finally:
-        db.close()
+    def body(db, asset):
+        if not (asset.source_url or "").strip():
+            raise ValueError("Source URL is required.")
+        with tempfile.TemporaryDirectory(prefix="cs-extract-") as tmp:
+            work = Path(tmp)
+            transcript = media_tools.transcript_text(
+                media_tools.transcribe(media_tools.download_media(asset.source_url, work, audio_only=True))
+            )
+        if not transcript:
+            raise ValueError("No speech found in the reference video.")
+        try:
+            script = complete(
+                "Condense this transcript into a spoken short-form video script of 120-160 words. Keep the same"
+                " point and structure, start with a hook, plain text only (no markdown or headings)."
+                f"\n{_voice_notes(db, asset.owner_id)}\n\nTranscript:\n{transcript[:12000]}",
+                max_tokens=450, timeout=120,
+            )
+        except Exception:
+            logger.info("extract_script_llm_unavailable_using_extractive", exc_info=True)
+            script = _extractive_summary(transcript)
+        asset.script_text = script.strip()
+
+    _run_asset_task("extract_script_from_video", asset_id, body)
+
+
+def _render_pdf(asset: ContentAsset, out: Path) -> None:
+    """A4 pages (150 dpi) drawn with Pillow: title/metadata/script text, then the thumbnail if any."""
+    from PIL import Image, ImageDraw
+
+    from app.banner_generator import _load_font
+
+    w, h, margin = 1240, 1754, 100
+    body_font, head_font = _load_font(30), _load_font(54)
+    meta = [("Format", asset.kind), ("Source", asset.source_type), ("Visibility", asset.youtube_visibility),
+            ("Description", asset.youtube_description), ("Tags", asset.youtube_tags), ("Script", asset.script_text)]
+    lines: list[str] = []
+    for label, value in meta:
+        if (value or "").strip():
+            lines += textwrap.wrap(f"{label}: {value}", 70, replace_whitespace=False) or [""]
+            lines.append("")
+    per_page = (h - 2 * margin - 120) // 40
+    pages = []
+    for i in range(0, max(len(lines), 1), per_page):
+        page = Image.new("RGB", (w, h), "white")
+        draw = ImageDraw.Draw(page)
+        draw.text((margin, margin), (asset.title or "Untitled")[:50], font=head_font, fill="black")
+        for j, line in enumerate(lines[i : i + per_page]):
+            draw.text((margin, margin + 120 + j * 40), line, font=body_font, fill=(40, 40, 40))
+        pages.append(page)
+    if asset.thumbnail_path and Path(asset.thumbnail_path).exists():
+        with Image.open(asset.thumbnail_path) as thumb:
+            thumb = thumb.convert("RGB")
+            thumb.thumbnail((w - 2 * margin, h - 2 * margin))
+            page = Image.new("RGB", (w, h), "white")
+            page.paste(thumb, (margin, margin))
+            pages.append(page)
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=150)
 
 
 def task_generate_pdf_report(asset_id: int) -> None:
-    """kind == pdf: generate a PDF pack (e.g. thumbnail sheet, script+shotlist
-    document) for an asset, for offline review or handoff.
-
-    TODO implementation:
-      1. Gather the asset's script/thumbnail/metadata.
-      2. Lay it out with reportlab or weasyprint.
-      3. Save the PDF into the local workspace folder.
+    """kind == pdf: lay out the asset's title, metadata, script and thumbnail into a PDF under
+    Reports/ (Pillow, no extra dependency) and point asset.output_path at it.
     """
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="generate_pdf_report", related_kind="content_asset", related_id=asset_id) as job:
-            asset = _load_asset(db, asset_id)
-            if asset is None:
-                job.error = "asset not found"
-                return
-            asset.status = "processing"
-            db.commit()
 
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = "PDF/thumbnail pack generation not implemented yet."
-            job.status = "needs_implementation"
-            db.commit()
-    finally:
-        db.close()
+    def body(db, asset):
+        out = asset_dir(asset.id, asset.title, "Reports") / "report.pdf"
+        _render_pdf(asset, out)
+        asset.output_path = str(out)
+
+    _run_asset_task("generate_pdf_report", asset_id, body)
 
 
 def task_process_facecam_recording(asset_id: int) -> None:
-    """source_type == facecam_recording: take the raw webcam+mic recording at
-    asset.output_path (saved by POST /record/{id}/upload) and turn it into a
-    polished short: background music under the voice, burned-in typography
-    captions, dead air trimmed.
-
-    TODO implementation:
-      1. Transcribe with faster-whisper for a time-aligned script (the
-         teleprompter script the user read from is a good prior/hint, but the
-         real transcript should drive caption timing, not the draft text).
-      2. Trim leading/trailing silence and long pauses (ffmpeg silencedetect).
-      3. Pick a royalty-free background track — the main Hello-Guys
-         creative_studio module already has a working MusicTrack library to
-         borrow the approach from — and duck its volume under the voice
-         (ffmpeg sidechaincompress, or simpler: a fixed -18dB bed level).
-      4. Burn in kinetic-typography captions synced to the transcript (same
-         rendering approach as task_render_script_video, once that exists).
-      5. Export as a 9:16 short into the same workspace folder.
+    """source_type == facecam_recording: turn the raw webcam recording at asset.output_path into a
+    9:16 short. Silence detection drops dead air (video and audio stay in sync), faster-whisper
+    transcribes the TRIMMED cut so caption timing matches the final video (captions are skipped, with a
+    warning, if whisper is missing), a bundled royalty-free track sits under the voice at -18 dB, and
+    the mix is loudness-normalised.
     """
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="process_facecam_recording", related_kind="content_asset", related_id=asset_id) as job:
-            asset = _load_asset(db, asset_id)
-            if asset is None:
-                job.error = "asset not found"
-                return
-            asset.status = "processing"
-            db.commit()
 
-            # TODO: implement the pipeline described above.
-            asset.status = "needs_implementation"
-            asset.error = "Facecam post-processing (music + typography) not implemented yet."
-            job.status = "needs_implementation"
-            db.commit()
-    finally:
-        db.close()
+    def body(db, asset):
+        src = Path(asset.output_path or "")
+        if not src.is_file() or src.stat().st_size == 0:
+            raise FileNotFoundError("The recording file is missing or empty.")
+        out_dir = asset_dir(asset.id, asset.title, "Shorts")
+        ffmpeg = media_tools.ffmpeg_bin()
+        with tempfile.TemporaryDirectory(prefix="cs-facecam-") as tmp:
+            work = Path(tmp)
+            trimmed = work / "trimmed.mp4"
+            media_tools.trim_to_vertical(src, media_tools.detect_speech_spans(src), trimmed)
+            try:
+                cues = media_tools.caption_cues(media_tools.transcribe(trimmed))
+            except media_tools.MediaToolError:
+                logger.warning("facecam_captions_skipped", extra={"asset_id": asset.id}, exc_info=True)
+                cues = []
+            music = None
+            if audio_mux.BUNDLED_MUSIC.exists():
+                music = audio_mux.level_music_track(audio_mux.BUNDLED_MUSIC, work / "music.wav", ffmpeg)
+            final = out_dir / "video.mp4"
+            media_tools.finish_vertical(trimmed, final, work, cues=cues, music=music)
+        asset.output_path = str(final)
+        _attach_thumbnail_and_metadata(db, asset)
+        db.commit()
+        task_check_copyright(asset.id)
+
+    _run_asset_task("process_facecam_recording", asset_id, body)
 
 
 _RISKY_COPYRIGHT_TERMS = (
@@ -474,8 +607,8 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
     API gives us, and the one it doesn't: dislikes — that needs the YouTube
     Analytics API instead, still a TODO below).
 
-    Runs once per channel per call; task_daily_sync_all_channels below is
-    what fires this for every connected channel once a day via Celery beat.
+    Runs once per channel per call; app/scheduler.py::run_due_channel_syncs
+    fires it for every connected channel on the Settings interval.
 
     Not yet implemented (left as a TODO, since both need design decisions
     first rather than being a direct API read):
@@ -657,17 +790,5 @@ def task_advisor_review(owner_id: int) -> None:
         with track_job(db, task_name="advisor_review", related_kind="advisor", related_id=owner_id):
             brief = generate_and_save_advisor_brief(db, owner_id)
             logger.info("advisor_brief_generated", extra={"owner_id": owner_id, "source": brief.source})
-    finally:
-        db.close()
-
-
-def task_daily_sync_all_channels() -> None:
-    """Sync every connected channel via the in-process worker."""
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="daily_sync_all_channels", related_kind="", related_id=None) as job:
-            channel_ids = [c.id for c in db.query(YouTubeChannel.id).all()]
-            for cid in channel_ids:
-                enqueue(task_sync_youtube_channel, cid)
     finally:
         db.close()
