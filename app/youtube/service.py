@@ -393,7 +393,7 @@ class YouTubeService:
             request = self._client.videos().insert(part="snippet,status", body=body, media_body=media)
             resp = None
             while resp is None:
-                _status, resp = request.next_chunk()
+                _status, resp = request.next_chunk(num_retries=5)
         except HttpError as exc:
             if _is_insufficient_scope(exc):
                 raise YouTubePermissionError(
@@ -409,24 +409,24 @@ class YouTubeService:
             try:
                 thumb_media = MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg", resumable=False)
                 self._client.thumbnails().set(videoId=video_id, media_body=thumb_media).execute()
-            except HttpError:
-                # Custom thumbnails require phone verification on some channels; keep the uploaded video ID.
+            except Exception:
+                # Phone verification missing, timeout...: the video is already live, so losing its ID here would
+                # make the next try upload it twice.
                 logger.warning("youtube_thumbnail_attach_failed", extra={"video_id": video_id}, exc_info=True)
         return video_id
 
-    def schedule_existing_video(self, video_id: str, publish_at: dt.datetime) -> None:
-        """Schedule an already-uploaded private YouTube video using videos().update(publishAt)."""
-        utc_dt = publish_at.astimezone(dt.timezone.utc)
+    def schedule_existing_video(self, video_id: str, publish_at: dt.datetime | None) -> None:
+        """Schedule an already-uploaded private YouTube video using videos().update(publishAt).
+        `None` cancels the schedule: the video stays on the channel as private."""
+        status: dict = {"privacyStatus": "private", "selfDeclaredMadeForKids": False}
+        if publish_at is not None:
+            status["publishAt"] = publish_at.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             self._client.videos().update(
                 part="status",
                 body={
                     "id": video_id,
-                    "status": {
-                        "privacyStatus": "private",
-                        "publishAt": utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "selfDeclaredMadeForKids": False,
-                    },
+                    "status": status,
                 },
             ).execute()
         except HttpError as exc:

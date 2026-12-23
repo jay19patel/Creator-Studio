@@ -15,10 +15,12 @@ from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
 from app.database import get_db
-from app.date_filters import as_utc
+from app.date_filters import as_utc, local_date
 from app.models import ContentAsset, User, YouTubeChannel
 from app.serializers import asset_to_dict, video_to_dict
+from app.routers.script_video import YouTubeUploadPayload, upload_script_to_youtube
 from app.tasks import task_check_copyright
+from app.youtube.service import YouTubeService
 
 router = APIRouter(prefix="/api/calendar", tags=["calendar"])
 
@@ -39,7 +41,7 @@ class UploadStatusPayload(BaseModel):
 
 
 def _parse_month(month: str | None) -> tuple[int, int]:
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now()
     if not month:
         return now.year, now.month
     try:
@@ -79,6 +81,23 @@ def _owned_asset(db: Session, user: User, asset_id: int) -> ContentAsset:
     return asset
 
 
+def _cancel_youtube_schedule(db: Session, user: User, asset: ContentAsset) -> None:
+    """If YouTube is holding this video for a publish time, cancel that first, or it would still go public."""
+    if not (asset.upload_status == "scheduled" and asset.schedule_mode == "youtube" and asset.youtube_video_id):
+        return
+    if asset.scheduled_for is not None and as_utc(asset.scheduled_for) <= dt.datetime.now(dt.timezone.utc):
+        raise HTTPException(status_code=400, detail="YouTube has already published this video. Use Mark uploaded instead.")
+    channel = db.execute(
+        select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id).order_by(YouTubeChannel.id.asc())
+    ).scalars().first()
+    if channel is None:
+        raise HTTPException(status_code=400, detail="Reconnect your YouTube channel to cancel this publish time.")
+    try:
+        YouTubeService(channel, db).schedule_existing_video(asset.youtube_video_id, None)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not cancel the publish time on YouTube: {exc}") from exc
+
+
 @router.get("")
 def calendar_month(
     month: str = Query(""),
@@ -107,8 +126,8 @@ def calendar_month(
 
     for v in all_videos:
         pub = as_utc(v.published_at)
-        if pub is not None and start_date <= pub.date() <= end_date:
-            key = pub.date().isoformat()
+        if pub is not None and start_date <= local_date(pub) <= end_date:
+            key = local_date(pub).isoformat()
             bucket = days_map[key]
             bucket["published_videos"].append(video_to_dict(v))
             bucket["published_views"] += v.view_count
@@ -128,8 +147,8 @@ def calendar_month(
     serialized_assets = [asset_to_dict(a) for a in assets]
     for a, item in zip(assets, serialized_assets, strict=True):
         sched = as_utc(a.scheduled_for)
-        if sched is not None and start_date <= sched.date() <= end_date:
-            days_map[sched.date().isoformat()]["scheduled_items"].append(item)
+        if sched is not None and start_date <= local_date(sched) <= end_date:
+            days_map[local_date(sched).isoformat()]["scheduled_items"].append(item)
         if a.upload_status not in ("uploaded", "scheduled") and sched is None:
             unscheduled_items.append(item)
             if item["pipeline_stage"] == "ready_to_upload":
@@ -176,7 +195,7 @@ def calendar_day_detail(
     snapshot_comments = 0
     for v in all_videos:
         pub = as_utc(v.published_at)
-        if pub is not None and pub.date() == target:
+        if pub is not None and local_date(pub) == target:
             published_videos.append(video_to_dict(v))
         for snap in v.snapshots:
             if snap.snapshot_date == target:
@@ -194,7 +213,7 @@ def calendar_day_detail(
     scheduled_items = [
         asset_to_dict(a)
         for a in assets
-        if a.scheduled_for is not None and as_utc(a.scheduled_for).date() == target
+        if a.scheduled_for is not None and local_date(a.scheduled_for) == target
     ]
 
     return {
@@ -251,7 +270,7 @@ def schedule_asset(
         raise HTTPException(status_code=400, detail="Schedule mode must be 'local' or 'youtube'.")
 
     target_dt = _parse_schedule_datetime(payload.scheduled_for)
-    if target_dt.date() < dt.datetime.now(dt.timezone.utc).date():
+    if local_date(target_dt) < dt.date.today():
         raise HTTPException(status_code=400, detail="Pick today or a future date to schedule content.")
 
     if payload.require_greenflag:
@@ -269,6 +288,13 @@ def schedule_asset(
                 detail="Run the copyright check first and get a Greenflag (clear) before scheduling.",
             )
 
+    if mode == "youtube":
+        # Really hand it to YouTube (publishAt); a calendar label alone would never publish anything.
+        upload_script_to_youtube(asset_id, YouTubeUploadPayload(scheduled_for=payload.scheduled_for), user, db)
+        db.refresh(asset)
+        return {"ok": True, "asset": asset_to_dict(asset)}
+
+    _cancel_youtube_schedule(db, user, asset)
     asset.scheduled_for = target_dt
     asset.schedule_mode = mode
     asset.upload_status = "scheduled"
@@ -287,6 +313,7 @@ def unschedule_asset(
     asset = _owned_asset(db, user, asset_id)
     if asset.upload_status == "uploaded":
         raise HTTPException(status_code=400, detail="Cannot unschedule a video that is already uploaded to YouTube.")
+    _cancel_youtube_schedule(db, user, asset)
     asset.scheduled_for = None
     if asset.upload_status == "scheduled":
         asset.upload_status = "not_scheduled"

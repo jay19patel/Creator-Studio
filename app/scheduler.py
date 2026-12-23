@@ -33,6 +33,18 @@ logger = logging.getLogger(__name__)
 _CHECK_INTERVAL_SECONDS = 30
 _stop_event = threading.Event()
 _scheduler_thread: threading.Thread | None = None
+_BANNER_RETRY = dt.timedelta(hours=6)
+_last_attempt: dict[tuple[str, int], dt.datetime] = {}
+
+
+def _attempted_within(kind: str, entity_id: int, wait: dt.timedelta, now: dt.datetime) -> bool:
+    """True if this was already tried less than `wait` ago, else record the attempt. A failed run leaves its
+    "last done" date unchanged, so without this it would be retried on every 30-second tick."""
+    last = _last_attempt.get((kind, entity_id))
+    if last is not None and now - last < wait:
+        return True
+    _last_attempt[(kind, entity_id)] = now
+    return False
 
 
 def run_due_channel_syncs(now: dt.datetime | None = None) -> list[int]:
@@ -59,6 +71,8 @@ def run_due_channel_syncs(now: dt.datetime | None = None) -> list[int]:
                 continue
             last_sync = as_utc(channel.last_synced_at)
             if last_sync is not None and last_sync > threshold:
+                continue
+            if _attempted_within("sync", channel.id, dt.timedelta(minutes=interval), ref):
                 continue
             enqueue(task_sync_youtube_channel, channel.id)
             queued_ids.append(channel.id)
@@ -96,6 +110,8 @@ def run_due_banner_refreshes(now: dt.datetime | None = None) -> list[int]:
             last_banner = as_utc(channel.banner_last_updated_at)
             if last_banner is not None and (ref - last_banner) < dt.timedelta(days=days):
                 continue
+            if _attempted_within("banner", channel.id, _BANNER_RETRY, ref):
+                continue
             enqueue(task_refresh_channel_banner, channel.id)
             queued_ids.append(channel.id)
             logger.info(
@@ -126,6 +142,8 @@ def run_due_advisor_briefs(now: dt.datetime | None = None) -> list[int]:
             latest = get_latest_advisor_brief(db, user.id)
             last_dt = as_utc(latest.generated_at) if latest is not None else None
             if last_dt is not None and (ref - last_dt) < dt.timedelta(minutes=interval):
+                continue
+            if _attempted_within("advisor", user.id, dt.timedelta(minutes=interval), ref):
                 continue
             enqueue(task_advisor_review, user.id)
             queued_ids.append(user.id)

@@ -6,14 +6,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-python3 -m pip install --upgrade pyinstaller
-python3 -m PyInstaller \
+PYTHON="${PYTHON:-python3}"
+"$PYTHON" -m PyInstaller --version >/dev/null 2>&1 || "$PYTHON" -m pip install pyinstaller
+# The explainer folder (animation runtime, CSS, fonts) is data, so PyInstaller skips it unless told.
+"$PYTHON" -m PyInstaller \
   --noconfirm \
   --clean \
   --onedir \
   --name creator-studio-sidecar \
   --collect-all litellm \
   --collect-all googleapiclient \
+  --collect-all yt_dlp \
+  --collect-all faster_whisper \
+  --add-data "$ROOT_DIR/app/studio_engine/explainer:app/studio_engine/explainer" \
   app/sidecar.py
 
 echo "Sidecar frozen at $ROOT_DIR/dist/creator-studio-sidecar"

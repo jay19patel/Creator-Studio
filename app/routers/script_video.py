@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import re
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query
@@ -41,6 +42,8 @@ _ALLOWED_KINDS = frozenset({"short", "long"})
 _ALLOWED_EDIT_MODES = frozenset({"facecam_recording", "script", "news_short", "video_to_script"})
 _ALLOWED_EDIT_STATUSES = frozenset({"draft", "queued", "done"})
 _ALLOWED_VISIBILITY = frozenset({"private", "unlisted", "public"})
+_uploading: set[int] = set()
+_uploading_lock = threading.Lock()
 
 
 class ScriptUpdate(BaseModel):
@@ -381,6 +384,11 @@ def upload_script_to_youtube(
     tags_list = [t.strip() for t in re.split(r"[,\n]+", asset.youtube_tags or "") if t.strip()]
     thumb_path = Path(asset.thumbnail_path) if asset.thumbnail_path else None
     force_reupload = bool(payload and payload.force_reupload)
+    db.commit()  # an upload can take minutes; do not keep the database locked meanwhile
+    with _uploading_lock:
+        if asset_id in _uploading:
+            raise HTTPException(status_code=409, detail="This video is already being uploaded to YouTube. Wait for it to finish.")
+        _uploading.add(asset_id)
     try:
         svc = YouTubeService(channel, db)
         if publish_dt is not None and asset.youtube_video_id and not force_reupload:
@@ -399,9 +407,12 @@ def upload_script_to_youtube(
     except YouTubePermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
-        asset.upload_status = "failed"
+        if not asset.youtube_video_id:  # a failed reschedule leaves the earlier upload and its date in place
+            asset.upload_status = "failed"
         db.commit()
         raise HTTPException(status_code=502, detail=f"YouTube upload failed: {exc}") from exc
+    finally:
+        _uploading.discard(asset_id)
 
     asset.youtube_video_id = video_id
     asset.schedule_mode = "youtube"

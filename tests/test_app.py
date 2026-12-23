@@ -1236,9 +1236,11 @@ def test_advisor_agent_brief_and_scheduler(tmp_path, monkeypatch):
         db.close()
 
 
-def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
+def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path, monkeypatch):
     import datetime as dt
 
+    import app.routers.calendar as cal_mod
+    import app.routers.script_video as sv
     from app.auth.deps import get_or_create_desktop_user
     from app.database import Base, SessionLocal, engine, ensure_schema_columns
     from app.models import ContentAsset, YouTubeChannel, YouTubeVideo
@@ -1248,7 +1250,7 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
 
     db = SessionLocal()
     clean_id = risky_id = ch_id = None
-    target_date = dt.date(2026, 12, 22)
+    target_date = dt.date(2099, 12, 22)
     try:
         user = get_or_create_desktop_user(db)
         clean = ContentAsset(
@@ -1267,7 +1269,7 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
             script_text="Testing flagged check.",
             status="done",
         )
-        ch = YouTubeChannel(owner_id=user.id, channel_id="UC_CAL_TEST", channel_title="Cal Test")
+        ch = YouTubeChannel(owner_id=user.id, channel_id="UC_CAL_TEST", channel_title="Cal Test", refresh_token_enc="tok")
         db.add_all([clean, risky, ch])
         db.flush()
         clean_id, risky_id, ch_id = clean.id, risky.id, ch.id
@@ -1279,7 +1281,7 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
                 view_count=1234,
                 like_count=100,
                 comment_count=12,
-                published_at=dt.datetime(2026, 12, 22, 10, 0, tzinfo=dt.timezone.utc),
+                published_at=dt.datetime(2099, 12, 22, 10, 0, tzinfo=dt.timezone.utc),
             )
         )
         db.commit()
@@ -1287,7 +1289,7 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
         # Cannot schedule before greenflag check passes.
         blocked = client.post(
             f"/api/calendar/schedule/{clean_id}",
-            json={"scheduled_for": "2026-12-22T12:30:00Z", "schedule_mode": "local"},
+            json={"scheduled_for": "2099-12-22T12:30:00Z", "schedule_mode": "local"},
         )
         assert blocked.status_code == 400
 
@@ -1300,9 +1302,25 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
         assert missing_chk["status"] == "flagged"
         blocked_no_file = client.post(
             f"/api/calendar/schedule/{clean_id}",
-            json={"scheduled_for": "2026-12-22T12:30:00Z", "schedule_mode": "youtube"},
+            json={"scheduled_for": "2099-12-22T12:30:00Z", "schedule_mode": "youtube"},
         )
         assert blocked_no_file.status_code == 400
+
+        yt_calls: list[tuple] = []
+
+        class _FakeYT:
+            def __init__(self, channel, session):
+                pass
+
+            def upload_video(self, file_path, *, publish_at=None, privacy_status="", **_kw):
+                yt_calls.append(("upload", privacy_status, publish_at))
+                return "YT_CAL_1"
+
+            def schedule_existing_video(self, video_id, publish_at):
+                yt_calls.append(("reschedule", video_id, publish_at))
+
+        monkeypatch.setattr(sv, "YouTubeService", _FakeYT)
+        monkeypatch.setattr(cal_mod, "YouTubeService", _FakeYT)
 
         # Once a real video file exists on disk, greenflag clears -> scheduling succeeds.
         dummy_mp4 = tmp_path / "clean_short.mp4"
@@ -1314,31 +1332,34 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
         assert clean_chk["status"] == "clear"
 
         # Before scheduling, item is in ready_to_schedule with stage ready_to_upload.
-        pre_cal = client.get("/api/calendar?month=2026-12").json()
+        pre_cal = client.get("/api/calendar?month=2099-12").json()
         ready_item = [a for a in pre_cal["ready_to_schedule"] if a["id"] == clean_id][0]
         assert ready_item["pipeline_stage"] == "ready_to_upload"
 
         sched = client.post(
             f"/api/calendar/schedule/{clean_id}",
-            json={"scheduled_for": "2026-12-22T12:30:00Z", "schedule_mode": "youtube"},
+            json={"scheduled_for": "2099-12-22T12:30:00Z", "schedule_mode": "youtube"},
         )
         assert sched.status_code == 200
         assert sched.json()["asset"]["upload_status"] == "scheduled"
         assert sched.json()["asset"]["schedule_mode"] == "youtube"
         assert sched.json()["asset"]["pipeline_stage"] == "scheduled"
+        # "youtube" mode really uploads with a publish time, not just a calendar label.
+        assert sched.json()["asset"]["youtube_video_id"] == "YT_CAL_1"
+        assert yt_calls == [("upload", "private", dt.datetime(2099, 12, 22, 12, 30, tzinfo=dt.timezone.utc))]
 
         # Once scheduled, item disappears from ready_to_schedule and cannot be double-scheduled.
-        post_cal = client.get("/api/calendar?month=2026-12").json()
+        post_cal = client.get("/api/calendar?month=2099-12").json()
         assert all(a["id"] != clean_id for a in post_cal["ready_to_schedule"])
         dup_sched = client.post(
             f"/api/calendar/schedule/{clean_id}",
-            json={"scheduled_for": "2026-12-23T12:30:00Z", "schedule_mode": "youtube"},
+            json={"scheduled_for": "2099-12-23T12:30:00Z", "schedule_mode": "youtube"},
         )
         assert dup_sched.status_code == 400
 
         # Month and day endpoints return both published video stats and scheduled asset.
-        month_resp = client.get("/api/calendar?month=2026-12").json()
-        assert "2026-12-22" in month_resp["days"]
+        month_resp = client.get("/api/calendar?month=2099-12").json()
+        assert "2099-12-22" in month_resp["days"]
 
         day_resp = client.get(f"/api/calendar/day?date={target_date.isoformat()}").json()
         assert day_resp["stats"]["published_views"] >= 1234
@@ -1348,8 +1369,9 @@ def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path):
         un = client.delete(f"/api/calendar/schedule/{clean_id}")
         assert un.status_code == 200
         assert un.json()["asset"]["scheduled_for"] is None
+        assert yt_calls[-1] == ("reschedule", "YT_CAL_1", None)  # YouTube must not publish it later
         assert un.json()["asset"]["pipeline_stage"] == "ready_to_upload"
-        re_cal = client.get("/api/calendar?month=2026-12").json()
+        re_cal = client.get("/api/calendar?month=2099-12").json()
         assert any(a["id"] == clean_id for a in re_cal["ready_to_schedule"])
 
         # Mark uploaded -> cannot be unscheduled anymore.

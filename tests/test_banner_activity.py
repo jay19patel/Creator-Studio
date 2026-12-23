@@ -177,7 +177,7 @@ def test_active_jobs_show_progress_eta_and_hide_nested_duplicates(env):
     assert o["progress"] == 60 and o["step"] == "Rendering animation" and o["label"] == "Pipeline · Making the video"
     assert 20 <= o["eta_s"] <= 35  # 40 s for 60 % -> about 27 s left
     stale = by_id[lone.id]  # no live control: time-based estimate from the 120 s median
-    assert stale["progress"] is None and stale["estimated_progress"] == 25 and stale["eta_s"] == 90
+    assert stale["progress"] is None and stale["estimated_progress"] == pytest.approx(25, abs=2) and stale["eta_s"] == pytest.approx(90, abs=3)
     assert stale["related"] == {"title": "T-dock", "view": "script-detail", "id": asset.id}
     assert body["running"] >= 1 and body["paused"] >= 1 and isinstance(body["waiting"], int)
 

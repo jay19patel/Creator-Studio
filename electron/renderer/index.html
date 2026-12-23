@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: https: data: blob:; media-src file: blob:; font-src file:; connect-src http://127.0.0.1:*" />
   <title>Creator Studio</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -21,7 +22,7 @@
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
         <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
       </svg>
-      <input type="search" id="quick-search" placeholder="Search your content   ( / )" autocomplete="off" />
+      <input type="search" id="quick-search" placeholder="Search your content   ( / )" aria-label="Search your content" autocomplete="off" />
     </div>
   </header>
 
@@ -112,7 +113,7 @@
     </main>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <div class="dock" id="activity-dock" hidden>
     <section class="dock-panel" id="dock-panel" role="dialog" aria-labelledby="dock-title">

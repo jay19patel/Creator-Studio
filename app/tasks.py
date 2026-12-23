@@ -24,7 +24,7 @@ from app.job_control import JobCancelled, checkpoint, fraction, report, span
 from app.jobs import track_job
 from app.llm import classify_video_tag, complete
 from app import asset_library
-from app.media_store import asset_dir
+from app.media_store import asset_dir, raw_recording
 from app.models import (
     ChannelStrategy,
     ContentAsset,
@@ -347,67 +347,33 @@ def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
 
 
 def task_render_script_video(asset_id: int) -> None:
-    """Render a Shorts ContentAsset into a voiced, animated 9:16 MP4 via HyperFrames + edge-tts + FFmpeg."""
-    from app.config import get_settings
-    from app.studio_engine import StudioRenderError, render_short_video
+    """Render a Shorts ContentAsset into a voiced, animated 9:16 MP4 via HyperFrames + edge-tts + FFmpeg,
+    then run task_check_copyright."""
 
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="render_script_video", related_kind="content_asset", related_id=asset_id) as job:
-            asset = _load_asset(db, asset_id)
-            if asset is None:
-                job.status = "failed"
-                job.error = "asset not found"
-                return
-            if asset.kind != "short":
-                asset.status = "failed"
-                asset.error = "Only Shorts (9:16) are supported for script-to-video right now."
-                job.status = "failed"
-                job.error = asset.error
-                db.commit()
-                return
-            if not (asset.script_text or "").strip():
-                asset.status = "failed"
-                asset.error = "Cannot render: script text is empty."
-                job.status = "failed"
-                job.error = asset.error
-                db.commit()
-                return
+    def body(db, asset):
+        from app.config import get_settings
+        from app.studio_engine import render_short_video
 
-            asset.status = "processing"
-            asset.error = ""
-            db.commit()
+        if asset.kind != "short":
+            raise ValueError("Only Shorts (9:16) are supported for script-to-video right now.")
+        if not (asset.script_text or "").strip():
+            raise ValueError("Cannot render: script text is empty.")
+        handle, name = _channel_branding(db, asset.owner_id)
+        result = render_short_video(
+            asset,
+            workspace_dir=get_settings().workspace_path,
+            channel_handle=handle,
+            channel_name=name,
+            music_path=_library_audio(db, asset, "music"),
+            sfx_path=_library_audio(db, asset, "sfx"),
+            scene_media=_scene_media(db, asset),
+        )
+        asset.output_path = result["output_path"]
+        _attach_thumbnail_and_metadata(db, asset)
+        db.commit()
+        task_check_copyright(asset.id)
 
-            handle, name = _channel_branding(db, asset.owner_id)
-            try:
-                result = render_short_video(
-                    asset,
-                    workspace_dir=get_settings().workspace_path,
-                    channel_handle=handle,
-                    channel_name=name,
-                    music_path=_library_audio(db, asset, "music"),
-                    sfx_path=_library_audio(db, asset, "sfx"),
-                    scene_media=_scene_media(db, asset),
-                )
-            except (StudioRenderError, Exception) as exc:
-                asset.status = "failed"
-                asset.error = str(exc)[:500]
-                job.status = "failed"
-                job.error = asset.error
-                db.commit()
-                return
-
-            asset.output_path = result["output_path"]
-            asset.status = "done"
-            asset.error = ""
-            _attach_thumbnail_and_metadata(db, asset)
-            db.commit()
-            logger.info(
-                "script_video_rendered",
-                extra={"asset_id": asset_id, "output_path": asset.output_path, "voice": result["voice_used"]},
-            )
-    finally:
-        db.close()
+    _run_asset_task("render_script_video", asset_id, body)
 
 
 def _extractive_summary(text: str, max_words: int = 140) -> str:
@@ -508,7 +474,7 @@ def task_generate_pdf_report(asset_id: int) -> None:
 
 
 def task_process_facecam_recording(asset_id: int) -> None:
-    """source_type == facecam_recording: turn the raw webcam recording at asset.output_path into a
+    """source_type == facecam_recording: turn the raw webcam recording into a
     9:16 short. Silence detection drops dead air (video and audio stay in sync), faster-whisper
     transcribes the TRIMMED cut so caption timing matches the final video (captions are skipped, with a
     warning, if whisper is missing), a bundled royalty-free track sits under the voice at -18 dB, and
@@ -516,8 +482,8 @@ def task_process_facecam_recording(asset_id: int) -> None:
     """
 
     def body(db, asset):
-        src = Path(asset.output_path or "")
-        if not src.is_file() or src.stat().st_size == 0:
+        src = raw_recording(asset.id, asset.output_path)
+        if src is None or src.stat().st_size == 0:
             raise FileNotFoundError("The recording file is missing or empty.")
         out_dir = asset_dir(asset.id, asset.title, "Shorts")
         ffmpeg = media_tools.ffmpeg_bin()
@@ -703,21 +669,32 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                         video = YouTubeVideo(channel_id=channel.id, video_id=item["id"])
                         db.add(video)
                     snippet = item.get("snippet", {})
-                    stats = item.get("statistics", {})
+                    counts = item.get("statistics", {})
                     content = item.get("contentDetails", {})
+                    old_comment_count = video.comment_count or 0
+                    new_comment_count = int(counts.get("commentCount", 0))
+
+                    # Slow calls (AI, YouTube) come before the first write: SQLite allows one writer, so waiting on
+                    # the network with a write open would lock every other save in the app.
+                    # Never overwrites a tag the user set by hand on /channel.
+                    tag = video.content_tag or classify_video_tag(snippet.get("title", ""), snippet.get("description", ""))
+                    has_local_comments = (
+                        video.id is not None and db.query(VideoComment.id).filter_by(video_id=video.id).first() is not None
+                    )
+                    # PERF: only call commentThreads.list when count changed or never synced locally.
+                    comments = []
+                    if new_comment_count > 0 and (old_comment_count != new_comment_count or not has_local_comments):
+                        comments = svc.fetch_top_comments(item["id"])
+
                     video.title = snippet.get("title", "")
                     video.thumbnail_url = snippet.get("thumbnails", {}).get("medium", {}).get("url", "")
                     video.published_at = _parse_rfc3339(snippet.get("publishedAt", ""))
                     video.duration_seconds = parse_duration(content.get("duration", ""))
-                    video.view_count = int(stats.get("viewCount", 0))
-                    video.like_count = int(stats.get("likeCount", 0))
-                    old_comment_count = video.comment_count or 0
-                    new_comment_count = int(stats.get("commentCount", 0))
+                    video.view_count = int(counts.get("viewCount", 0))
+                    video.like_count = int(counts.get("likeCount", 0))
                     video.comment_count = new_comment_count
                     video.synced_at = _utcnow()
-                    if not video.content_tag:
-                        # Never overwrites a tag the user set by hand on /channel.
-                        video.content_tag = classify_video_tag(video.title, snippet.get("description", ""))
+                    video.content_tag = tag
                     db.flush()  # need video.id for the snapshot/comment rows below
 
                     today = _utcnow().date()
@@ -734,25 +711,21 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                     snapshot.comment_count = video.comment_count
                     snapshot.captured_at = _utcnow()
 
-                    has_local_comments = (
-                        db.query(VideoComment.id).filter_by(video_id=video.id).first() is not None
-                    )
-                    # PERF: only call commentThreads.list when count changed or never synced locally.
-                    if new_comment_count > 0 and (old_comment_count != new_comment_count or not has_local_comments):
-                        for c in svc.fetch_top_comments(video.video_id):
-                            comment = (
-                                db.query(VideoComment)
-                                .filter_by(video_id=video.id, comment_id=c["id"])
-                                .one_or_none()
-                            )
-                            if comment is None:
-                                comment = VideoComment(video_id=video.id, comment_id=c["id"])
-                                db.add(comment)
-                            comment.author = c["author"]
-                            comment.text = c["text"]
-                            comment.like_count = c["like_count"]
-                            comment.published_at = _parse_rfc3339(c["published_at"])
-                            comment.synced_at = _utcnow()
+                    for c in comments:
+                        comment = (
+                            db.query(VideoComment)
+                            .filter_by(video_id=video.id, comment_id=c["id"])
+                            .one_or_none()
+                        )
+                        if comment is None:
+                            comment = VideoComment(video_id=video.id, comment_id=c["id"])
+                            db.add(comment)
+                        comment.author = c["author"]
+                        comment.text = c["text"]
+                        comment.like_count = c["like_count"]
+                        comment.published_at = _parse_rfc3339(c["published_at"])
+                        comment.synced_at = _utcnow()
+                    db.commit()
             channel.last_synced_at = _utcnow()
             db.commit()
     finally:

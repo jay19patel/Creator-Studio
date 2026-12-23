@@ -7,10 +7,24 @@ from __future__ import annotations
 import datetime as dt
 import enum
 
-from sqlalchemy import Date, DateTime, Enum, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, Enum, ForeignKey, String, Text, TypeDecorator, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+
+
+class UTCDateTime(TypeDecorator):
+    """SQLite drops the time zone. Without it the API sends "2026-12-23T06:37", which the page reads as local
+    time: every hour shown is wrong, and editing a schedule moves it. So store UTC and always load as UTC."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value.astimezone(dt.timezone.utc) if value is not None and value.tzinfo else value
+
+    def process_result_value(self, value, dialect):
+        return value.replace(tzinfo=dt.timezone.utc) if value is not None and value.tzinfo is None else value
 
 
 def _utcnow() -> dt.datetime:
@@ -28,7 +42,7 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(255), default="")
     picture_url: Mapped[str] = mapped_column(String(500), default="")
 
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
     assets: Mapped[list["ContentAsset"]] = relationship(back_populates="owner")
     channels: Mapped[list["YouTubeChannel"]] = relationship(back_populates="owner")
@@ -73,24 +87,24 @@ class ContentAsset(Base):
     youtube_visibility: Mapped[str] = mapped_column(String(24), default="private")
     # private | unlisted | public
 
-    scheduled_for: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scheduled_for: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     upload_status: Mapped[str] = mapped_column(String(32), default="not_scheduled")
     # not_scheduled | scheduled | uploaded | failed
     schedule_mode: Mapped[str] = mapped_column(String(32), default="local")
     # local | youtube
     youtube_video_id: Mapped[str] = mapped_column(String(64), default="")
-    uploaded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    uploaded_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     # Human approval gate: the pipeline's Publish stage refuses any asset where this is unset.
-    approved_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     approved_by: Mapped[str] = mapped_column(String(255), default="")
 
     # {"script_hash": ..., "scenes": [{"text", "need", "hint", "asset_id"}]}: what each line of the script
     # should show (B-roll / image / face clip) and which Asset library item fills it. See app/studio_engine/scene_plan.py.
     scene_media: Mapped[str] = mapped_column(Text, default="")
 
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow, onupdate=_utcnow)
 
     owner: Mapped[User] = relationship(back_populates="assets")
     copyright_check: Mapped["CopyrightCheck | None"] = relationship(
@@ -123,21 +137,21 @@ class YouTubeChannel(Base):
     channel_view_count: Mapped[int] = mapped_column(default=0)
     channel_video_count: Mapped[int] = mapped_column(default=0)
     sections_json: Mapped[str] = mapped_column(Text, default="[]")
-    profile_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    profile_synced_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     banner_rotation_days: Mapped[int] = mapped_column(default=0)  # 0 = off, else 7 | 15 | 30 | 60 | 90
     banner_theme_index: Mapped[int] = mapped_column(default=0)
     banner_tagline: Mapped[str] = mapped_column(String(120), default="")
     focus_topics: Mapped[str] = mapped_column(Text, default="")  # comma-separated; empty = auto from description/keywords/videos
-    banner_last_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    banner_last_updated_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     # Banner studio choices (JSON): background (gradient | auto | asset:<id>), logo asset, title / tagline fonts.
     banner_style: Mapped[str] = mapped_column(Text, default="")
 
     access_token_enc: Mapped[str] = mapped_column(Text, default="")
     refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
-    token_expiry: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    token_expiry: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    last_synced_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
-    connected_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    connected_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
     owner: Mapped[User] = relationship(back_populates="channels")
     videos: Mapped[list["YouTubeVideo"]] = relationship(back_populates="channel", cascade="all, delete-orphan")
@@ -162,7 +176,7 @@ class YouTubeVideo(Base):
     video_id: Mapped[str] = mapped_column(String(32), index=True)
     title: Mapped[str] = mapped_column(String(255), default="")
     thumbnail_url: Mapped[str] = mapped_column(String(500), default="")
-    published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     duration_seconds: Mapped[int] = mapped_column(default=0)
 
     view_count: Mapped[int] = mapped_column(default=0)
@@ -174,7 +188,7 @@ class YouTubeVideo(Base):
     # /channel for now; see app/tasks.py for the auto-tagging TODO. Used to
     # answer "which kind of video gets the most response on our channel".
 
-    synced_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    synced_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
     channel: Mapped["YouTubeChannel"] = relationship(back_populates="videos")
     comments: Mapped[list["VideoComment"]] = relationship(back_populates="video", cascade="all, delete-orphan")
@@ -198,9 +212,9 @@ class VideoComment(Base):
     author: Mapped[str] = mapped_column(String(255), default="")
     text: Mapped[str] = mapped_column(Text, default="")
     like_count: Mapped[int] = mapped_column(default=0)
-    published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
-    synced_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    synced_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
     video: Mapped["YouTubeVideo"] = relationship(back_populates="comments")
 
@@ -222,7 +236,7 @@ class VideoStatsSnapshot(Base):
     like_count: Mapped[int] = mapped_column(default=0)
     comment_count: Mapped[int] = mapped_column(default=0)
 
-    captured_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    captured_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
     video: Mapped["YouTubeVideo"] = relationship(back_populates="snapshots")
 
@@ -243,7 +257,7 @@ class CopyrightCheck(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending")
     # pending | needs_implementation | clear | flagged
     details: Mapped[str] = mapped_column(Text, default="")
-    checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    checked_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     asset: Mapped[ContentAsset] = relationship(back_populates="copyright_check")
 
@@ -265,8 +279,8 @@ class BackgroundJob(Base):
     # running | succeeded | failed | needs_implementation
     error: Mapped[str] = mapped_column(Text, default="")
 
-    started_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class AdvisorBrief(Base):
@@ -278,7 +292,7 @@ class AdvisorBrief(Base):
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     summary_text: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(32), default="smart_summary")  # ai | smart_summary
-    generated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    generated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
 
 class PipelineStage(str, enum.Enum):
@@ -316,13 +330,13 @@ class PipelineRun(Base):
     # ready | running | waiting (timer: next_run_at) | awaiting_approval | blocked | failed | done
     checkpoint: Mapped[str] = mapped_column(Text, default="{}")
     error: Mapped[str] = mapped_column(Text, default="")
-    next_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_run_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     lesson: Mapped[str] = mapped_column(Text, default="")  # Learn stage: what worked / what to try next
     performance: Mapped[str] = mapped_column(String(16), default="")  # over | on_par | under vs channel average
 
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class ChannelStrategy(Base):
@@ -340,9 +354,9 @@ class ChannelStrategy(Base):
     voice_tone: Mapped[str] = mapped_column(Text, default="")
     competitors: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of YouTube channel IDs (3-5)
     boundaries: Mapped[str] = mapped_column(Text, default="")  # topics/styles to avoid
-    ideas_refreshed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ideas_refreshed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
-    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow, onupdate=_utcnow)
 
 
 class ContentIdea(Base):
@@ -368,8 +382,8 @@ class ContentIdea(Base):
     status: Mapped[str] = mapped_column(String(16), default="suggested")
     # suggested | approved | rejected | made
 
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
+    decided_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class MediaAsset(Base):
@@ -393,5 +407,5 @@ class MediaAsset(Base):
     rights_confirmed: Mapped[bool] = mapped_column(default=False)  # "I own it or have a licence"
 
     use_count: Mapped[int] = mapped_column(default=0)
-    last_used_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    last_used_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)

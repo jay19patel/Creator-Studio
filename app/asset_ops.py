@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.media_store import WorkspaceDeleteError, delete_item_folder, is_inside, item_folder
+from app.media_store import WorkspaceDeleteError, delete_item_folder, is_inside, item_folder, raw_recording
 from app.models import BackgroundJob, ContentAsset, PipelineRun
 
 
@@ -83,8 +83,8 @@ def rerun_asset(db: Session, asset: ContentAsset) -> str:
     elif asset.source_type == "youtube_url_regenerate":
         task, heavy = tasks.task_regenerate_video, True
     elif asset.source_type == "facecam_recording":
-        if not asset.output_path or not Path(asset.output_path).is_file():
-            raise AssetBusy("There is no recording yet. Record it in Facecam first.")
+        if raw_recording(asset.id, asset.output_path) is None:
+            raise AssetBusy("There is no recording to start from. Record it in Facecam first.")
         task, heavy = tasks.task_process_facecam_recording, True
     elif asset.source_type == "video_to_script" and not (asset.script_text or "").strip():
         task, heavy = tasks.task_extract_script_from_video, False

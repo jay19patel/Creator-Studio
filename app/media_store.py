@@ -37,6 +37,18 @@ def save_recording(asset_id: int, data: bytes, title: str = "", script: str = ""
     return str(target)
 
 
+def raw_recording(asset_id: int, output_path: str) -> Path | None:
+    """The untouched webcam file. Processing points `output_path` at the finished Shorts/.../video.mp4, and
+    starting from that again would burn captions and music in twice."""
+    if not output_path:
+        return None
+    current = Path(output_path)
+    if current.name != "video.mp4":
+        return current if current.is_file() else None
+    found = (get_settings().workspace_path / "Recordings").glob(f"{asset_id:04d}-*/recording.webm")
+    return max(found, key=lambda p: p.stat().st_mtime, default=None)
+
+
 def list_workspace() -> dict:
     root = get_settings().workspace_path
     items = []

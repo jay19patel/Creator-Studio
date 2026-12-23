@@ -14,8 +14,7 @@ dev: setup
 
 prod: setup
 	uv pip install pyinstaller
-	$(PY) -m PyInstaller --noconfirm --clean --onedir --name creator-studio-sidecar \
-		--collect-all litellm --collect-all googleapiclient app/sidecar.py
+	PYTHON=$(PY) ./scripts/build-mac-sidecar.sh
 	cd electron && npm run build:mac -- --$(ARCH)
 	@echo "DMG ready in electron/dist/"
 

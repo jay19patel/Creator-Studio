@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 _SETTINGS_CACHE: "Settings | None" = None
 _SETTINGS_LOCK = threading.RLock()
@@ -104,13 +108,20 @@ class Settings(BaseSettings):
 
 
 def _read_json_settings(path: Path) -> dict:
+    """Saved settings, or {} on first launch. A damaged file is moved aside, never overwritten: it may hold
+    the only copy of the user's API keys and encryption key."""
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        pass
+    kept = path.with_name(f"{path.name}.damaged-{int(time.time())}")
+    path.replace(kept)
+    logger.error("Settings file was damaged. It was kept as %s", kept)
+    return {}
 
 
 def _write_json_settings(path: Path, data: dict) -> None:

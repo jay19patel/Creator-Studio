@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -38,6 +39,13 @@ def exit_with_parent(parent_pid: int, interval: float = 2.0) -> threading.Thread
 
 
 def main() -> None:
+    if sys.argv[1:3] == ["-m", "yt_dlp"]:
+        # In the packaged app sys.executable is this program, not Python: act as `python -m yt_dlp` for media_tools.
+        from yt_dlp import main as yt_dlp_main
+
+        yt_dlp_main(sys.argv[3:])
+        return
+
     parser = argparse.ArgumentParser(description="Creator Studio Python Sidecar")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8084")))

@@ -79,6 +79,23 @@ def _indic_text() -> dict:
                   "Hindi / Gujarati letters may look broken in banners and thumbnails. Install: brew install fribidi, then restart the app.")
 
 
+def _settings_file(s) -> dict:
+    damaged = sorted(s.data_path.glob(f"{s.settings_file.name}.damaged-*"))
+    if damaged:
+        return _check("settings", "Settings file", "bad",
+                      f"The settings file was damaged, so settings were reset. Your old file is kept at {damaged[-1]}. "
+                      "Repair it and put it back, or enter your keys again and delete it.")
+    return _check("settings", "Settings file", "ok", str(s.settings_file))
+
+
+def _hyperframes(s) -> dict:
+    path = s.effective_hyperframes_dir
+    if path:
+        return _check("hyperframes", "HyperFrames (AI video)", "ok", path)
+    return _check("hyperframes", "HyperFrames (AI video)", "warn",
+                  "Not found. Needed to render AI Shorts. Run npm install hyperframes in a folder, then set that folder in Advanced.", "adv-card")
+
+
 def _database(s) -> dict:
     try:
         with engine.connect() as conn:
@@ -105,8 +122,10 @@ def system_status(user: User = Depends(get_current_user), db: Session = Depends(
     checks = [
         _check("backend", "App backend", "ok", "Running"),
         _database(s),
+        _settings_file(s),
         _folder(s),
         _ffmpeg(s),
+        _hyperframes(s),
         _indic_text(),
         *_ollama(s, models),
         google,

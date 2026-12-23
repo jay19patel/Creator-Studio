@@ -1,0 +1,237 @@
+"""One test per bug found in the December 2026 audit, so none of them comes back quietly."""
+
+import datetime as dt
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from starlette.exceptions import HTTPException
+
+import app.config as cfg
+import app.scheduler as scheduler
+import app.tasks as tasks
+import app.worker as worker
+from app import asset_ops, job_control
+from app.database import engine
+from app.date_filters import local_date
+from app.media_store import raw_recording
+from app.models import BackgroundJob, ContentAsset, YouTubeVideo
+from app.routers import script_video
+from app.serializers import asset_to_dict
+from app.youtube.service import YouTubeService
+
+
+def test_identical_queued_calls_run_once_but_can_be_queued_again():
+    gate, ran = threading.Event(), []
+
+    def block():
+        gate.wait(5)
+
+    def work(n):
+        ran.append(n)
+
+    blocker = worker.enqueue(block, heavy=True)  # fills the single render slot
+    first, second, other = worker.enqueue(work, 1, heavy=True), worker.enqueue(work, 1, heavy=True), worker.enqueue(work, 2, heavy=True)
+    gate.set()
+    blocker.result(5), other.result(5)
+    assert first is second and ran == [1, 2]
+    worker.enqueue(work, 1, heavy=True).result(5)
+    assert ran == [1, 2, 1]
+
+
+def test_failed_sync_and_banner_wait_before_the_next_try(env, monkeypatch):
+    cfg.update_user_settings({"google_client_id": "c", "google_client_secret": "s", "sync_interval_minutes": 60})
+    monkeypatch.setattr(scheduler, "_last_attempt", {})
+    monkeypatch.setattr(scheduler, "enqueue", lambda *_a, **_k: None)  # the run "fails": no date is ever updated
+    ch = env.make_channel(banner_rotation_days=7)
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def tries(run, *seconds):
+        return [ch.id in run(now + dt.timedelta(seconds=s)) for s in seconds]
+
+    assert tries(scheduler.run_due_channel_syncs, 0, 30, 3590, 3601) == [True, False, False, True]
+    assert tries(scheduler.run_due_banner_refreshes, 0, 30, 6 * 3600 + 1) == [True, False, True]
+
+
+def test_sync_leaves_the_database_writable_and_reports_real_progress(env, monkeypatch):
+    other_writer, steps = [], []
+
+    class FakeYouTube:
+        def __init__(self, *_a):
+            pass
+
+        def fetch_my_channel(self):
+            return {"id": channel.channel_id, "snippet": {"title": "T"}, "contentDetails": {"relatedPlaylists": {"uploads": "UU"}}}
+
+        def fetch_channel_sections(self):
+            return []
+
+        def fetch_uploaded_video_ids(self, _playlist):
+            return ["a", "b", "c", "d"]
+
+        def fetch_video_stats(self, ids):
+            return [{"id": i, "snippet": {"title": i}, "statistics": {"viewCount": "5", "commentCount": "1"}} for i in ids]
+
+        def fetch_top_comments(self, video_id):
+            conn = sqlite3.connect(engine.url.database, timeout=0.2)  # someone else saves while we wait on YouTube
+            try:
+                conn.execute("UPDATE users SET name = name")
+                conn.commit()
+                other_writer.append("ok")
+            finally:
+                conn.close()
+            return [{"id": f"c-{video_id}", "author": "x", "text": "hi", "like_count": 1, "published_at": "2026-01-01T00:00:00Z"}]
+
+    channel = env.make_channel()
+    monkeypatch.setattr(tasks, "YouTubeService", FakeYouTube)
+    monkeypatch.setattr(tasks, "fraction", lambda _done, step=None: steps.append(step))
+    tasks.task_sync_youtube_channel(channel.id)
+    env.db.expire_all()
+    videos = env.db.query(YouTubeVideo).filter_by(channel_id=channel.id).all()
+    assert other_writer == ["ok"] * 4
+    assert steps[-1] == "Syncing videos 4/4"
+    assert [(v.view_count, len(v.comments), len(v.snapshots)) for v in videos] == [(5, 1, 1)] * 4
+
+
+def test_facecam_rerun_starts_from_the_raw_recording(env, monkeypatch):
+    cfg.update_user_settings({"workspace_dir": str(env.tmp / "ws")})
+    asset = ContentAsset(owner_id=env.user.id, title="T-cam", kind="short", source_type="facecam_recording", script_text="hi")
+    env.db.add(asset)
+    env.db.commit()
+    raw = env.tmp / "ws" / "Recordings" / f"{asset.id:04d}-t-cam" / "recording.webm"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"raw")
+    asset.output_path = str(raw)
+    env.db.commit()
+
+    sources = []
+    mt = tasks.media_tools
+    monkeypatch.setattr(mt, "ffmpeg_bin", lambda: "ffmpeg")
+    monkeypatch.setattr(mt, "detect_speech_spans", lambda _src: [(0, 1)])
+    monkeypatch.setattr(mt, "trim_to_vertical", lambda src, _spans, _out: sources.append(src))
+    monkeypatch.setattr(mt, "transcribe", lambda _media: [])
+    monkeypatch.setattr(mt, "finish_vertical", lambda _in, out, _work, **_k: Path(out).write_bytes(b"done"))
+    monkeypatch.setattr(tasks, "_attach_thumbnail_and_metadata", lambda *_a: None)
+    monkeypatch.setattr(worker, "enqueue", lambda fn, *a, **_k: fn(*a))
+    tasks.task_process_facecam_recording(asset.id)
+    env.db.expire_all()
+    assert Path(asset.output_path).name == "video.mp4"
+    asset_ops.rerun_asset(env.db, asset)
+    assert sources == [raw, raw]
+
+    raw.unlink()
+    env.db.expire_all()
+    with pytest.raises(asset_ops.AssetBusy):  # never fall back to the finished video
+        asset_ops.rerun_asset(env.db, asset)
+    assert raw_recording(asset.id, "") is None  # a draft must not pick up an old folder with the same number
+
+
+def test_damaged_settings_file_is_kept(env):
+    cfg.update_user_settings({"google_client_id": "keep-me"})
+    path = cfg.get_settings().settings_file
+    broken = path.read_text().rstrip()[:-1] + ",}"
+    path.write_text(broken)
+    cfg._SETTINGS_CACHE = None
+    assert cfg.get_settings().google_client_id == ""
+    kept = list(path.parent.glob("settings.json.damaged-*"))
+    assert len(kept) == 1 and kept[0].read_text() == broken
+
+
+def test_cancelled_render_is_cancelled_and_a_finished_one_is_checked(env, monkeypatch):
+    import app.studio_engine as engine_pkg
+
+    def add(title):
+        asset = ContentAsset(owner_id=env.user.id, title=title, kind="short", source_type="script", script_text="hi")
+        env.db.add(asset)
+        env.db.commit()
+        return asset
+
+    def cancel(*_a, **_k):
+        raise job_control.JobCancelled("Cancelled by you.")
+
+    stopped, finished = add("T-stopped"), add("T-finished")
+    monkeypatch.setattr(engine_pkg, "render_short_video", cancel)
+    tasks.task_render_script_video(stopped.id)
+    video = env.tmp / "video.mp4"
+    video.write_bytes(b"v")
+    monkeypatch.setattr(engine_pkg, "render_short_video", lambda *_a, **_k: {"output_path": str(video)})
+    tasks.task_render_script_video(finished.id)
+    env.db.expire_all()
+    job = env.db.query(BackgroundJob).filter_by(task_name="render_script_video", related_id=stopped.id).order_by(BackgroundJob.id.desc()).first()
+    assert job.status == "cancelled"
+    assert finished.status == "done" and finished.copyright_check.status == "clear"
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs tzset")
+def test_calendar_days_follow_the_computer_time_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        assert local_date(dt.datetime(2026, 12, 23, 20, 30, tzinfo=dt.timezone.utc)) == dt.date(2026, 12, 24)  # 02:00 in India
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_thumbnail_failure_never_loses_the_uploaded_video_id(tmp_path):
+    video, thumb = tmp_path / "v.mp4", tmp_path / "t.jpg"
+    video.write_bytes(b"v")
+    thumb.write_bytes(b"t")
+
+    def set_thumbnail(**_k):
+        raise TimeoutError("network gone")
+
+    insert = SimpleNamespace(next_chunk=lambda num_retries: (None, {"id": "VID"}))
+    svc = object.__new__(YouTubeService)
+    svc._client = SimpleNamespace(
+        videos=lambda: SimpleNamespace(insert=lambda **_k: insert), thumbnails=lambda: SimpleNamespace(set=set_thumbnail)
+    )
+    assert svc.upload_video(video, title="t", thumbnail_path=thumb) == "VID"
+
+
+def test_dates_leave_the_database_with_their_time_zone(env):
+    asset = ContentAsset(owner_id=env.user.id, title="T-tz", kind="short", source_type="script")
+    asset.scheduled_for = dt.datetime(2099, 1, 2, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    env.db.add(asset)
+    env.db.commit()
+    env.db.expire_all()
+    assert asset_to_dict(asset)["scheduled_for"] == "2099-01-02T03:30:00+00:00"  # the page needs the offset
+
+
+def test_a_video_already_uploading_is_not_uploaded_twice(env, monkeypatch):
+    video = env.tmp / "v.mp4"
+    video.write_bytes(b"v")
+    env.make_channel()
+    asset = ContentAsset(owner_id=env.user.id, title="T-up", kind="short", source_type="script", output_path=str(video),
+                         thumbnail_path=str(video), youtube_description="d", youtube_tags="t")
+    env.db.add(asset)
+    env.db.commit()
+    second = []
+
+    class FakeYouTube:
+        def __init__(self, *_a):
+            pass
+
+        def upload_video(self, *_a, **_k):
+            with pytest.raises(HTTPException) as err:  # the user clicks again while the first upload runs
+                script_video.upload_script_to_youtube(asset.id, None, env.user, env.db)
+            second.append(err.value.status_code)
+            return "VID"
+
+    monkeypatch.setattr(script_video, "YouTubeService", FakeYouTube)
+    assert script_video.upload_script_to_youtube(asset.id, None, env.user, env.db)["youtube_video_id"] == "VID"
+    assert second == [409] and asset.id not in script_video._uploading
+
+
+def test_installed_audio_library_works_with_faster_whisper(tmp_path):
+    import wave
+
+    from faster_whisper.audio import decode_audio
+
+    with wave.open(str(tmp_path / "a.wav"), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000)
+    assert len(decode_audio(str(tmp_path / "a.wav"))) == 16000

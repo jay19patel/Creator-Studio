@@ -48,6 +48,11 @@ def as_utc(value: dt.datetime | None) -> dt.datetime | None:
     return value.astimezone(dt.timezone.utc)
 
 
+def local_date(value: dt.datetime) -> dt.date:
+    """Calendar day on this computer. The sidecar runs on the user's machine, so its time zone is theirs."""
+    return as_utc(value).astimezone().date()
+
+
 def get_range_cutoff(range_key: str, now: dt.datetime | None = None) -> dt.datetime | None:
     """Return the inclusive UTC cutoff datetime for a range key, or None for 'all'."""
     key = normalize_range(range_key)

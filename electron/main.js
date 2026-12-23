@@ -63,6 +63,8 @@ function startSidecar(port) {
     BASE_URL: `http://127.0.0.1:${port}`,
     GOOGLE_REDIRECT_URI: `http://127.0.0.1:${port}/channel/callback`,
     PYTHONUNBUFFERED: "1",
+    // Apps opened from Finder get a bare PATH without Homebrew, where ffmpeg, node and ollama live.
+    PATH: [process.env.PATH, ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : [])].filter(Boolean).join(path.delimiter),
     // The sidecar exits on its own if this process disappears without stopping it (crash, closed terminal).
     CREATOR_STUDIO_PARENT_PID: String(process.pid),
     // Lets Pillow find Homebrew's fribidi, which it needs to join Hindi / Gujarati letters correctly.
@@ -161,6 +163,23 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, "renderer", "index.html"));
 
+  // The window only ever shows our own page. Links open in the browser through "open-external".
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+
+  // The page blocks closing while a recording is not saved yet; ask instead of silently refusing.
+  mainWindow.webContents.on("will-prevent-unload", (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: "warning",
+      buttons: ["Keep recording", "Discard and close"],
+      defaultId: 0,
+      cancelId: 0,
+      message: "Your recording is not uploaded yet.",
+      detail: "Closing now deletes it.",
+    });
+    if (choice === 1) event.preventDefault();
+  });
+
   mainWindow.on("focus", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("window-focused");
@@ -214,7 +233,7 @@ ipcMain.handle("open-path", (_event, target) => {
 app.whenReady().then(async () => {
   loadConfiguredWorkspaceRoot();
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(["media", "camera", "microphone"].includes(permission));
+    callback(["media", "camera", "microphone", "clipboard-sanitized-write"].includes(permission));
   });
 
   try {
@@ -239,7 +258,7 @@ app.on("activate", () => {
   }
 });
 
-app.on("before-quit", stopSidecar);
+app.on("will-quit", stopSidecar); // not before-quit: the user can still cancel closing to keep a recording
 process.on("exit", stopSidecar);
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {

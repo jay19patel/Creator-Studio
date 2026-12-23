@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -59,26 +60,14 @@ def _hyperframes_env() -> dict[str, str]:
 
 
 def probe_duration_seconds(media_path: Path) -> float:
-    """Return duration of an audio/video file in seconds via ffprobe."""
-    out = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=nw=1:nk=1",
-            str(media_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    try:
-        return float(out.stdout.strip() or 0.0)
-    except ValueError:
+    """Duration of an audio/video file in seconds, read from FFmpeg itself so the Settings path is enough
+    (no separate ffprobe). 0.0 when FFmpeg is missing or the file has no known duration."""
+    ffmpeg = get_settings().effective_ffmpeg_path
+    if not ffmpeg:
         return 0.0
+    out = subprocess.run([ffmpeg, "-hide_banner", "-i", str(media_path)], capture_output=True, text=True, errors="replace", timeout=30)
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out.stderr)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
 
 
 def _run_process_group(
@@ -170,7 +159,7 @@ def render_short_video(
     hf_dir_str = settings.effective_hyperframes_dir
     if not hf_dir_str:
         raise StudioRenderError(
-            "HyperFrames is not installed. Point `hyperframes_dir` in Settings or keep Hello-Guys/hyperframes alongside this project."
+            "HyperFrames is not installed. Set its folder in Settings -> Advanced."
         )
     hf_root = Path(hf_dir_str)
     gsap_path = _resolve_gsap_path(hf_root)

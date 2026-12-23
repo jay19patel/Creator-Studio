@@ -58,6 +58,7 @@ const state = {
   refreshStatus: null,
   ytWarning: "",
   stopCamera: null,
+  unsavedRecording: false,
   profilePollTimer: null,
   profilePollCount: 0,
 };
@@ -254,12 +255,27 @@ function fmtDate(iso) {
   return new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-function showToast(msg) {
+function showToast(msg, isError = false) {
   const el = document.getElementById("toast");
   el.textContent = msg;
+  el.classList.toggle("bad", isError);
   el.style.display = "block";
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+  el._t = setTimeout(() => { el.style.display = "none"; }, isError ? 7000 : 2800);
+}
+
+// Any action that fails without its own error handling still tells the user, and its button works again.
+let lastButton = null;
+document.addEventListener("click", (e) => { lastButton = e.target.closest("button"); }, true);
+window.addEventListener("unhandledrejection", (e) => {
+  showToast(e.reason?.message || "Something went wrong. Try again.", true);
+  if (lastButton) lastButton.disabled = false;
+});
+
+// FastAPI sends a sentence for our own errors, but a list of objects when a field is invalid.
+function errorText(data, status) {
+  const d = data.detail;
+  return (Array.isArray(d) ? d.map((x) => `${x.loc?.at(-1)}: ${x.msg}`).join(", ") : d) || `Request failed (${status})`;
 }
 
 async function api(path, options = {}) {
@@ -274,7 +290,7 @@ async function api(path, options = {}) {
     if (resp.status === 404 && data.detail === "Not Found") {
       throw new Error("The app's backend is out of date. Quit Creator Studio (Cmd+Q) and start it again.");
     }
-    throw new Error(data.detail || `Request failed (${resp.status})`);
+    throw new Error(errorText(data, resp.status));
   }
   return data;
 }
@@ -286,7 +302,7 @@ async function apiBlob(path, body) {
     headers: { "Content-Type": "application/json", ...(desktop.apiToken ? { Authorization: `Bearer ${desktop.apiToken}` } : {}) },
     body: JSON.stringify(body),
   });
-  if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || `Request failed (${resp.status})`);
+  if (!resp.ok) throw new Error(errorText(await resp.json().catch(() => ({})), resp.status));
   return resp.blob();
 }
 
@@ -455,7 +471,22 @@ function bindOpenButtons(root) {
   });
 }
 
+// The element a view draws into. Each visit to another view gets a new one, so a slow view that finishes
+// after the user moved on draws into a detached element instead of over the page they are looking at.
+function pageRoot(sameView) {
+  const host = document.getElementById("main-content");
+  if (sameView && host.firstElementChild?.dataset.page) return host.firstElementChild;
+  const page = document.createElement("div");
+  page.dataset.page = "1";
+  page.innerHTML = `<div class="empty-state page-loading" role="status">Loading…</div>`;
+  host.replaceChildren(page);
+  window.scrollTo(0, 0);
+  return page;
+}
+
 async function navigate(view, opts = {}) {
+  if (state.unsavedRecording && !confirm("Your recording is not uploaded yet. Leave this page and delete it?")) return;
+  state.unsavedRecording = false;
   clearInterval(state.jobsTimer);
   state.jobsTimer = null;
   state.refreshAi = null;
@@ -468,6 +499,7 @@ async function navigate(view, opts = {}) {
     view = "pipeline";
   }
   if (opts.pipelineTab !== undefined) state.tabs.pipeline = opts.pipelineTab;
+  const sameView = state.view === view;
   state.view = view;
   if (opts.recordId !== undefined) state.activeRecordId = opts.recordId;
   if (opts.scriptId !== undefined) state.activeScriptId = opts.scriptId;
@@ -496,7 +528,7 @@ async function navigate(view, opts = {}) {
         : view
   );
 
-  const main = document.getElementById("main-content");
+  const main = pageRoot(sameView);
   try {
     if (view === "dashboard") await renderDashboard(main);
     else if (view === "library") await renderLibrary(main);
@@ -514,12 +546,14 @@ async function navigate(view, opts = {}) {
     else if (view === "strategy") await renderStrategy(main);
     else if (view === "pipeline") {
       await renderPipeline(main, true);
+      if (!main.isConnected) return;
       state.jobsTimer = setInterval(() => {
         if (state.view === "pipeline") renderPipeline(main).catch(() => {});
       }, 3000);
     }
     else if (view === "jobs") {
       await renderJobs(main);
+      if (!main.isConnected) return;
       state.jobsTimer = setInterval(() => {
         if (state.view === "jobs") renderJobs(main).catch(() => {});
       }, 3000);
@@ -569,15 +603,15 @@ async function renderDashboard(root) {
             <span>${cs.is_syncing ? "Syncing..." : `Synced ${esc(fmtRelative(cs.last_synced_at))}`} · ${esc(fmtSyncInterval(cs.sync_interval_minutes))}</span>
           </span>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-dash-sync" ${cs.is_syncing ? "disabled" : ""}>Sync now</button>
-        ` : `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('settings')">Connect YouTube</button>`}
-        <button class="btn btn-secondary" onclick="navigate('scripts',{createAs:'facecam'})">${icon("mic")}Record facecam</button>
-        <button class="btn" onclick="navigate('scripts',{createAs:'ai_video'})">${icon("plus")}New video</button>
+        ` : `<button type="button" class="btn btn-secondary btn-sm" data-go="settings">Connect YouTube</button>`}
+        <button class="btn btn-secondary" data-go="scripts" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
+        <button class="btn" data-go="scripts" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
       </div>
     </div>
 
     ${sys && sys.needs_attention ? `<div class="notice" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
       <span>${sys.needs_attention} thing${sys.needs_attention === 1 ? "" : "s"} need${sys.needs_attention === 1 ? "s" : ""} attention (${esc(sys.checks.filter((c) => ["warn", "bad"].includes(c.status)).map((c) => c.label).join(", "))}).</span>
-      <button class="btn btn-secondary btn-sm" onclick="navigate('settings')">View status</button>
+      <button class="btn btn-secondary btn-sm" data-go="settings">View status</button>
     </div>` : ""}
 
     ${data.advisor_brief ? `
@@ -625,16 +659,16 @@ async function renderDashboard(root) {
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Views trend</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('channel')">Filter by date</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="channel">Filter by date</button>
         </div>
         <div class="card-body">
-          ${cs.connected ? lineChart(cs.trend) : `<div class="empty-state"><h3>Connect your YouTube channel</h3>See views, likes and comments here.<br /><br /><button class="btn btn-sm" onclick="navigate('channel')">Open Channel analytics</button></div>`}
+          ${cs.connected ? lineChart(cs.trend) : `<div class="empty-state"><h3>Connect your YouTube channel</h3>See views, likes and comments here.<br /><br /><button class="btn btn-sm" data-go="channel">Open Channel analytics</button></div>`}
         </div>
       </div>
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Content status</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('library')">Open library</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="library">Open library</button>
         </div>
         <div class="card-body">
           ${status.map(([label, n, cls]) => `
@@ -650,7 +684,7 @@ async function renderDashboard(root) {
       <div class="card card-equal">
         <div class="card-header">
           <h2 class="card-title">Audience response by tag</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('channel')">Open analytics</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="channel">Open analytics</button>
         </div>
         <div class="card-body" style="display:flex;flex-direction:column;justify-content:space-between;">
           ${tagPage.items.length ? `
@@ -678,14 +712,14 @@ async function renderDashboard(root) {
       <div class="card card-equal">
         <div class="card-header">
           <h2 class="card-title">Top videos</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('channel')">All analytics</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="channel">All analytics</button>
         </div>
         <div class="card-body">
           ${cs.top_videos.length ? cs.top_videos.map((v) => `
             <div class="top-video-row">
               ${v.thumbnail_url ? `<img class="top-video-thumb" src="${esc(v.thumbnail_url)}" alt="" referrerpolicy="no-referrer" />` : `<span class="top-video-thumb"></span>`}
               <div class="top-video-meta">
-                <span class="top-video-title" onclick="navigate('comments',{videoId:${v.id}})" title="${esc(v.title)}">${esc(v.title)}</span>
+                <span class="top-video-title" data-go="comments" data-go-opts='{"videoId":${v.id}}' tabindex="0" role="link" title="${esc(v.title)}">${esc(v.title)}</span>
                 <div class="hint tabular-nums">${fmtNum(v.view_count)} views · ${fmtNum(v.like_count)} likes · <span class="badge">${esc(v.content_tag)}</span></div>
               </div>
             </div>
@@ -698,7 +732,7 @@ async function renderDashboard(root) {
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Recent background jobs</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('jobs')">View all jobs</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="jobs">View all jobs</button>
         </div>
         <div class="card-body">
           ${data.recent_jobs.length ? data.recent_jobs.map((j) => `
@@ -717,7 +751,7 @@ async function renderDashboard(root) {
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">System status</h2>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('settings')">Settings</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="settings">Settings</button>
         </div>
         <div class="card-body">
           ${sys ? `
@@ -748,7 +782,7 @@ async function renderDashboard(root) {
         showToast("Studio Advisor brief updated!");
         renderDashboard(root);
       } catch (err) {
-        showToast(err.message);
+        showToast(err.message, true);
         advisorBtn.disabled = false;
         advisorBtn.textContent = "↻ Refresh brief";
       }
@@ -792,7 +826,7 @@ async function renderReviewQueue(el, assets) {
   ].slice(0, 3);
   if (!items.length || !el?.isConnected) return;
   el.innerHTML = `
-    <div class="card card-pad">
+    <div class="card card-pad" style="margin-bottom:20px;">
       <h2 class="card-title" style="margin-bottom:12px;">Needs your review</h2>
       <div class="review-grid">
         ${items.map((it, i) => `
@@ -831,8 +865,8 @@ async function renderLibrary(root) {
         <p class="page-subtitle">All your Shorts, long videos, scripts, and PDF packs in one clean list.</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn-secondary" onclick="navigate('scripts',{createAs:'facecam'})">${icon("mic")}Record facecam</button>
-        <button type="button" class="btn" onclick="navigate('scripts',{createAs:'ai_video'})">${icon("plus")}New video</button>
+        <button type="button" class="btn btn-secondary" data-go="scripts" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
+        <button type="button" class="btn" data-go="scripts" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
       </div>
     </div>
 
@@ -860,7 +894,7 @@ async function renderLibrary(root) {
                   <tr>
                     <td><input type="checkbox" class="lib-pick" data-id="${a.id}" aria-label="Select ${esc(a.title)}" /></td>
                     <td>
-                      <strong ${isScriptItem ? `style="cursor:pointer;color:var(--text);" onclick="navigate('script-detail',{scriptId:${a.id}})"` : ""}>${esc(a.title)}</strong>
+                      <strong ${isScriptItem ? `style="cursor:pointer;color:var(--text);" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}' tabindex="0" role="link"` : ""}>${esc(a.title)}</strong>
                       ${a.error ? `<div class="hint" style="color:var(--red);">${esc(a.error)}</div>` : ""}
                     </td>
                     <td><span class="badge ${a.kind === "short" ? "badge-red" : "badge-blue"}">${esc(a.kind.toUpperCase())}</span></td>
@@ -869,9 +903,9 @@ async function renderLibrary(root) {
                     <td class="tabular-nums hint">${fmtDate(a.updated_at)}</td>
                     <td style="text-align:right;">
                       <div class="idea-actions">
-                        ${isScriptItem ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('script-detail',{scriptId:${a.id}})">Edit</button>` : ""}
+                        ${isScriptItem ? `<button type="button" class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}'>Edit</button>` : ""}
                         ${a.source_type === "facecam_recording" && a.status === "draft"
-                          ? `<button type="button" class="btn btn-sm" onclick="navigate('record-session',{recordId:${a.id}})">Record</button>`
+                          ? `<button type="button" class="btn btn-sm" data-go="record-session" data-go-opts='{"recordId":${a.id}}'>Record</button>`
                           : a.output_path
                             ? `<button type="button" class="btn btn-secondary btn-sm" data-open="${esc(a.output_path.replace(/\/[^/]*$/, ""))}">Open folder</button>`
                             : ""}
@@ -894,7 +928,7 @@ async function renderLibrary(root) {
           </table>
         </div>
         ${renderPagination(assetsPage, "lib-assets")}
-      ` : `<div class="empty-state">${emptyIcon("film")}<h3>Nothing here yet</h3>Create a script video, record with the facecam, or clip a Short.<br /><br /><button type="button" class="btn btn-sm" onclick="navigate('scripts')">${icon("plus", 14)}New video</button></div>`}
+      ` : `<div class="empty-state">${emptyIcon("film")}<h3>Nothing here yet</h3>Create a script video, record with the facecam, or clip a Short.<br /><br /><button type="button" class="btn btn-sm" data-go="scripts">${icon("plus", 14)}New video</button></div>`}
     </div>
   `;
 
@@ -918,7 +952,7 @@ async function renderLibrary(root) {
     if (!confirm(ask)) return;
     try {
       reportDeletes(await api("/api/library/delete", { method: "POST", body: JSON.stringify({ ids, delete_files: withFiles }) }));
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
     renderLibrary(root);
   };
   const libActions = {
@@ -935,7 +969,7 @@ async function renderLibrary(root) {
       const id = Number(b.dataset.id);
       b.closest("details")?.removeAttribute("open");
       if (act === "delete" || act === "delete-files") return deleteItems([id], act === "delete-files", `"${b.dataset.title}"`);
-      try { await libActions[act](id); } catch (err) { showToast(err.message); }
+      try { await libActions[act](id); } catch (err) { showToast(err.message, true); }
       if (act !== "pipeline") renderLibrary(root);
     };
   });
@@ -972,8 +1006,8 @@ function _currentMonthKey() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function _todayIso() {
-  const d = new Date();
+// YYYY-MM-DD in the computer's own time zone (toISOString would give the UTC day).
+function _todayIso(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
@@ -992,7 +1026,7 @@ function _greenflagBadge(check) {
 
 function _uploadStatusBadge(asset) {
   if (asset.upload_status === "uploaded") return `<span class="status-pill status-done">Uploaded</span>`;
-  if (asset.upload_status === "scheduled") return `<span class="status-pill status-draft">${asset.schedule_mode === "youtube" ? "YT Scheduled" : "Scheduled"}</span>`;
+  if (asset.upload_status === "scheduled") return `<span class="status-pill status-draft">${asset.schedule_mode === "youtube" && asset.youtube_video_id ? "YT Scheduled" : "Scheduled"}</span>`;
   if (asset.upload_status === "failed") return `<span class="status-pill status-failed">Upload failed</span>`;
   return `<span class="status-pill">Not scheduled</span>`;
 }
@@ -1059,8 +1093,8 @@ async function renderCalendar(root) {
         <p class="page-subtitle">Run pre-upload greenflag checks, schedule uploads, track upload status, and inspect daily stats.</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('library')">Content library</button>
-        <button type="button" class="btn btn-sm" onclick="navigate('scripts')">+ New video</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-go="library">Content library</button>
+        <button type="button" class="btn btn-sm" data-go="scripts">+ New video</button>
       </div>
     </div>
 
@@ -1102,7 +1136,7 @@ async function renderCalendar(root) {
         <p class="hint" style="margin-bottom:12px;">Items move through <strong>Processing &rarr; Copyright check &rarr; Ready to upload &rarr; Scheduled &rarr; Uploaded</strong>. Scheduled items stay locked until removed.</p>
         ${data.unscheduled.length ? data.unscheduled.map((a, idx) => `
           <div class="row-item" style="align-items:flex-start;">
-            <div class="meta" style="flex:1;cursor:pointer;" onclick="navigate('script-detail',{scriptId:${a.id}})" title="Open full content page">
+            <div class="meta" style="flex:1;cursor:pointer;" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}' tabindex="0" role="link" title="Open full content page">
               <strong style="color:var(--accent);">${esc(a.title)}</strong>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;align-items:center;">
                 <span class="badge ${a.kind === "short" ? "badge-red" : "badge-blue"}">${esc(a.kind.toUpperCase())}</span>
@@ -1197,18 +1231,20 @@ async function renderCalendarDayPanel(panel, dateKey, readyItems, unscheduledIte
     <div class="sub-title">Scheduled uploads (${d.scheduled_items.length})</div>
     ${d.scheduled_items.length ? d.scheduled_items.map((a) => `
       <div class="row-item" style="align-items:flex-start;">
-        <div class="meta" style="flex:1;cursor:pointer;" onclick="navigate('script-detail',{scriptId:${a.id}})" title="Open full content page">
+        <div class="meta" style="flex:1;cursor:pointer;" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}' tabindex="0" role="link" title="Open full content page">
           <strong style="color:var(--accent);">${esc(a.title)}</strong>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;align-items:center;">
             ${_pipelineStageBadge(a)}
-            ${a.schedule_mode === "youtube" ? `<span class="badge badge-blue">YouTube</span>` : `<span class="badge">Local</span>`}
+            ${a.schedule_mode !== "youtube" ? `<span class="badge">Local reminder</span>` : a.youtube_video_id
+              ? `<span class="badge badge-blue">On YouTube</span>`
+              : `<span class="badge badge-amber" title="Press Edit and save again to upload it">Not uploaded to YouTube</span>`}
             ${_greenflagBadge(a.copyright_check)}
             <span class="hint tabular-nums">${a.scheduled_for ? new Date(a.scheduled_for).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}</span>
           </div>
           ${a.copyright_check?.details ? `<div class="hint" style="margin-top:4px;font-size:11.5px;">${esc(a.copyright_check.details)}</div>` : ""}
         </div>
         <div class="idea-actions">
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('script-detail',{scriptId:${a.id}})">Open</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}'>Open</button>
           ${a.output_path ? `<button type="button" class="btn btn-secondary btn-sm" data-open="${esc(a.output_path.replace(/\/[^/]*$/, ""))}">File</button>` : ""}
           <button type="button" class="btn btn-secondary btn-sm" data-day-check="${a.id}">Check</button>
           ${a.upload_status !== "uploaded" ? `<button type="button" class="btn btn-secondary btn-sm" data-day-resched="${a.id}">Edit</button>` : ""}
@@ -1225,7 +1261,7 @@ async function renderCalendarDayPanel(panel, dateKey, readyItems, unscheduledIte
       <div class="top-video-row">
         ${v.thumbnail_url ? `<img class="top-video-thumb" src="${esc(v.thumbnail_url)}" alt="" referrerpolicy="no-referrer" />` : `<span class="top-video-thumb"></span>`}
         <div class="top-video-meta">
-          <span class="top-video-title" onclick="navigate('comments',{videoId:${v.id}})">${esc(v.title)}</span>
+          <span class="top-video-title" data-go="comments" data-go-opts='{"videoId":${v.id}}' tabindex="0" role="link">${esc(v.title)}</span>
           <div class="hint tabular-nums">${fmtNum(v.view_count)} views · ${fmtNum(v.like_count)} likes · ${fmtNum(v.comment_count)} comments</div>
         </div>
       </div>
@@ -1310,8 +1346,8 @@ function openAddContentScheduleModal(readyItems, unscheduledItems, dateKey, calR
             <div class="field">
               <label class="field-label">Schedule mode</label>
               <select name="schedule_mode">
-                <option value="youtube" selected>YouTube scheduled (recommended)</option>
-                <option value="local">Local plan (calendar reminder)</option>
+                <option value="youtube">YouTube (uploads now, goes public at this time)</option>
+                <option value="local" selected>Local plan (reminder only, uploads nothing)</option>
               </select>
             </div>
             <div id="sch-alert"></div>
@@ -1365,6 +1401,10 @@ function openAddContentScheduleModal(readyItems, unscheduledItems, dateKey, calR
     const fd = new FormData(e.target);
     const assetId = fd.get("asset_id");
     const localDt = new Date(`${fd.get("date")}T${fd.get("time")}:00`);
+    const save = e.target.querySelector("[type=submit]");
+    const saveLabel = save.textContent;
+    save.disabled = true;
+    save.textContent = fd.get("schedule_mode") === "youtube" ? "Uploading to YouTube…" : "Saving…";
     try {
       await api(`/api/calendar/schedule/${assetId}`, {
         method: "POST",
@@ -1382,13 +1422,15 @@ function openAddContentScheduleModal(readyItems, unscheduledItems, dateKey, calR
       renderCalendar(calRoot);
     } catch (err) {
       document.getElementById("sch-alert").innerHTML = `<div class="notice bad" style="margin:0;">${esc(err.message)}</div>`;
+      save.disabled = false;
+      save.textContent = saveLabel;
     }
   });
 }
 
 function openScheduleModal(asset, defaultDate, calRoot, opts = {}) {
   document.getElementById("schedule-modal")?.remove();
-  const baseDate = asset.scheduled_for ? asset.scheduled_for.slice(0, 10) : (defaultDate || _todayIso());
+  const baseDate = asset.scheduled_for ? _todayIso(new Date(asset.scheduled_for)) : (defaultDate || _todayIso());
   const baseTime = asset.scheduled_for
     ? new Date(asset.scheduled_for).toTimeString().slice(0, 5)
     : "18:00";
@@ -1420,10 +1462,10 @@ function openScheduleModal(asset, defaultDate, calRoot, opts = {}) {
           <div class="field">
             <label class="field-label">Schedule mode</label>
             <select name="schedule_mode">
-              <option value="local" ${asset.schedule_mode !== "youtube" ? "selected" : ""}>Local plan (safe draft / reminder)</option>
-              <option value="youtube" ${asset.schedule_mode === "youtube" ? "selected" : ""}>YouTube scheduled (recommended for final publish)</option>
+              <option value="local" ${asset.schedule_mode !== "youtube" ? "selected" : ""}>Local plan (reminder only, uploads nothing)</option>
+              <option value="youtube" ${asset.schedule_mode === "youtube" ? "selected" : ""}>YouTube (uploads now, goes public at this time)</option>
             </select>
-            <span class="hint">Tip: Best workflow is Local plan while editing, then YouTube scheduled once final so YouTube publishes even when your Mac is off.</span>
+            <span class="hint">Use Local plan while you are still editing. Use YouTube when the video is final: it is uploaded as private now, and YouTube publishes it even if your Mac is off.</span>
           </div>
           <div id="sch-alert"></div>
         </div>
@@ -1452,6 +1494,10 @@ function openScheduleModal(asset, defaultDate, calRoot, opts = {}) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const localDt = new Date(`${fd.get("date")}T${fd.get("time")}:00`);
+    const save = e.target.querySelector("[type=submit]");
+    const saveLabel = save.textContent;
+    save.disabled = true;
+    save.textContent = fd.get("schedule_mode") === "youtube" ? "Uploading to YouTube…" : "Saving…";
     try {
       await api(`/api/calendar/schedule/${asset.id}`, {
         method: "POST",
@@ -1469,6 +1515,8 @@ function openScheduleModal(asset, defaultDate, calRoot, opts = {}) {
       renderCalendar(calRoot);
     } catch (err) {
       document.getElementById("sch-alert").innerHTML = `<div class="notice bad" style="margin:0;">${esc(err.message)}</div>`;
+      save.disabled = false;
+      save.textContent = saveLabel;
     }
   };
 }
@@ -1523,7 +1571,7 @@ async function renderFiles(root) {
     if (!confirm(`Delete ${label} (${fmtBytes(bytes)})?\n\nThis permanently deletes the folder from your Mac and cannot be undone. Items in the Content library keep their script but lose the video.`)) return;
     try {
       reportDeletes(await api("/api/files/delete", { method: "POST", body: JSON.stringify({ paths }) }));
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
     renderFiles(root);
   };
   root.querySelectorAll("[data-file-delete]").forEach((b) => {
@@ -1728,7 +1776,7 @@ async function renderAssets(root) {
       try {
         await patch(c.dataset.assetRights, { rights_confirmed: c.checked });
         showToast(c.checked ? "Rights confirmed" : "Rights unconfirmed");
-      } catch (err) { c.checked = !c.checked; showToast(err.message); }
+      } catch (err) { c.checked = !c.checked; showToast(err.message, true); }
     };
   });
   const editBox = (id) => root.querySelector(`[data-asset-edit="${id}"]`);
@@ -1742,7 +1790,7 @@ async function renderAssets(root) {
         await patch(b.dataset.assetSave, { title: box.querySelector("[data-edit-title]").value, tags: box.querySelector("[data-edit-tags]").value });
         showToast("Saved");
         renderAssets(root);
-      } catch (err) { showToast(err.message); b.disabled = false; }
+      } catch (err) { showToast(err.message, true); b.disabled = false; }
     };
   });
   root.querySelectorAll("[data-asset-del]").forEach((b) => {
@@ -1752,7 +1800,7 @@ async function renderAssets(root) {
       try {
         await api(`/api/assets/${b.dataset.assetDel}`, { method: "DELETE" });
         showToast("Deleted from Asset library");
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
       renderAssets(root);
     };
   });
@@ -1821,7 +1869,7 @@ async function renderChannel(root) {
           </div>
           <div class="page-actions">
             <button type="button" class="btn btn-secondary btn-sm" data-open-studio="${esc(c.studio_url || "https://studio.youtube.com/")}">YouTube Studio</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="syncChannel(${c.id})" ${c.is_syncing ? "disabled" : ""}>${c.is_syncing ? "Syncing..." : "Sync now"}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-sync-channel="${c.id}" ${c.is_syncing ? "disabled" : ""}>${c.is_syncing ? "Syncing..." : "Sync now"}</button>
           </div>
         </div>
         <div class="card-body">
@@ -1881,13 +1929,13 @@ async function renderChannel(root) {
                       <div style="display:flex;align-items:center;gap:12px;">
                         ${v.thumbnail_url ? `<img class="thumb" src="${esc(v.thumbnail_url)}" alt="" referrerpolicy="no-referrer" />` : ""}
                         <div>
-                          <div style="font-weight:500;cursor:pointer;color:var(--accent);" onclick="navigate('comments',{videoId:${v.id}})">${esc(v.title)}</div>
+                          <div style="font-weight:500;cursor:pointer;color:var(--accent);" data-go="comments" data-go-opts='{"videoId":${v.id}}' tabindex="0" role="link">${esc(v.title)}</div>
                           <div class="hint">${v.published_at ? new Date(v.published_at).toLocaleDateString() : "—"}</div>
                         </div>
                       </div>
                     </td>
                     <td>
-                      <select onchange="updateVideoTag(${v.id}, this.value)" style="width:auto;padding:5px 8px;">
+                      <select data-tag-video="${v.id}" aria-label="Video type" style="width:auto;padding:5px 8px;">
                         ${data.tags.map((t) => `<option value="${esc(t)}" ${v.content_tag === t ? "selected" : ""}>${esc(t)}</option>`).join("")}
                       </select>
                     </td>
@@ -1981,29 +2029,28 @@ async function renderChannel(root) {
   });
 }
 
-window.syncChannel = async (id) => {
+async function syncChannel(id) {
   await api(`/api/channel/${id}/sync`, { method: "POST" });
   showToast("Channel sync queued");
   refreshBootstrap().catch(() => {});
-};
+}
 
-window.updateVideoTag = async (videoId, tag) => {
+async function updateVideoTag(videoId, tag) {
   await api(`/api/channel/videos/${videoId}/tag`, {
     method: "POST",
     body: JSON.stringify({ content_tag: tag }),
   });
   showToast(`Tagged as ${tag}`);
   if (state.view === "channel") {
-    const main = document.getElementById("main-content");
-    renderChannel(main).catch(() => {});
+    renderChannel(pageRoot(true)).catch(() => {});
   }
-};
+}
 
 async function renderComments(root) {
   const data = await api(`/api/channel/videos/${state.activeCommentsVideoId}/comments?page=${state.commentsPage}&page_size=15`);
   const v = data.video;
   root.innerHTML = `
-    <div style="margin-bottom:14px;"><button class="btn btn-secondary btn-sm" onclick="navigate('channel')">&larr; Back to channel</button></div>
+    <div style="margin-bottom:14px;"><button class="btn btn-secondary btn-sm" data-go="channel">&larr; Back to channel</button></div>
     <div class="card card-pad" style="margin-bottom:18px;">
       <h1 class="page-title">${esc(v.title)}</h1>
       <p class="page-subtitle tabular-nums">${fmtNum(v.view_count)} views · ${fmtNum(v.like_count)} likes · ${fmtNum(v.comment_count)} comments</p>
@@ -2068,7 +2115,7 @@ async function renderTrends(root) {
       <div class="card card-pad"><div class="empty-state">
         <h3>Connect your YouTube channel first</h3>
         <p class="hint" style="margin:6px 0 14px;">Link a Google/YouTube account in Settings to discover trending videos and search YouTube.</p>
-        <button type="button" class="btn btn-sm" onclick="navigate('settings')">Open Settings</button>
+        <button type="button" class="btn btn-sm" data-go="settings">Open Settings</button>
       </div></div>`;
     return;
   }
@@ -2087,8 +2134,8 @@ async function renderTrends(root) {
       </div>
       <div class="page-actions" style="align-items:center;">
         ${items.length ? `<span class="sync-chip"><span class="dot ${data.cached ? "on" : "warn"}"></span><span>${data.cached ? "Cached (10m) · Quota saved" : "Fresh from YouTube"}</span></span>` : ""}
-        <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('channel-profile')">Manage topics</button>
-        ${state.trendsMode === "niche" ? `<button type="button" class="btn btn-secondary btn-sm" onclick="navigate('strategy')">Suggest topics for this niche</button>` : ""}
+        <button type="button" class="btn btn-secondary btn-sm" data-go="channel-profile">Manage topics</button>
+        ${state.trendsMode === "niche" ? `<button type="button" class="btn btn-secondary btn-sm" data-go="strategy">Suggest topics for this niche</button>` : ""}
         <button type="button" class="btn btn-secondary btn-sm" id="btn-trends-refresh">Refresh</button>
       </div>
     </div>
@@ -2231,7 +2278,7 @@ async function renderChannelProfile(root) {
       <div class="card card-pad"><div class="empty-state">
         <h3>No YouTube channel connected</h3>
         <p class="hint" style="margin:6px 0 14px;">Connect your channel in Settings to manage branding and push updates directly to YouTube.</p>
-        <button type="button" class="btn btn-sm" onclick="navigate('settings')">Open Settings</button>
+        <button type="button" class="btn btn-sm" data-go="settings">Open Settings</button>
       </div></div>`;
     return;
   }
@@ -2417,7 +2464,7 @@ async function renderChannelProfile(root) {
             <button type="button" class="btn btn-sm" id="btn-add-focus-topic">Add</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-focus-topics">Reset from YouTube</button>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('trends')">Open Trending &amp; search &rarr;</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-go="trends">Open Trending &amp; search &rarr;</button>
         </div>
       </div>
     </div>
@@ -2946,7 +2993,7 @@ function bannerPreview(ch, box) {
         img.src = url;
         if (old) URL.revokeObjectURL(old);
       } catch (err) {
-        if (mine === seq) showToast(err.message);
+        if (mine === seq) showToast(err.message, true);
       } finally {
         if (mine === seq) stage.classList.remove("loading");
       }
@@ -2977,7 +3024,7 @@ function mountBannerPreview(ch, box, banner) {
     box.querySelector(".theme-swatches").innerHTML = themeSwatchesHtml(themes, banner.theme);
     box.querySelectorAll("[data-pick]").forEach((b) => { b.onclick = () => { banner.theme = b.dataset.value; refresh(); }; });
     refresh();
-  }).catch((err) => showToast(err.message));
+  }).catch((err) => showToast(err.message, true));
   return refresh;
 }
 
@@ -2988,7 +3035,7 @@ async function openBannerStudio(ch, profileRoot, preset = {}) {
   try {
     o = await api(`/api/channel-profile/${ch.id}/banner-studio`);
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, true);
     return;
   }
   document.getElementById("banner-studio-modal")?.remove();
@@ -3113,7 +3160,7 @@ async function openBannerStudio(ch, profileRoot, preset = {}) {
       await api(`/api/channel-profile/${ch.id}/banner-style`, { method: "PUT", body: JSON.stringify({ style, tagline }) });
       showToast("Saved. Scheduled banner refreshes use this style too.");
       renderChannelProfile(profileRoot).catch(() => {});
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
     btn.disabled = false;
   };
   backdrop.querySelector("#bs-publish").onclick = async (e) => {
@@ -3128,7 +3175,7 @@ async function openBannerStudio(ch, profileRoot, preset = {}) {
       close();
       renderChannelProfile(profileRoot).catch(() => {});
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       btn.disabled = false;
       btn.innerHTML = label;
     }
@@ -3357,7 +3404,7 @@ async function renderSamplesCard(el) {
       try {
         const { script } = await api(`/api/scripts/samples/${encodeURIComponent(b.dataset.useSample)}`, { method: "POST" });
         navigate("script-detail", { scriptId: script.id });
-      } catch (err) { showToast(err.message); b.disabled = false; }
+      } catch (err) { showToast(err.message, true); b.disabled = false; }
     };
   });
 }
@@ -3444,7 +3491,7 @@ async function renderScenesCard(root, script, scope) {
     const old = b?.innerHTML;
     if (b) { b.disabled = true; if (busyLabel) b.innerHTML = `${icon("loader", 14)}${busyLabel}`; }
     try { await fn(); } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       if (b?.isConnected) { b.disabled = false; b.innerHTML = old; }
     }
   };
@@ -3467,7 +3514,7 @@ async function renderScenesCard(root, script, scope) {
               <ul class="missing-list">${sc.missing.map((m) => `<li>Line ${m.index + 1} · ${esc(m.need_label)} — ${esc(m.hint)}</li>`).join("")}</ul>
             </div>`
           : `<div class="notice ok notice-head">${icon("check", 15)}<span>All visuals ready</span></div>`}
-      ${sc.rights_pending.length ? `<div class="notice notice-row"><span>Confirm rights for: ${esc(sc.rights_pending.map((r) => r.title).join(", "))}</span><button type="button" class="btn btn-secondary btn-sm" onclick="navigate('assets')">${icon("layers", 14)}Open Asset library</button></div>` : ""}
+      ${sc.rights_pending.length ? `<div class="notice notice-row"><span>Confirm rights for: ${esc(sc.rights_pending.map((r) => r.title).join(", "))}</span><button type="button" class="btn btn-secondary btn-sm" data-go="assets">${icon("layers", 14)}Open Asset library</button></div>` : ""}
       <div class="idea-actions" style="justify-content:flex-start;margin-bottom:6px;">
         <button type="button" class="btn btn-sm" data-scenes-plan="ai">${icon("sparkles", 14)}Plan with AI</button>
         <button type="button" class="btn btn-secondary btn-sm" data-scenes-plan="rules">${icon("refresh", 14)}Quick re-plan</button>
@@ -3509,12 +3556,12 @@ async function renderScenesCard(root, script, scope) {
                 <button type="button" class="picker-item" data-pick-asset="${a.id}" title="${esc(a.title)}">
                   ${mediaPreviewHtml(a, "picker-thumb")}<span>${esc(a.title)}</span>
                 </button>`).join("")}</div>`
-            : `<div class="notice-row"><span class="hint">No ${esc(String(lib.kinds?.[s.need] || s.need).toLowerCase())} in your Asset library yet. Use Upload, or add several at once in the library.</span><button type="button" class="btn btn-secondary btn-sm" onclick="navigate('assets')">${icon("layers", 14)}Open Asset library</button></div>`;
+            : `<div class="notice-row"><span class="hint">No ${esc(String(lib.kinds?.[s.need] || s.need).toLowerCase())} in your Asset library yet. Use Upload, or add several at once in the library.</span><button type="button" class="btn btn-secondary btn-sm" data-go="assets">${icon("layers", 14)}Open Asset library</button></div>`;
           bindHoverPlay(box);
           box.querySelectorAll("[data-pick-asset]").forEach((p) => {
             p.onclick = () => run(p, "", () => put(s.index, { asset_id: Number(p.dataset.pickAsset) }));
           });
-        } catch (err) { box.hidden = true; showToast(err.message); }
+        } catch (err) { box.hidden = true; showToast(err.message, true); }
       };
     });
     bindHoverPlay(body);
@@ -3524,7 +3571,7 @@ async function renderScenesCard(root, script, scope) {
     const ck = document.getElementById("sd-checklist-scenes");
     if (ck) {
       ck.innerHTML = checkRowHtml("Files for every scene attached", !n, `data-tab-go="creating"`)
-        + checkRowHtml("Media rights confirmed", !sc.rights_pending.length, `onclick="navigate('assets')"`);
+        + checkRowHtml("Media rights confirmed", !sc.rights_pending.length, `data-go="assets"`);
       bindTabs(root, scope);
     }
   }
@@ -3569,7 +3616,7 @@ async function renderScriptDetail(root) {
 
   root.innerHTML = `
     <div style="margin-bottom:14px;">
-      <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('pipeline',{pipelineTab:'all'})">&larr; Back to Pipeline</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-go="pipeline" data-go-opts='{"pipelineTab":"all"}'>&larr; Back to Pipeline</button>
     </div>
 
     <div class="page-header">
@@ -3649,7 +3696,7 @@ async function renderScriptDetail(root) {
         <div class="card card-pad">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
             <h2 class="card-title" style="display:flex;align-items:center;gap:8px;">${icon("globe")}Voice &amp; language</h2>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('settings')">${icon("mic", 14)}Change voices</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-go="settings">${icon("mic", 14)}Change voices</button>
           </div>
           <div id="sd-voice"><p class="hint">Checking languages…</p></div>
           <p class="hint" style="margin-top:10px;font-size:11.5px;">Mixed scripts: write each line in its own language — Hindi in Devanagari or Hinglish in English letters, Gujarati in Gujarati script. In 'per line' mode each line uses that language's voice.</p>
@@ -3844,7 +3891,7 @@ async function renderScriptDetail(root) {
                 <input type="datetime-local" id="sd-sched-dt" />
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-secondary btn-sm" id="sd-schedule-yt" style="flex:1;">Schedule on YouTube</button>
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('calendar')">Calendar</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-go="calendar">Calendar</button>
                 </div>
                 <span class="hint" style="font-size:11.5px;">Uploads as Private and auto-publishes at this time${script.youtube_video_id ? " (updates existing YouTube video)" : ""}.</span>
               </div>` : `<div class="empty-state" style="padding:18px;">Make the video first (Create tab). <button type="button" class="btn btn-sm" data-tab-go="creating" style="margin-left:8px;">Go to Create</button></div>`}
@@ -3988,7 +4035,7 @@ async function renderScriptDetail(root) {
       showToast(`Scheduled on YouTube (${res.youtube_video_id})!`);
       renderScriptDetail(root);
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       btn.disabled = false;
       btn.textContent = "Schedule on YouTube";
     }
@@ -4003,7 +4050,7 @@ async function renderScriptDetail(root) {
       showToast("SEO title, description & tags generated!");
       renderScriptDetail(root);
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       btn.disabled = false;
       btn.textContent = "Auto-fill SEO";
     }
@@ -4015,7 +4062,7 @@ async function renderScriptDetail(root) {
       showToast("Thumbnail updated!");
       renderScriptDetail(root);
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       btn.disabled = false;
     }
   };
@@ -4034,7 +4081,7 @@ async function renderScriptDetail(root) {
       showToast(`Uploaded to YouTube (${res.youtube_video_id})!`);
       renderScriptDetail(root);
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       btn.disabled = false;
       btn.textContent = script.youtube_video_id ? "Re-upload to YouTube" : "Upload to YouTube";
     }
@@ -4139,7 +4186,7 @@ async function renderRecordSession(root) {
   root.innerHTML = `
     <div class="page-header">
       <div><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Mirrored preview — saved recording is un-mirrored 9:16.</p></div>
-      <button class="btn btn-secondary btn-sm" onclick="navigate('script-detail',{scriptId:${asset.id}})">&larr; Back to script</button>
+      <button class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${asset.id}}'>&larr; Back to script</button>
     </div>
     <div class="split">
       <div class="card card-pad" style="text-align:center;">
@@ -4159,7 +4206,11 @@ async function renderRecordSession(root) {
         <div class="field" style="margin-bottom:12px;"><label class="field-label">Scroll speed</label><input id="rec-speed" type="range" min="1" max="10" value="4" /></div>
         <div class="field" style="margin-bottom:14px;"><label class="field-label">Font size</label><input id="rec-font" type="range" min="16" max="34" value="22" /></div>
         <video id="rec-playback" controls style="display:none;width:100%;border-radius:8px;margin-bottom:12px;background:#000;"></video>
-        <button class="btn" id="btn-rec-upload" style="display:none;">Upload &amp; process</button>
+        <div id="rec-alert" role="alert"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn" id="btn-rec-upload" style="display:none;">Upload &amp; process</button>
+          <button class="btn btn-secondary" id="btn-rec-save" style="display:none;">Save a copy</button>
+        </div>
       </div>
     </div>
     <div class="card card-pad" id="rec-cutaways" style="margin-top:20px;"><p class="hint">Loading cutaways…</p></div>
@@ -4182,6 +4233,14 @@ async function renderRecordSession(root) {
   const btnStart = document.getElementById("btn-rec-start");
   const btnStop = document.getElementById("btn-rec-stop");
   const btnUpload = document.getElementById("btn-rec-upload");
+  const btnSave = document.getElementById("btn-rec-save");
+  const alertEl = document.getElementById("rec-alert");
+  btnSave.onclick = () => {
+    const link = document.createElement("a");
+    link.href = playbackUrl;
+    link.download = "recording.webm";
+    link.click();
+  };
 
   // Stops every camera/mic track so the green camera light really turns off.
   const stopCamera = () => {
@@ -4193,9 +4252,8 @@ async function renderRecordSession(root) {
     btnCam.textContent = "Enable camera & mic";
     btnStart.disabled = true;
     btnStop.disabled = true;
-    revokePlayback();
   };
-  state.stopCamera = stopCamera;
+  state.stopCamera = () => { stopCamera(); revokePlayback(); };
 
   document.getElementById("rec-font").oninput = (e) => { textEl.style.fontSize = `${e.target.value}px`; };
   btnCam.onclick = async () => {
@@ -4225,17 +4283,30 @@ async function renderRecordSession(root) {
       playback.src = playbackUrl;
       playback.style.display = "block";
       btnUpload.style.display = "inline-flex";
+      btnUpload.disabled = false;
       btnUpload.onclick = async () => {
         btnUpload.disabled = true;
+        btnUpload.textContent = "Uploading…";
+        alertEl.innerHTML = "";
         stopCamera();
         const form = new FormData();
         form.append("video", blob, "recording.webm");
-        await api(`/api/record/${asset.id}/upload`, { method: "POST", body: form });
+        try {
+          await api(`/api/record/${asset.id}/upload`, { method: "POST", body: form });
+        } catch (err) {
+          alertEl.innerHTML = `<div class="notice bad">Upload failed: ${esc(err.message)} Your recording is still here. Try again, or save a copy first.</div>`;
+          btnSave.style.display = "inline-flex";
+          btnUpload.disabled = false;
+          btnUpload.textContent = "Try upload again";
+          return;
+        }
+        state.unsavedRecording = false;
         showToast("Recording uploaded & queued");
         navigate("dashboard");
       };
     };
     recorder.start();
+    state.unsavedRecording = true;
     prompter.scrollTop = 0;
     timer = setInterval(() => { prompter.scrollTop += Number(document.getElementById("rec-speed").value); }, 100);
     btnStart.disabled = true;
@@ -4280,7 +4351,7 @@ async function renderSettings(root) {
           <h2 class="card-title" style="margin-bottom:4px;">Channel strategy</h2>
           <p class="hint">Audience, goals, voice, competitors.</p>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="navigate('strategy')">Open Strategy</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-go="strategy">Open Strategy</button>
       </div>
     </div>
 
@@ -4297,7 +4368,7 @@ async function renderSettings(root) {
     <div class="card card-pad" id="db-card"></div>
 
     <details class="card" id="adv-card">
-      <summary>Advanced: cloud AI keys, Ollama address, FFmpeg</summary>
+      <summary>Advanced: cloud AI keys, Ollama address, FFmpeg, HyperFrames</summary>
       <form class="card-body form" id="settings-form">
         <div class="field">
           <label class="field-label">Pick a cloud model (optional)</label>
@@ -4326,6 +4397,10 @@ async function renderSettings(root) {
         <div class="grid-2" style="margin-bottom:0;">
           <div class="field"><label class="field-label">Ollama address</label><input type="text" name="ollama_api_base" value="${esc(s.ollama_api_base)}" placeholder="http://127.0.0.1:11434" /></div>
           <div class="field"><label class="field-label"><span>FFmpeg path</span><span class="hint">${s.ffmpeg_detected ? "Auto-detected" : "Not found"}</span></label><input type="text" name="ffmpeg_path" value="${esc(s.ffmpeg_path)}" placeholder="${esc(s.ffmpeg_detected || "/opt/homebrew/bin/ffmpeg")}" /></div>
+        </div>
+        <div class="field">
+          <label class="field-label"><span>HyperFrames folder</span><span class="hint">${s.hyperframes_detected ? "Found" : "Not found. Needed to render AI Shorts"}</span></label>
+          <input type="text" name="hyperframes_dir" value="${esc(s.hyperframes_dir)}" placeholder="${esc(s.hyperframes_detected || "the folder where you ran: npm install hyperframes")}" />
         </div>
         <div><button type="submit" class="btn">Save settings</button></div>
       </form>
@@ -4415,7 +4490,7 @@ async function renderStrategy(root) {
       ? `<div class="card card-pad"><div class="empty-state">
           <h3>Connect your YouTube channel first</h3>
           <p class="hint" style="margin:6px 0 14px;">Link a Google/YouTube account in Settings to set up your channel strategy.</p>
-          <button type="button" class="btn btn-sm" onclick="navigate('settings')">Open Settings</button>
+          <button type="button" class="btn btn-sm" data-go="settings">Open Settings</button>
         </div></div>`
       : `<div class="card card-pad"><div class="empty-state"><h3>Could not load strategy</h3><p class="hint">${esc(err.message)}</p></div></div>`);
     return;
@@ -4447,7 +4522,7 @@ async function renderStrategy(root) {
         <div class="field">
           <label class="field-label">Niche focus topics</label>
           ${chips(data.focus_topics) || `<span class="hint">None yet.</span>`}
-          <span class="hint">Edited in Channel profile. <a href="#" onclick="navigate('channel-profile');return false;">Open Channel profile</a></span>
+          <span class="hint">Edited in Channel profile. <a href="#" data-go="channel-profile">Open Channel profile</a></span>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
           <button type="submit" class="btn" id="btn-strategy-save">Save strategy</button>
@@ -4496,7 +4571,7 @@ async function renderStrategy(root) {
       root.querySelector("#strategy-competitor-chips").innerHTML = chips(((res.strategy || {}).competitors || []).map((c) => c.title));
       showToast("Strategy saved");
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     } finally {
       btn.disabled = false;
     }
@@ -4515,7 +4590,7 @@ async function renderStrategy(root) {
       openLinks(out);
     } catch (err) {
       out.innerHTML = "";
-      showToast(err.message);
+      showToast(err.message, true);
     } finally {
       scanBtn.disabled = false;
     }
@@ -4530,7 +4605,7 @@ async function renderStrategy(root) {
         try {
           await api(`/api/strategy/ideas/${b.getAttribute("data-idea-decide")}/decision`, { method: "POST", body: JSON.stringify({ status: b.getAttribute("data-status") }) });
           loadIdeas();
-        } catch (err) { showToast(err.message); b.disabled = false; }
+        } catch (err) { showToast(err.message, true); b.disabled = false; }
       };
     });
     listEl.querySelectorAll("[data-idea-make]").forEach((b) => {
@@ -4539,7 +4614,7 @@ async function renderStrategy(root) {
         try {
           await api("/api/pipeline", { method: "POST", body: JSON.stringify({ idea_id: Number(b.getAttribute("data-idea-make")) }) });
           navigate("pipeline", { pipelineTab: "all" });
-        } catch (err) { showToast(err.message); b.disabled = false; }
+        } catch (err) { showToast(err.message, true); b.disabled = false; }
       };
     });
   };
@@ -4559,7 +4634,7 @@ async function renderStrategy(root) {
         ? `<div class="notice">Fill in the strategy form above (audience, goals, voice, competitors) to get better ideas.</div>` : "";
       showIdeas((res.ideas || []).filter((i) => i.status !== "rejected"));
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     } finally {
       sugBtn.disabled = false;
       sugBtn.textContent = "Suggest topics for my niche";
@@ -4637,7 +4712,7 @@ function bindPipelineActions(el, after) {
         } else {
           await api(`/api/pipeline/${b.dataset.id}/${act}`, { method: "POST" });
         }
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
       after();
     };
   });
@@ -4833,7 +4908,7 @@ async function renderPipeline(root, fresh = false) {
         input.value = "";
         root.querySelector('[data-tab="all"]')?.click();
         await renderPipeline(root);
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
     };
 
     const box = root.querySelector("#script-input");
@@ -4852,7 +4927,7 @@ async function renderPipeline(root, fresh = false) {
         const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(e.target).entries())) });
         if (res.next_view === "record") navigate("record-session", { recordId: res.asset.id });
         else navigate("script-detail", { scriptId: res.asset.id });
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
     };
   }
   drawPipelineList(root);
@@ -4889,7 +4964,7 @@ async function playVoicePreview(btn) {
     await voicePlayer.play();
     btn.innerHTML = `${icon("stop", 14)}Stop`;
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, true);
     if (state.voiceAudio === cur) stopVoicePreview();
   }
 }
@@ -4939,7 +5014,7 @@ async function renderVoicesCard(card) {
       try {
         await api("/api/settings", { method: "POST", body: JSON.stringify({ voice_mode: r.value }) });
         showToast(r.value === "per_line" ? "Each line now uses its language's voice" : "One voice per video");
-      } catch (err) { showToast(err.message); renderVoicesCard(card); }
+      } catch (err) { showToast(err.message, true); renderVoicesCard(card); }
     };
   });
   card.querySelectorAll("input[data-lang]").forEach((r) => {
@@ -4947,7 +5022,7 @@ async function renderVoicesCard(card) {
       try {
         await api("/api/settings", { method: "POST", body: JSON.stringify({ [`voice_${r.dataset.lang}`]: r.value }) });
         showToast(`${v.languages[r.dataset.lang]} voice: ${r.dataset.label}`);
-      } catch (err) { showToast(err.message); renderVoicesCard(card); }
+      } catch (err) { showToast(err.message, true); renderVoicesCard(card); }
     };
   });
   card.querySelectorAll("[data-listen]").forEach((b) => { b.onclick = () => playVoicePreview(b); });
@@ -5006,7 +5081,7 @@ async function renderDatabaseCard(card) {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast(`Backup downloaded: ${filename}`);
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
     } finally {
       btn.disabled = false;
     }
@@ -5043,7 +5118,7 @@ async function renderDatabaseCard(card) {
         </div>`;
       }
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message, true);
       if (noticeEl) {
         noticeEl.innerHTML = `<div class="notice bad" style="margin-top:10px;margin-bottom:0;">${esc(err.message)}</div>`;
       }
@@ -5182,7 +5257,7 @@ async function renderStatus() {
       showToast(`Credentials loaded from ${file.name}`);
     } catch (err) {
       state.ytWarning = "";
-      showToast(err.message);
+      showToast(err.message, true);
     }
     renderStatus();
   };
@@ -5424,7 +5499,7 @@ async function renderJobs(root) {
       try {
         await api(act === "delete" ? `/api/jobs/${id}` : `/api/jobs/${id}/${act}`, { method: act === "delete" ? "DELETE" : "POST" });
         if (act === "restart") showToast("Queued again.");
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
       renderJobs(root);
     };
   });
@@ -5433,7 +5508,7 @@ async function renderJobs(root) {
     try {
       const res = await api("/api/jobs", { method: "DELETE" });
       showToast(`Cleared ${res.deleted} finished job${res.deleted === 1 ? "" : "s"}`);
-    } catch (err) { showToast(err.message); }
+    } catch (err) { showToast(err.message, true); }
     renderJobs(root);
   };
   const clearFilter = () => {
@@ -5530,7 +5605,7 @@ function renderDock(data) {
       try {
         await api(`/api/jobs/${b.dataset.id}/${act}`, { method: "POST" });
         if (act === "cancel") dock.seen.delete(Number(b.dataset.id)); // cancelled, not finished
-      } catch (err) { showToast(err.message); }
+      } catch (err) { showToast(err.message, true); }
       pollDock();
     };
   });
@@ -5570,7 +5645,27 @@ document.querySelectorAll("[data-nav]").forEach((btn) => {
   btn.addEventListener("click", () => navigate(btn.getAttribute("data-nav")));
 });
 
-window.addEventListener("beforeunload", () => state.stopCamera?.());
+window.addEventListener("beforeunload", (e) => {
+  if (state.unsavedRecording) e.preventDefault(); // main.js then asks "Keep recording / Discard and close"
+  else state.stopCamera?.();
+});
+
+// Links and buttons in the views carry data-go="view": the page's security policy blocks inline onclick code.
+document.addEventListener("click", (e) => {
+  const sync = e.target.closest("[data-sync-channel]");
+  if (sync) return syncChannel(sync.dataset.syncChannel);
+  const el = e.target.closest("[data-go]");
+  if (!el) return;
+  if (el.tagName === "A") e.preventDefault();
+  navigate(el.dataset.go, JSON.parse(el.dataset.goOpts || "{}"));
+});
+document.addEventListener("change", (e) => {
+  if (e.target.matches("[data-tag-video]")) return updateVideoTag(e.target.dataset.tagVideo, e.target.value);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches("[data-go][role=link]")) e.target.click();
+  if (e.key === "Escape") [...document.querySelectorAll(".modal-backdrop .modal-close")].pop()?.click();
+});
 
 const searchEl = document.getElementById("quick-search");
 document.addEventListener("keydown", (e) => {
