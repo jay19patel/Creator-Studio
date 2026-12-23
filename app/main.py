@@ -20,6 +20,7 @@ from app.routers.library import router as library_router
 from app.routers.llm import router as llm_router
 from app.routers.pipeline import router as pipeline_router
 from app.routers.director import router as director_router
+from app.routers.planner import router as planner_router
 from app.routers.record import router as record_router
 from app.routers.regenerate import router as regenerate_router
 from app.routers.script_video import router as script_video_router
@@ -85,6 +86,7 @@ app.include_router(channel_profile_router)
 app.include_router(trends_router)
 app.include_router(strategy_router)
 app.include_router(pipeline_router)
+app.include_router(planner_router)
 app.include_router(jobs_router)
 app.include_router(settings_router)
 app.include_router(llm_router)

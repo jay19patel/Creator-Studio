@@ -339,6 +339,45 @@ class PipelineRun(Base):
     updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class ContentPlan(Base):
+    """A dated series of videos made from one description (app/agents/planner.py)."""
+
+    __tablename__ = "content_plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str] = mapped_column(Text)
+    settings: Mapped[str] = mapped_column(Text)  # JSON of the form: see PlanCreate in app/routers/planner.py
+    status: Mapped[str] = mapped_column(String(16), default="planning")
+    # planning (the AI writes topics) | failed | draft (waits for Start) | active | paused
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
+
+    items: Mapped[list["PlanItem"]] = relationship(
+        back_populates="plan", cascade="all, delete-orphan", order_by="PlanItem.id"
+    )
+
+
+class PlanItem(Base):
+    """One planned video. Once started, its PipelineRun and ContentAsset hold the real state."""
+
+    __tablename__ = "plan_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("content_plans.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[int | None] = mapped_column(ForeignKey("pipeline_runs.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(255))
+    points: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of topics to cover
+    theme: Mapped[str] = mapped_column(String(255), default="")  # of its week
+    format: Mapped[str] = mapped_column(String(16), default="ai_video")  # ai_video | facecam
+    publish_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, index=True)
+    started_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)  # stays set if the run is deleted
+
+    plan: Mapped[ContentPlan] = relationship(back_populates="items")
+    run: Mapped[PipelineRun | None] = relationship()
+
+
 class ChannelStrategy(Base):
     """Onboarding answers for the Growth agent (app/agents/growth.py). One row per channel."""
 

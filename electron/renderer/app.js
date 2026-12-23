@@ -505,6 +505,7 @@ async function navigate(view, opts = {}) {
   state.view = view;
   if (opts.recordId !== undefined) state.activeRecordId = opts.recordId;
   if (opts.scriptId !== undefined) state.activeScriptId = opts.scriptId;
+  if (view === "planner") state.activePlanId = opts.planId ?? null; // the menu always opens the list
   if (opts.directorId !== undefined) state.activeDirectorId = opts.directorId;
   if (opts.videoId !== undefined) {
     state.activeCommentsVideoId = opts.videoId;
@@ -548,6 +549,13 @@ async function navigate(view, opts = {}) {
     else if (view === "director") await renderDirector(main);
     else if (view === "settings") await renderSettings(main);
     else if (view === "strategy") await renderStrategy(main);
+    else if (view === "planner") {
+      await renderPlanner(main, true);
+      if (!main.isConnected) return;
+      state.jobsTimer = setInterval(() => {
+        if (state.view === "planner") renderPlanner(main).catch(() => {});
+      }, 4000);
+    }
     else if (view === "pipeline") {
       await renderPipeline(main, true);
       if (!main.isConnected) return;
@@ -5279,6 +5287,242 @@ async function renderPipeline(root, fresh = false) {
     };
   }
   drawPipelineList(root);
+}
+
+// ---------- Planner: one description becomes a week or month of dated videos ----------
+const PLAN_LANGUAGES = [["hinglish", "Hinglish"], ["hi", "Hindi"], ["gu", "Gujarati"], ["en", "English"]];
+const PLAN_FORMATS = { ai_video: "AI video", facecam: "Facecam" };
+const PLAN_STATUS = { planning: ["Writing topics…", "badge-blue"], failed: ["Failed", "badge-red"], draft: ["Not started", ""], active: ["Running", "badge-green"], paused: ["Paused", "badge-amber"] };
+const PLAN_STATES = {
+  planned: ["Planned", ""], late: ["Late: pick a new time", "badge-red"], making: ["Being made", "badge-blue"], record: ["Record yourself", "badge-amber"],
+  approve: ["Watch and approve", "badge-amber"], make: ["Make the video", "badge-amber"], blocked: ["Needs a fix", "badge-red"], failed: ["Failed", "badge-red"],
+  scheduled: ["Scheduled on YouTube", "badge-green"], published: ["Published", "badge-green"], removed: ["Deleted in Pipeline", ""],
+};
+const planDay = (iso) => new Date(iso).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+const planTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const planBadge = ([label, cls]) => `<span class="badge ${cls}">${label}</span>`;
+const options = (pairs, selected) => pairs.map(([v, l]) => `<option value="${v}" ${String(v) === String(selected) ? "selected" : ""}>${l}</option>`).join("");
+
+async function renderPlanner(root, fresh = false) {
+  const id = state.activePlanId;
+  const data = await api(id ? `/api/plans/${id}` : "/api/plans");
+  if (state.activePlanId !== id || !root.isConnected) return; // another plan was opened while loading
+  const seen = JSON.stringify(data);
+  if (!fresh && root.dataset.seen === seen) return; // nothing changed: keep focus and scroll
+  root.dataset.seen = seen;
+  if (id) return drawPlan(root, data.plan);
+  if (fresh) drawPlanForm(root);
+  root.querySelector("#plan-list").innerHTML = data.plans.length ? data.plans.map((p) => `
+    <div class="row-item">
+      <div class="meta" style="flex:1;"><strong>${esc(p.title)}</strong>
+        <div class="hint">${p.items.length ? `${planDay(p.items[0].publish_at)} to ${planDay(p.items.at(-1).publish_at)} · ${p.items.length} videos · ${p.counts.published} published` : esc(p.error || "The AI is choosing topics")}</div></div>
+      ${p.counts.needs_you ? `<span class="badge badge-amber">${p.counts.needs_you} need you</span>` : ""}
+      ${planBadge(PLAN_STATUS[p.status])}
+      <button type="button" class="btn btn-secondary btn-sm" data-go="planner" data-go-opts='{"planId":${p.id}}'>Open</button>
+    </div>`).join("") : `<div class="empty-state"><h3>No plans yet</h3><p>Describe your first series above.</p></div>`;
+}
+
+function drawPlanForm(root) {
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  root.innerHTML = `
+    <div class="page-header"><div><h1 class="page-title">Planner</h1><p class="page-subtitle">Describe a series. The AI picks the topics, and each video is made before its day. You approve every video before it is published.</p></div></div>
+    <form class="card card-pad form" id="plan-form">
+      <div class="field"><label class="field-label" for="plan-desc">What do you want to make?</label>
+        <textarea id="plan-desc" name="description" rows="3" required minlength="3" maxlength="2000" placeholder="e.g. Python tutorial for complete beginners, with small real life examples"></textarea></div>
+      <div class="plan-fields">
+        <div class="field"><label class="field-label" for="plan-length">How long</label><select id="plan-length">${options([[7, "1 week"], [30, "1 month"], ["", "Other"]], 7)}</select></div>
+        <div class="field" id="plan-days-field" hidden><label class="field-label" for="plan-days">Days</label><input type="number" id="plan-days" min="1" max="62" value="7" /></div>
+        <div class="field"><label class="field-label" for="plan-start">Start date</label><input type="date" id="plan-start" required min="${_todayIso()}" value="${_todayIso(tomorrow)}" /></div>
+        <div class="field"><label class="field-label" for="plan-count">Videos a day</label><select id="plan-count">${options([[1, 1], [2, 2], [3, 3]], 1)}</select></div>
+        <div class="field"><label class="field-label" for="plan-format">Format</label><select id="plan-format">${options(Object.entries(PLAN_FORMATS))}</select></div>
+        <div class="field"><label class="field-label" for="plan-language">Language</label><select id="plan-language">${options(PLAN_LANGUAGES)}</select></div>
+        <div class="field"><label class="field-label" for="plan-level">Viewers</label><select id="plan-level">${options([["beginner", "Beginner"], ["intermediate", "Intermediate"], ["advanced", "Advanced"]])}</select></div>
+        <div class="field"><label class="field-label" for="plan-lead">Make each video</label><select id="plan-lead">${options([[1, "1 day before"], [2, "2 days before"], [3, "3 days before"], [7, "1 week before"]], 1)}</select></div>
+      </div>
+      <fieldset class="plan-set"><legend class="field-label">Publish time</legend><div class="plan-row" id="plan-times"></div></fieldset>
+      <fieldset class="plan-set"><legend class="field-label">Days</legend><div class="plan-row">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => `<label><input type="checkbox" name="weekday" value="${i}" checked /> ${d}</label>`).join("")}</div></fieldset>
+      <p class="hint" id="plan-sum" role="status"></p>
+      <div id="plan-alert" role="alert"></div>
+      <div><button type="submit" class="btn">${icon("calendar")}Plan my videos</button></div>
+    </form>
+    <div class="card card-pad"><h2 class="card-title" style="margin-bottom:8px;">Your plans</h2><div id="plan-list"></div></div>`;
+  const $ = (id) => root.querySelector(`#plan-${id}`);
+  const read = () => ({
+    description: $("desc").value, start_date: $("start").value, days: Number($("length").value || $("days").value),
+    weekdays: [...root.querySelectorAll("[name=weekday]:checked")].map((el) => Number(el.value)),
+    times: [...$("times").children].map((el) => el.value), format: $("format").value, language: $("language").value, level: $("level").value, lead_days: Number($("lead").value),
+  });
+  const update = () => {
+    $("days-field").hidden = Boolean($("length").value);
+    const count = Number($("count").value), times = $("times");
+    while (times.children.length > count) times.lastChild.remove();
+    while (times.children.length < count) times.insertAdjacentHTML("beforeend", `<input type="time" required aria-label="Publish time ${times.children.length + 1}" value="${["19:00", "13:00", "09:00"][times.children.length]}" />`);
+    const p = read();
+    if (!p.start_date || !(p.days > 0)) return ($("sum").textContent = "");
+    const dates = Array.from({ length: Math.min(p.days, 62) }, (_, i) => { const d = new Date(`${p.start_date}T12:00`); d.setDate(d.getDate() + i); return d; });
+    const videos = dates.filter((d) => p.weekdays.includes((d.getDay() + 6) % 7)).length * new Set(p.times).size;
+    $("sum").textContent = `${planDay(dates[0])} to ${planDay(dates.at(-1))} · ${videos} video${videos === 1 ? "" : "s"}`;
+  };
+  update();
+  $("form").oninput = update;
+  $("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const save = e.target.querySelector("[type=submit]");
+    save.disabled = true;
+    try {
+      const { plan } = await api("/api/plans", { method: "POST", body: JSON.stringify(read()) });
+      navigate("planner", { planId: plan.id });
+    } catch (err) {
+      $("alert").innerHTML = `<div class="notice bad" style="margin:0;">${esc(err.message)}</div>`;
+      save.disabled = false;
+    }
+  };
+}
+
+function drawPlan(root, plan) {
+  const base = `/api/plans/${plan.id}`;
+  const weeks = Map.groupBy(plan.items, (i) => i.theme);
+  const { all, published, scheduled, needs_you } = plan.counts;
+  root.innerHTML = `
+    <div class="page-header">
+      <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(plan.title)} ${planBadge(PLAN_STATUS[plan.status])}</h1>
+        <p class="page-subtitle">${plan.items.length ? `${planDay(plan.items[0].publish_at)} to ${planDay(plan.items.at(-1).publish_at)} · ${all} videos · ${scheduled} scheduled · ${published} published` : esc(plan.description)}</p></div>
+      <div class="page-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-go="planner">&larr; All plans</button>
+        ${plan.status === "draft" ? `<button type="button" class="btn btn-secondary btn-sm" data-plan="rewrite">New topics</button>` : ""}
+        ${plan.status === "active" ? `<button type="button" class="btn btn-secondary btn-sm" data-plan="paused">${icon("pause", 14)}Pause</button>` : ""}
+        <button type="button" class="btn btn-ghost-danger btn-sm" data-plan="delete">Delete plan</button>
+        ${["draft", "paused"].includes(plan.status) && all ? `<button type="button" class="btn btn-sm" data-plan="active">${icon("play", 14)}${plan.status === "draft" ? "Start plan" : "Continue"}</button>` : ""}
+      </div>
+    </div>
+    ${plan.status === "planning" ? `<div class="card empty-state" role="status">${emptyIcon("calendar")}<h3>The AI is choosing your topics</h3><p>A month can take several minutes with a local AI model. You can leave this page.</p></div>` : ""}
+    ${plan.status === "failed" ? `<div class="notice bad notice-row"><span>${esc(plan.error)}</span><button type="button" class="btn btn-sm" data-plan="rewrite">Try again</button></div>` : ""}
+    ${plan.status === "draft" ? `<div class="notice">Check the titles and topics. Press a box to change it. Nothing is made until you press <strong>Start plan</strong>.</div>` : ""}
+    ${plan.status === "active" ? `<p class="hint" style="margin-bottom:12px;">Videos are made while this app is open. ${needs_you ? `<strong>${needs_you} need you.</strong>` : "Nothing needs you right now."}</p>` : ""}
+    ${plan.status === "paused" ? `<div class="notice">No new videos are started. Videos that already started continue.</div>` : ""}
+    ${[...weeks.entries()].map(([theme, items], n) => `
+      ${weeks.size > 1 || theme ? `<h2 class="sub-title">${weeks.size > 1 ? `Week ${n + 1}${theme ? ": " : ""}` : ""}${esc(theme)}</h2>` : ""}
+      <div class="plan-grid">${items.map((i) => `
+        <button type="button" class="plan-box" data-item="${i.id}">
+          <span class="hint">${planDay(i.publish_at)} · ${planTime(i.publish_at)}</span>
+          <strong>${esc(i.title)}</strong>
+          <span class="hint">${icon(i.format === "facecam" ? "mic" : "film", 13)} ${PLAN_FORMATS[i.format]}</span>
+          ${planBadge(PLAN_STATES[i.state])}
+        </button>`).join("")}</div>`).join("")}`;
+  root.querySelectorAll("[data-item]").forEach((el) => { el.onclick = () => openPlanItem(root, plan, plan.items.find((i) => i.id === Number(el.dataset.item))); });
+  root.querySelectorAll("[data-plan]").forEach((el) => {
+    el.onclick = async () => {
+      const what = el.dataset.plan;
+      if (what === "delete" && !confirm("Delete this plan? Videos that already started stay in the Pipeline.")) return;
+      if (what === "rewrite" && all && !confirm("Replace all topics with new ones? Your changes are lost.")) return;
+      el.disabled = true;
+      try {
+        if (what === "delete") { await api(base, { method: "DELETE" }); return navigate("planner"); }
+        if (what === "rewrite") await api(`${base}/rewrite`, { method: "POST" });
+        else await api(base, { method: "PATCH", body: JSON.stringify({ status: what }) });
+        await renderPlanner(root, true);
+      } catch (err) { showToast(err.message, true); el.disabled = false; }
+    };
+  });
+}
+
+// One video of a plan: edit it before it starts; approve, make again or switch format after that.
+function openPlanItem(root, plan, item) {
+  document.getElementById("plan-modal")?.remove();
+  const base = `/api/plans/${plan.id}/items/${item.id}`;
+  const isNew = !item.run_id && item.state !== "removed";
+  const onYouTube = ["scheduled", "published"].includes(item.state);
+  const other = item.format === "facecam" ? "ai_video" : "facecam";
+  const at = new Date(item.late ? plan.next_free : item.publish_at);
+  const canChange = item.asset_id && !onYouTube && item.state !== "making";
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.id = "plan-modal";
+  backdrop.innerHTML = `
+    <div class="modal-card" style="max-width:560px;" role="dialog" aria-modal="true" aria-labelledby="pi-title">
+      <div class="modal-header"><div><h2 id="pi-title">${esc(item.title)}</h2><div class="hint">${planDay(item.publish_at)} · ${planTime(item.publish_at)} ${planBadge(PLAN_STATES[item.state])}</div></div>
+        <button type="button" class="modal-close" id="pi-close" aria-label="Close">&times;</button></div>
+      <form id="pi-form">
+        <div class="modal-body">
+          ${item.reason && item.state !== "approve" ? `<div class="notice" style="margin:0;">${esc(item.reason)}</div>` : ""}
+          ${item.output_path ? `<video controls preload="metadata" class="plan-video" src="${esc(`file://${encodeURI(item.output_path)}`)}"></video>` : ""}
+          ${isNew ? `
+            <div class="field"><label class="field-label" for="pi-name">Title</label><input type="text" id="pi-name" value="${esc(item.title)}" required maxlength="200" /></div>
+            <div class="field"><label class="field-label" for="pi-points">Topics to cover, one per line</label><textarea id="pi-points" rows="4">${esc(item.points.join("\n"))}</textarea></div>
+            <div class="field"><label class="field-label" for="pi-format">Format</label><select id="pi-format">${options(Object.entries(PLAN_FORMATS), item.format)}</select></div>` : ""}
+          ${onYouTube || item.state === "removed" ? "" : `
+            <div class="grid-2" style="margin-bottom:0;">
+              <div class="field"><label class="field-label" for="pi-date">${item.late ? "New publish date" : "Publish date"}</label><input type="date" id="pi-date" required min="${_todayIso()}" value="${_todayIso(at)}" /></div>
+              <div class="field"><label class="field-label" for="pi-time">Time</label><input type="time" id="pi-time" required value="${at.toTimeString().slice(0, 5)}" /></div>
+            </div>`}
+          ${canChange ? `<div class="plan-row">
+            ${item.format === "ai_video" ? `<button type="button" class="btn btn-secondary btn-sm" data-do="again">${icon("refresh", 14)}${item.output_path ? "Make again" : "Make the video"}</button>` : `<button type="button" class="btn btn-secondary btn-sm" data-do="record">${icon("mic", 14)}${item.output_path ? "Record again" : "Open teleprompter"}</button>`}
+            <button type="button" class="btn btn-secondary btn-sm" data-do="switch">Switch to ${PLAN_FORMATS[other]}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-do="director">Edit script, look or music</button></div>` : ""}
+          ${onYouTube ? `<p class="hint">This video is on YouTube. Change its time in the Calendar.</p>` : ""}
+          <div id="pi-alert" role="alert"></div>
+        </div>
+        <div class="modal-footer">
+          ${isNew || item.state === "removed" ? `<button type="button" class="btn btn-ghost-danger btn-sm" data-do="delete">Remove from plan</button>` : ""}
+          ${isNew && !item.late && ["active", "paused"].includes(plan.status) ? `<button type="button" class="btn btn-secondary btn-sm" data-do="start">Make it now</button>` : ""}
+          ${["failed", "blocked"].includes(item.state) ? `<button type="button" class="btn btn-sm" data-do="retry">Retry</button>` : ""}
+          ${onYouTube || item.state === "removed" ? "" : `<button type="submit" class="btn btn-sm ${isNew || item.late ? "" : "btn-secondary"}">${isNew ? "Save" : "Save time"}</button>`}
+          ${item.state === "approve" ? `<button type="button" class="btn btn-sm" data-do="approve" ${item.late ? "disabled" : ""}>${icon("check", 14)}Approve</button>` : ""}
+        </div>
+      </form>
+    </div>`;
+  document.body.appendChild(backdrop);
+  const close = () => { backdrop.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  backdrop.querySelector("#pi-close").onclick = close;
+  backdrop.querySelector("#pi-close").focus();
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  const buttons = () => backdrop.querySelectorAll(".btn");
+  const run = async (action, done) => {
+    const were = [...buttons()].map((b) => b.disabled);
+    buttons().forEach((b) => { b.disabled = true; });
+    backdrop.querySelector("#pi-alert").innerHTML = `<p class="hint" role="status">Working…</p>`;
+    try {
+      const result = await action();
+      close();
+      if (done) showToast(done);
+      if (result !== "left" && root.isConnected) await renderPlanner(root, true);
+    } catch (err) {
+      backdrop.querySelector("#pi-alert").innerHTML = `<div class="notice bad" style="margin:0;">${esc(err.message)}</div>`;
+      buttons().forEach((b, i) => { b.disabled = were[i]; });
+    }
+  };
+  const post = (path, body) => api(path, { method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) });
+  const go = (view, opts) => { navigate(view, opts); return "left"; };
+  const director = `/api/director/${item.asset_id}`;
+  const actions = {
+    delete: () => run(() => api(base, { method: "DELETE" }), "Removed from the plan"),
+    start: () => run(() => post(`${base}/start`), "Started"),
+    retry: () => run(() => post(`/api/pipeline/${item.run_id}/retry`), "Trying again"),
+    approve: () => run(() => post(`/api/pipeline/${item.run_id}/approve`), "Approved. Uploading to YouTube"),
+    again: () => run(() => post(`${director}/make`), "Making the video"),
+    record: () => run(() => go("record-session", { recordId: item.asset_id })),
+    director: () => run(() => go("director", { directorId: item.asset_id })),
+    switch: () => {
+      if (item.output_path && !confirm(`Switch to ${PLAN_FORMATS[other]}? The script stays, but this video is replaced.`)) return;
+      run(async () => {
+        await post(`${director}/choose`, { format: other });
+        if (other === "facecam") return go("record-session", { recordId: item.asset_id });
+        await post(`${director}/make`);
+      }, other === "facecam" ? "Ready to record" : "Making the AI video");
+    },
+  };
+  backdrop.querySelectorAll("[data-do]").forEach((el) => { el.onclick = actions[el.dataset.do]; });
+  backdrop.querySelector("#pi-form").onsubmit = (e) => {
+    e.preventDefault();
+    const val = (id) => backdrop.querySelector(`#pi-${id}`).value;
+    const picked = new Date(`${val("date")}T${val("time")}:00`);
+    const body = isNew ? { title: val("name"), format: val("format"), points: val("points").split("\n").map((p) => p.trim()).filter(Boolean) } : {};
+    if (Math.abs(picked - new Date(item.publish_at)) >= 60000) body.publish_at = picked.toISOString();
+    run(() => api(base, { method: "PATCH", body: JSON.stringify(body) }), "Saved");
+  };
 }
 
 // ---------- Settings: Voices ----------

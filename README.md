@@ -26,10 +26,11 @@ If you are stuck, press **Help** at the top right of any page. The screenshots u
   - `app/config.py`: Persists UI-configured credentials, LLM settings, auto-generated `secret_key` / `encryption_key`, and paths inside `userData/settings.json` (`~/Library/Application Support/Creator Studio/settings.json` on Mac).
   - `app/tasks.py`: one background task per job: channel sync, AI Shorts, clips and remakes from a URL, facecam editing, PDF packs, banner rotation, and copyright checks.
   - `app/agents/`: the Growth agent (video ideas) and the six-stage pipeline (Research, Script, Production, Review, Publish, Learn).
+  - `app/agents/planner.py`: turns one description into a week or month of dated videos, and starts each one's pipeline run 1 to 7 days before its publish time. You approve every video.
   - `app/studio_engine/director.py`: reads a script, suggests AI video or Facecam, and picks the look, music, library files and acting directions.
   - `app/studio_engine/voice_track.py`: the teleprompter that follows your voice. It listens offline with [Vosk](https://alphacephei.com/vosk/), matches the script by sound (Hindi, Hinglish, Gujarati, English), and lists the pauses to cut.
   - `app/studio_engine/`: narration, scene planning, HyperFrames rendering, and FFmpeg mixing.
-  - `app/scheduler.py`: runs due syncs, banner rotations, advisor briefs, idea refreshes, and pipeline stages every 30 seconds.
+  - `app/scheduler.py`: starts planned videos, and runs due syncs, banner rotations, advisor briefs, idea refreshes, and pipeline stages every 30 seconds.
 
 ## Local Development
 

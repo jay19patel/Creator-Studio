@@ -88,6 +88,7 @@ TASK_LABELS = {
     "refresh_channel_banner": "Refreshing channel banner",
     "advisor_review": "Studio advisor review",
     "refresh_ideas": "Finding new video ideas",
+    "write_plan": "Planning your videos",
     "pipeline_research": "Pipeline · Research",
     "pipeline_script": "Pipeline · Script",
     "pipeline_production": "Pipeline · Making the video",

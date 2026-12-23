@@ -32,7 +32,7 @@ from app.job_control import JobCancelled, checkpoint, report
 from app.jobs import track_job
 from app.llm import complete_with_provider, extract_json
 from app import job_control
-from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, YouTubeChannel, YouTubeVideo
+from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, PlanItem, YouTubeChannel, YouTubeVideo
 from app.studio_engine import director
 from app.tasks import (
     _ActiveTaskRegistry,
@@ -103,6 +103,12 @@ def is_due(run: PipelineRun, now: dt.datetime | None = None) -> bool:
 
 # ------------------------------------------------------------------ stage handlers
 
+def _plan_text(ck: dict) -> str:
+    """What a planned video must cover and its place in the series, or "" for a video made on its own."""
+    plan = ck.get("plan")
+    return f"{plan['brief']}\nMust cover: {'; '.join(plan['points'])}\n" if plan else ""
+
+
 def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     if "research" in ck:
         return None
@@ -110,13 +116,14 @@ def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     topic = (idea.title if idea else "") or ck.get("topic") or (asset.title if asset else "")
     if not topic:
         raise ValueError("Nothing to research: the run has no idea, asset or topic.")
-    brief: dict[str, Any] = {"topic": topic, "angle": "", "hook": "", "key_points": []}
+    brief: dict[str, Any] = {"topic": topic, "angle": "", "hook": "", "key_points": ck.get("plan", {}).get("points", [])}
     provider = "skipped"
     if asset is None:  # existing assets already carry their source material; ideas and topics need a brief
         channel = _channel(db, run.owner_id)
         try:
             raw, provider = complete_with_provider(
                 f"Plan a YouTube Short on: {topic}\n"
+                f"{_plan_text(ck)}"
                 f"{('Why this idea: ' + idea.evidence_detail) if idea else ''}\n"
                 f"{growth.strategy_context(db, channel) if channel else ''}\n\n"
                 'Reply with only JSON: {"angle": one sentence, "hook": an opening line under 15 words, "key_points": [3-4 short strings]}.',
@@ -124,7 +131,7 @@ def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
             )
             data = extract_json(raw)
             brief.update(angle=str(data.get("angle", ""))[:300], hook=str(data.get("hook", ""))[:200],
-                         key_points=[str(p)[:200] for p in data.get("key_points", [])][:4])
+                         key_points=brief["key_points"] or [str(p)[:200] for p in data.get("key_points", [])][:4])
         except Exception:
             logger.warning("pipeline_research_llm_unavailable", extra={"run_id": run.id}, exc_info=True)
             provider = "none"
@@ -143,16 +150,19 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         text, provider = complete_with_provider(
             "Write the spoken script for a 9:16 YouTube Short of 110-150 words. The first sentence is a hook. Plain "
             "sentences only — no markdown, headings, emoji, stage directions or hashtags.\n"
+            f"{_plan_text(ck)}"
             f"Topic: {brief['topic']}\nAngle: {brief['angle']}\nSuggested hook: {brief['hook']}\n"
             f"Key points: {'; '.join(brief['key_points'])}\n"
             f"{growth.strategy_context(db, channel) if channel else ''}",
-            max_tokens=450, timeout=120,
+            max_tokens=1200, timeout=120,
         )
         idea = db.get(ContentIdea, run.idea_id) if run.idea_id else None
         asset = ContentAsset(
             owner_id=run.owner_id, title=brief["topic"][:255], kind="short", source_type="script",
             script_text=text.strip(), status="draft",  # the Director picks the style
         )
+        if plan := ck.get("plan"):
+            asset.scheduled_for, asset.schedule_mode = dt.datetime.fromisoformat(plan["publish_at"]), "youtube"
         db.add(asset)
         db.flush()
         run.asset_id = asset.id
@@ -193,7 +203,9 @@ def _production(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     if ck.get("ask_format") and not director.info(asset).get("format"):
         if not director.info(asset):
             director.prepare(db, asset)
-        return Hold("awaiting_choice", "The script is ready. Choose how to make it: AI video or Facecam.")
+        if not ck.get("plan"):
+            return Hold("awaiting_choice", "The script is ready. Choose how to make it: AI video or Facecam.")
+        director.choose(db, asset, ck["plan"]["format"])
     if asset.source_type == "video_to_script" and asset.target_output == "facecam":
         return Hold("blocked", "Script is ready. Record it in Facecam (the pipeline renders AI video only), then retry.")
     if asset.source_type == "facecam_recording" and not asset.output_path:
@@ -238,6 +250,9 @@ def _publish(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         scheduled = as_utc(asset.scheduled_for)
         if scheduled is not None and scheduled > _now() + dt.timedelta(minutes=2):
             publish_at = scheduled
+        elif ck.get("plan"):
+            run.stage = S.review  # nothing is uploaded yet, so the video can still be changed
+            return Hold("blocked", "Its publish time has passed. Pick a new time in the Planner, then retry.")
         vis = asset.youtube_visibility if asset.youtube_visibility in _ALLOWED_VISIBILITY else "private"
         tags = [t.strip() for t in (asset.youtube_tags or "").replace("\n", ",").split(",") if t.strip()]
         thumb = Path(asset.thumbnail_path) if asset.thumbnail_path else None
@@ -408,7 +423,8 @@ def resume_interrupted_runs(db: Session) -> int:
 
 # ------------------------------------------------------------------ actions used by the API
 
-def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_id: int | None = None, topic: str = "") -> PipelineRun:
+def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_id: int | None = None, topic: str = "",
+              plan_item: PlanItem | None = None, plan: dict | None = None) -> PipelineRun:
     topic = topic.strip()
     if not (idea_id or asset_id or topic):
         raise ValueError("Pick an idea, an existing asset, or type a topic.")
@@ -429,8 +445,11 @@ def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_i
     ).first()
     if clash:
         raise ValueError(f"Pipeline run #{clash.id} is already active for this item.")
-    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps({"topic": topic}))
+    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps({"topic": topic, **({"plan": plan} if plan else {})}))
     db.add(run)
+    if plan_item is not None:  # same commit, so a crash can never start one planned video twice
+        db.flush()
+        plan_item.run_id, plan_item.started_at = run.id, _now()
     db.commit()
     db.refresh(run)
     enqueue(advance_run, run.id)

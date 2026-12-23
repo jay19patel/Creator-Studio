@@ -15,10 +15,11 @@ from sqlalchemy import select
 from app.advisor_agent import get_latest_advisor_brief
 from app.agents.growth import get_strategy, is_idea_refresh_active, task_refresh_ideas
 from app.agents.pipeline import advance_run, is_due
+from app.agents.planner import start_due_items, task_write_plan
 from app.config import get_settings
 from app.database import SessionLocal
 from app.date_filters import as_utc
-from app.models import PipelineRun, PipelineStage, User, YouTubeChannel
+from app.models import ContentPlan, PipelineRun, PipelineStage, User, YouTubeChannel
 from app.tasks import (
     is_banner_refresh_active,
     is_channel_sync_active,
@@ -176,6 +177,20 @@ def run_due_pipeline_stages(now: dt.datetime | None = None) -> list[int]:
     return queued_ids
 
 
+def run_due_plans(now: dt.datetime | None = None) -> list[int]:
+    """Start planned videos whose making time has come, and continue plans whose writing a restart cut off."""
+    db = SessionLocal()
+    try:
+        for plan_id in db.execute(select(ContentPlan.id).where(ContentPlan.status == "planning")).scalars():
+            enqueue(task_write_plan, plan_id)  # does nothing while it is already being written
+        return start_due_items(db, as_utc(now) or dt.datetime.now(dt.timezone.utc))
+    except Exception:
+        logger.warning("plan_schedule_check_failed", exc_info=True)
+        return []
+    finally:
+        db.close()
+
+
 def run_due_idea_generation(now: dt.datetime | None = None) -> list[int]:
     """Re-rank Growth-agent ideas for onboarded channels when idea_refresh_minutes has elapsed."""
     interval = int(getattr(get_settings(), "idea_refresh_minutes", 0) or 0)
@@ -210,6 +225,7 @@ def _scheduler_loop() -> None:
         run_due_channel_syncs()
         run_due_banner_refreshes()
         run_due_advisor_briefs()
+        run_due_plans()
         run_due_pipeline_stages()
         run_due_idea_generation()
         if _stop_event.wait(_CHECK_INTERVAL_SECONDS):
