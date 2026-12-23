@@ -48,7 +48,7 @@ def list_runs(user: User = Depends(get_current_user), db: Session = Depends(get_
 # A video made by hand (no pipeline run) still sits on the same six stages.
 _MANUAL_STAGE = {"draft": ("script", "draft"), "processing": ("production", "running"), "copyright_check": ("review", "needs_review"),
                  "ready_to_upload": ("publish", "ready"), "scheduled": ("publish", "scheduled"), "uploaded": ("learn", "published")}
-_NEEDS_YOU = {"awaiting_approval", "blocked", "failed", "needs_review", "ready"}
+_NEEDS_YOU = {"awaiting_choice", "awaiting_approval", "blocked", "failed", "needs_review", "ready"}
 
 
 @router.get("/items")

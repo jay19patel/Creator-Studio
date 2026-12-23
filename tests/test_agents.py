@@ -443,7 +443,12 @@ def test_full_pipeline_gates_publish_behind_review_and_approval(env, fakes):
     with pytest.raises(ValueError, match="already active"):
         pipeline.start_run(env.db, env.user.id, idea_id=idea.id)
 
-    run = _drive(env.db, run.id)  # research -> script -> production -> review
+    run = _drive(env.db, run.id)  # research -> script, then the user picks the format
+    assert (run.stage, run.status) == (PipelineStage.production, "awaiting_choice")
+    assert client.post(f"/api/director/{run.asset_id}/make").status_code == 400  # nothing is made before the choice
+    assert client.post(f"/api/director/{run.asset_id}/choose", json={"format": "ai_video"}).status_code == 200
+    assert client.post(f"/api/director/{run.asset_id}/make").status_code == 200
+    run = _drive(env.db, run.id)  # production -> review
     assert (run.stage, run.status) == (PipelineStage.review, "awaiting_approval")
     asset = env.db.get(ContentAsset, run.asset_id)
     assert asset.copyright_check.status == "clear" and asset.approved_at is None
@@ -535,7 +540,7 @@ def test_failed_stage_is_recorded_and_retry_resumes_from_checkpoint(env, fakes, 
     pipeline.HANDLERS[PipelineStage.research] = pipeline._research
     pipeline.retry_run(env.db, run)
     run = _drive(env.db, run.id)
-    assert researched == [] and run.stage == PipelineStage.review  # did not redo research
+    assert researched == [] and run.status == "awaiting_choice"  # did not redo research
     with pytest.raises(ValueError):
         pipeline.retry_run(env.db, run)
 

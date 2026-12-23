@@ -14,3 +14,4 @@ build/
 electron/node_modules/
 electron/dist/
 settings.json
+!.claude/settings.json

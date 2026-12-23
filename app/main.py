@@ -19,6 +19,7 @@ from app.routers.jobs import router as jobs_router
 from app.routers.library import router as library_router
 from app.routers.llm import router as llm_router
 from app.routers.pipeline import router as pipeline_router
+from app.routers.director import router as director_router
 from app.routers.record import router as record_router
 from app.routers.regenerate import router as regenerate_router
 from app.routers.script_video import router as script_video_router
@@ -77,6 +78,7 @@ app.include_router(shorts_router)
 app.include_router(regenerate_router)
 app.include_router(script_video_router)
 app.include_router(record_router)
+app.include_router(director_router)
 app.include_router(calendar_router)
 app.include_router(channel_router)
 app.include_router(channel_profile_router)

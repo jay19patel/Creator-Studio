@@ -18,4 +18,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
-      - run: node --check electron/renderer/app.js && node --check electron/main.js
+      - run: node --check electron/renderer/app.js && node --check electron/renderer/help.js && node --check electron/main.js

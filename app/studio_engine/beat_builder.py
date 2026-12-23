@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import zlib
 from typing import Any
 
 from app.config import get_settings
@@ -88,15 +89,21 @@ def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, ti
         items = [f"✓ {b[:52]}" for b in bullets]
         return {"type": "checklist", "lines": [f"# {style.replace('_', ' ').title() or 'Key points'}", *items]}, "base"
 
-    return {"type": "question", "lines": [_smart_truncate(chunk, 76), f"Step {index}"]}, "base"
+    # Plain lines: rotate the graphic from a start that depends on the title, so two videos do not share a layout.
+    words = chunk.strip(" .!?।").split()
+    size = max(1, -(-len(words) // 3))
+    parts = [_smart_truncate(" ".join(words[i : i + size]), 32) for i in range(0, len(words), size)]
+    kinds = ["question", "words", "flow"] if len(parts) > 1 else ["question"]
+    kind = kinds[(zlib.crc32(title.encode()) + index) % len(kinds)]
+    mood = ("base", "dark", "sky")[(zlib.crc32(title.encode()) // 7 + index) % 3]
+    return {"type": kind, "lines": [_smart_truncate(chunk, 76), _smart_truncate(title, 32)] if kind == "question" else parts}, mood
 
 
-def _build_beats_heuristic(title: str, script_text: str, style: str, per_line: bool = False) -> list[dict[str, Any]]:
-    if per_line:
-        # One beat per sentence, so each headline matches the file attached to that line (see scene_plan).
-        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
-        if 1 < len(sentences) <= 12:
-            return _beats_from_segments(title, sentences, style)
+def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dict[str, Any]]:
+    # One beat per sentence, so each headline matches the file attached to that line (see scene_plan).
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
+    if 1 < len(sentences) <= 12:
+        return _beats_from_segments(title, sentences, style)
     raw_segments = [seg.strip() for seg in re.split(r"\n{2,}|\n(?=(?:hook|step|point|tip|cta|fix|problem)\b)", script_text, flags=re.I) if seg.strip()]
     if len(raw_segments) == 1:
         sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(script_text) if s.strip()]
@@ -185,6 +192,33 @@ def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _vary_visuals(beats: list[dict[str, Any]], style: str) -> list[dict[str, Any]]:
+    """Let the AI pick the headline and graphic of each beat. The spoken words never change: files are timed to them."""
+    if not get_settings().llm_model:
+        return beats
+    guide = "\n".join(f"- {key}: {desc}" for key, (_, desc) in VISUALS.items() if key != "brand")
+    try:
+        raw = complete(
+            "Pick the on-screen graphic for each numbered line of a 9:16 YouTube Short. Use the language of the line, use at "
+            "least 3 different types, and never invent numbers.\n"
+            'Reply with only JSON: {"beats": [{"title": "max 6 words with *highlight*", "visual": {"type": "...", "lines": '
+            f'["..."]}}, "mood": "base|sky|dark"}}]}}, one per line, in order.\nTypes:\n{guide}\nStyle: {style}\n\n'
+            + "\n".join(f"{i + 1}. {b['say']}" for i, b in enumerate(beats)),
+            max_tokens=1500, timeout=90,
+        )
+        picked = _extract_json_object(raw).get("beats")
+        if not isinstance(picked, list) or len(picked) != len(beats):
+            raise ValueError("wrong number of beats")
+    except Exception:
+        logger.info("beat_visuals_unavailable_using_rules", exc_info=True)
+        return beats
+    out = []
+    for beat, choice in zip(beats, picked):
+        clean = _sanitize_beats([{**(choice if isinstance(choice, dict) else {}), "say": beat["say"]}])
+        out.append(clean[0] if clean and clean[0]["visual"]["type"] != "none" else beat)
+    return out
+
+
 def build_short_beats(title: str, script_text: str, *, style: str = "explainer", per_line: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """Build `(topic, beats)` for a 9:16 Short using the configured LLM or deterministic fallback.
 
@@ -192,7 +226,7 @@ def build_short_beats(title: str, script_text: str, *, style: str = "explainer",
     makes one beat per sentence, so overlays can be timed to the spoken line and match its headline."""
     topic = " ".join((title or "Creator Short").split()[:3]).strip() or "short"
     if per_line:
-        return topic, _build_beats_heuristic(title, script_text, style, per_line=True)
+        return topic, _vary_visuals(_build_beats_heuristic(title, script_text, style), style)
     if get_settings().llm_model:
         visual_guide = "\n".join(f"- {key}: {desc}" for key, (_, desc) in VISUALS.items() if key != "brand")
         prompt = (

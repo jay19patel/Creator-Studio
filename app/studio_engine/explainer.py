@@ -238,11 +238,32 @@ def video_scenes(
     return scenes
 
 
+_LOOK_FONTS = {"sans": "var(--sans)", "serif": "var(--serif)", "mono": "var(--mono)"}
+
+
+def look_css(look: dict[str, Any] | None) -> str:
+    """Overrides for style.css from one of director.LOOKS (our own constants, never user text)."""
+    if not look:
+        return ""
+    a, (top, bottom), deep = look["accent"], look["bg"], look["deep"]
+    return (
+        f"body.t-{look['theme']}{{--accent:{a};--warm:{a};--accent-soft:color-mix(in srgb,{a} 14%,var(--card));background:{bottom}}}"
+        f".t-{look['theme']} .bg{{background:linear-gradient(160deg,{top},{bottom})}}.bg .blob{{display:none}}"
+        f".mood-dark .moodbg{{background:radial-gradient(120% 80% at 50% 110%,{deep},#050506 65%)}}"
+        f".mood-dark .moodbg .arc{{border-top-color:{a};box-shadow:0 -10px 60px 6px {a}88,inset 0 30px 80px {a}44}}"
+        f".mood-sky .moodbg{{background:linear-gradient(180deg,{deep},color-mix(in srgb,{a} 70%,{deep}))}}.mood-sky .moodbg .cloud{{opacity:.12}}"
+        f".mood-dark .title em,.mood-sky .title em{{color:color-mix(in srgb,{a} 45%,#fff)}}"
+        f".title{{font-family:{_LOOK_FONTS[look['font']]}}}"
+        + (".title{letter-spacing:-.05em}.f-short .title{font-size:64px}.f-short .novis .title{font-size:88px}" if look["font"] == "mono" else "")
+    )
+
+
 def write_project(
     spec: dict[str, Any],
     project_dir: Path,
     gsap_path: Path,
     staged_files: dict[str, Path] | None = None,
+    look: dict[str, Any] | None = None,
 ) -> Path:
     """Write a self-contained HyperFrames Short project into `project_dir`."""
     assets_dir = project_dir / "assets"
@@ -269,7 +290,8 @@ def write_project(
 <meta name="viewport" content="width={width}, height={height}" />
 <title>Creator Studio Short</title>
 <link rel="stylesheet" href="assets/style.css" />
-<style>html, body, #root {{ width: {width}px; height: {height}px; }}</style>
+<style>html, body, #root {{ width: {width}px; height: {height}px; }}
+{look_css(look)}</style>
 <script src="assets/gsap.min.js"></script>
 </head>
 <body class="t-{theme} f-short">

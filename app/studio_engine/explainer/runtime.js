@@ -82,7 +82,7 @@
     (body.lastChild || body).appendChild(cur); blink(cur, c.t0, c.end);
   };
   C.question = (f, d, c) => {
-    const card = el('div', 'card question', `<div class="label">${esc(d.label || 'Interview · question')}</div>`);
+    const card = el('div', 'card question', `<div class="label">${esc(d.label || 'QUESTION')}</div>`);
     const q = el('div', 'q', plain(d.text).split(/\s+/).map((w) => `<span>${esc(w)}</span>`).join(' '));
     const ans = el('div', 'ans', '&gt;&nbsp;'); const cur = el('span', 'cursor'); ans.appendChild(cur);
     card.append(q, ans); f.appendChild(card); pop(card, c.t0);
@@ -320,8 +320,15 @@
     const a = s.start, b = s.end, last = i === P.scenes.length - 1;
     if (POST) { tl.set(sc, { autoAlpha: 1 }, a); if (!last) tl.set(sc, { autoAlpha: 0 }, b); }
     else {
-      tl.fromTo(sc, { autoAlpha: 0, filter: 'blur(14px)', scale: 1.02 }, { autoAlpha: 1, filter: 'blur(0px)', scale: 1, duration: 0.45, ease: 'power2.out' }, a);
-      if (!last) tl.to(sc, { autoAlpha: 0, filter: 'blur(14px)', scale: 0.98, duration: 0.3, ease: 'power2.in' }, b - 0.3);
+      const M = {  // how scenes change; the Director varies it per video (director.py LOOKS)
+        blur: [{ filter: 'blur(14px)', scale: 1.02 }, { filter: 'blur(14px)', scale: 0.98 }],
+        rise: [{ y: 140 }, { y: -140 }],
+        slide: [{ x: 260 }, { x: -260 }],
+        zoom: [{ scale: 0.8 }, { scale: 1.2 }],
+      }[P.motion || 'blur'];
+      const rest = { x: 0, y: 0, scale: 1, filter: 'blur(0px)' };
+      tl.fromTo(sc, { ...rest, autoAlpha: 0, ...M[0] }, { ...rest, autoAlpha: 1, duration: 0.45, ease: 'power2.out' }, a);
+      if (!last) tl.to(sc, { autoAlpha: 0, ...M[1], duration: 0.3, ease: 'power2.in' }, b - 0.3);
     }
     if (dots) { tl.set(dots.children[i], { className: 'on' }, a); if (!last) tl.set(dots.children[i], { className: '' }, b); }
     const kick = head.querySelector('.kicker'); if (kick) pop(kick, a + 0.05, { y: 12 });

@@ -140,6 +140,7 @@ def render_short_video(
     music_path: Path | None = None,
     sfx_path: Path | None = None,
     scene_media: list[dict[str, Any]] | None = None,
+    look: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render a Shorts ContentAsset into a voiced, animated 1080x1920 MP4.
 
@@ -201,7 +202,7 @@ def render_short_video(
         timing = _build_scene_timings(beats, units, end_s)
         visuals = [explainer.parse_visual(b["visual"]["type"], b["visual"]["lines"]) for b in beats]
         scenes = explainer.video_scenes(beats, visuals, timing, topic)
-        theme = beat_builder.theme_for_style(asset.style or "explainer")
+        theme = look["theme"] if look else beat_builder.theme_for_style(asset.style or "explainer")
         project_dir = explainer.write_project(
             {
                 "theme": theme,
@@ -212,9 +213,11 @@ def render_short_video(
                 "logo": "",
                 "end": end_s,
                 "scenes": scenes,
+                "motion": look["motion"] if look else "blur",
             },
             work / "hf",
             gsap_path,
+            look=look,
         )
         silent_mp4 = work / "silent.mp4"
         span(35, 85, "Rendering animation", expected_s=max(20.0, end_s * 1.1))  # ~1 s of render per second of video

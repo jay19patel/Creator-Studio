@@ -4,6 +4,7 @@ Each stage handler writes its output into `PipelineRun.checkpoint` and the run r
 next stage in the same commit, so a crash or restart resumes at the unfinished stage
 (`resume_interrupted_runs`). Handlers either finish (return None) or `Hold` the run:
   waiting            a timer (`next_run_at`) — Learn's +24h / +7d checks
+  awaiting_choice    the script is ready and the user picks AI video or facecam (the Director page)
   awaiting_approval  Review is clear and needs a human click (`approve_run`)
   blocked            needs the human to fix something, then retry
 Stages run through the same worker pools and `track_job` log as every other task.
@@ -32,7 +33,7 @@ from app.jobs import track_job
 from app.llm import complete_with_provider, extract_json
 from app import job_control
 from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, YouTubeChannel, YouTubeVideo
-from app.styles import SCRIPT_VIDEO_STYLES
+from app.studio_engine import director
 from app.tasks import (
     _ActiveTaskRegistry,
     task_check_copyright,
@@ -60,7 +61,7 @@ _running = _ActiveTaskRegistry()
 
 @dataclass
 class Hold:
-    status: str  # waiting | awaiting_approval | blocked
+    status: str  # waiting | awaiting_choice | awaiting_approval | blocked
     reason: str
     until: dt.datetime | None = None
 
@@ -150,7 +151,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         idea = db.get(ContentIdea, run.idea_id) if run.idea_id else None
         asset = ContentAsset(
             owner_id=run.owner_id, title=brief["topic"][:255], kind="short", source_type="script",
-            script_text=text.strip(), style=next(iter(SCRIPT_VIDEO_STYLES)), status="queued",
+            script_text=text.strip(), status="draft",  # the Director picks the style
         )
         db.add(asset)
         db.flush()
@@ -158,6 +159,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         if idea is not None:
             idea.status, idea.asset_id = "made", asset.id
         _provider(ck, "script", provider)
+        ck["ask_format"] = True
     elif asset.source_type == "video_to_script" and not (asset.script_text or "").strip():
         db.commit()  # release the write lock: the task below opens its own session
         task_extract_script_from_video(asset.id)
@@ -188,6 +190,10 @@ def _production(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     prod = ck.get("production")
     if prod and asset.output_path == prod["output_path"] and Path(prod["output_path"]).is_file():
         return None  # resumed after the render already finished
+    if ck.get("ask_format") and not director.info(asset).get("format"):
+        if not director.info(asset):
+            director.prepare(db, asset)
+        return Hold("awaiting_choice", "The script is ready. Choose how to make it: AI video or Facecam.")
     if asset.source_type == "video_to_script" and asset.target_output == "facecam":
         return Hold("blocked", "Script is ready. Record it in Facecam (the pipeline renders AI video only), then retry.")
     if asset.source_type == "facecam_recording" and not asset.output_path:
@@ -446,10 +452,33 @@ def approve_run(db: Session, run: PipelineRun, approved_by: str) -> PipelineRun:
 def retry_run(db: Session, run: PipelineRun) -> PipelineRun:
     if run.status not in ("failed", "blocked"):
         raise ValueError("Only failed or blocked runs can be retried.")
+    return _continue(db, run)
+
+
+def _continue(db: Session, run: PipelineRun) -> PipelineRun:
     run.status, run.error = "ready", ""
     db.commit()
     enqueue(advance_run, run.id, heavy=run.stage == S.production)
     return run
+
+
+def make_video(db: Session, asset: ContentAsset) -> PipelineRun:
+    """Make (or make again) the video for an asset whose format is chosen and whose material is ready. Continues
+    the run that waits for it, or starts one, so every video gets the same copyright check and approval."""
+    run = db.query(PipelineRun).filter(PipelineRun.asset_id == asset.id).order_by(PipelineRun.id.desc()).first()
+    if run is None or run.status == "done":
+        return start_run(db, asset.owner_id, asset_id=asset.id)
+    if run.status in ("ready", "running", "paused"):
+        raise ValueError("This video is already being made.")
+    if run.stage in (S.publish, S.learn):
+        raise ValueError("This video is already being published.")
+    if run.stage in (S.production, S.review):
+        ck = json.loads(run.checkpoint or "{}")
+        for key in ("production", "review", "hold"):
+            ck.pop(key, None)
+        run.checkpoint, run.stage = json.dumps(ck), S.production
+        asset.approved_at, asset.approved_by = None, ""  # the approval was for the old video
+    return _continue(db, run)
 
 
 def _active_job(db: Session, run: PipelineRun) -> BackgroundJob | None:

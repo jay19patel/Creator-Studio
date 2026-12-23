@@ -5,11 +5,13 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
+from app.agents.pipeline import make_video
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.media_store import asset_dir
 from app.models import ContentAsset, User
 from app.serializers import asset_to_dict
+from app.studio_engine import director
 from app.tasks import task_process_facecam_recording
 from app.worker import enqueue
 
@@ -53,7 +55,7 @@ def _owned_draft(db: Session, user: User, asset_id: int) -> ContentAsset:
 @router.get("/{asset_id}")
 def get_recording_session(asset_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     asset = _owned_draft(db, user, asset_id)
-    return {"asset": asset_to_dict(asset)}
+    return {"asset": asset_to_dict(asset), "lines": director.teleprompter_lines(asset)}
 
 
 @router.post("/{asset_id}/upload")
@@ -63,8 +65,11 @@ def upload_recording(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Stream a Facecam WebM upload directly to disk with a 500 MB cap."""
+    """Stream a recording (from the teleprompter, or a video file the user already has) to disk, 500 MB cap.
+    It is always named recording.webm; FFmpeg reads the real format from the content."""
     asset = _owned_draft(db, user, asset_id)
+    if asset.status in ("queued", "processing"):
+        raise HTTPException(status_code=409, detail="The last recording is still being edited. Wait for it to finish.")
     folder = asset_dir(asset.id, asset.title, "Recordings")
     if asset.script_text:
         (folder / "script.txt").write_text(asset.script_text, encoding="utf-8")
@@ -90,5 +95,13 @@ def upload_recording(
     asset.status = "queued"
     db.commit()
     db.refresh(asset)
-    enqueue(task_process_facecam_recording, asset.id, heavy=True)
+    if director.info(asset).get("format") == "facecam":
+        try:
+            make_video(db, asset)
+        except ValueError as exc:
+            asset.status = "draft"
+            db.commit()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    else:
+        enqueue(task_process_facecam_recording, asset.id, heavy=True)
     return {"asset": asset_to_dict(asset)}

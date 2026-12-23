@@ -32,7 +32,7 @@ _SCRIPT_SOURCE_TYPES = ("script", "facecam_recording", "news_short", "video_to_s
 class ScriptVideoCreate(BaseModel):
     script_text: str = ""
     video_url: str = ""
-    create_as: str = "ai_video"  # ai_video | facecam
+    create_as: str = "ai_video"  # ai_video | facecam | director (only save it; the Director page asks how to make it)
     style: str = ""
     title: str = ""
     length: str = "short"
@@ -171,8 +171,8 @@ def get_scenes(asset_id: int, user: User = Depends(get_current_user), db: Sessio
     The first visit plans with quick rules; "Plan with AI" refines it."""
     asset = _owned_script(db, user, asset_id)
     plan = scene_plan.load_plan(asset)
-    if plan is None and (asset.script_text or "").strip():
-        plan = scene_plan.build_plan(db, asset, use_ai=False)
+    if not (plan or {}).get("scenes") and (asset.script_text or "").strip():
+        plan = scene_plan.build_plan(db, asset, use_ai=False, keep=plan)
     return scene_plan.describe(db, plan)
 
 
@@ -493,7 +493,7 @@ def create_script_video(
             kind="short",
             source_type="video_to_script",
             source_url=video_url,
-            target_output=payload.create_as,
+            target_output="" if payload.create_as == "director" else payload.create_as,
             status="queued",
         )
         db.add(asset)
@@ -501,6 +501,14 @@ def create_script_video(
         db.refresh(asset)
         enqueue(task_extract_script_from_video, asset.id)
         return {"asset": asset_to_dict(asset), "next_view": "dashboard"}
+
+    if payload.create_as == "director":
+        asset = ContentAsset(owner_id=user.id, title=payload.title.strip() or " ".join(script_text.split()[:7])[:80], kind="short",
+                             source_type="script", script_text=script_text, status="draft")
+        db.add(asset)
+        db.commit()
+        db.refresh(asset)
+        return {"asset": asset_to_dict(asset), "next_view": "director"}
 
     if payload.create_as == "facecam":
         asset = ContentAsset(

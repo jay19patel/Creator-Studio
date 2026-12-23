@@ -327,7 +327,7 @@ class PipelineRun(Base):
         Enum(PipelineStage, native_enum=False, length=16), default=PipelineStage.research
     )
     status: Mapped[str] = mapped_column(String(24), default="ready")
-    # ready | running | waiting (timer: next_run_at) | awaiting_approval | blocked | failed | done
+    # ready | running | waiting (timer: next_run_at) | awaiting_choice | awaiting_approval | blocked | failed | done
     checkpoint: Mapped[str] = mapped_column(Text, default="{}")
     error: Mapped[str] = mapped_column(Text, default="")
     next_run_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)

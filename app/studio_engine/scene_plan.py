@@ -98,6 +98,7 @@ def build_plan(db: Session, asset: ContentAsset, *, use_ai: bool = True, keep: d
     planned_by = "rules"
     needs = rule_needs(lines, facecam)
     if use_ai and lines:
+        db.commit()  # do not hold the database while the AI thinks
         try:
             needs, planned_by = ai_needs(lines, facecam), "ai"
         except Exception:
@@ -108,6 +109,8 @@ def build_plan(db: Session, asset: ContentAsset, *, use_ai: bool = True, keep: d
     for line, need in zip(lines, needs):
         scene = {"text": line, "need": need["need"], "hint": need["hint"], "asset_id": None}
         old = previous.get(line)
+        if old and old.get("cue"):
+            scene["cue"] = old["cue"]
         if old and old.get("manual"):
             scene.update(need=old["need"], hint=old.get("hint", ""), asset_id=old.get("asset_id"), manual=True)
         elif scene["need"] != "none":
@@ -117,6 +120,8 @@ def build_plan(db: Session, asset: ContentAsset, *, use_ai: bool = True, keep: d
             used.add(scene["asset_id"])
         scenes.append(scene)
     plan = {"script_hash": script_hash(asset.script_text), "planned_by": planned_by, "scenes": scenes}
+    if (keep or {}).get("director"):
+        plan["director"] = keep["director"]  # see director.py
     asset.scene_media = json.dumps(plan)
     db.commit()
     return plan

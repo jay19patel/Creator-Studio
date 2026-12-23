@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/check_help.py\" --hook",
+            "timeout": 20,
+            "statusMessage": "Checking the in-app Help is up to date"
+          }
+        ]
+      }
+    ]
+  }
+}

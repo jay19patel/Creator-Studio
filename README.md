@@ -2,6 +2,20 @@
 
 A minimal **Electron + Python FastAPI Sidecar** desktop application for YouTube creators. No Docker, Redis, Celery, or `.env` editing required — everything is configured directly from the in-app **Setup & Settings** page.
 
+## How a video is made
+
+| | |
+|---|---|
+| **1. Give a script**<br>Type a topic and AI writes it, or paste your own words.<br><br><img src="docs/screens/1-new.webp" alt="1. Give a script"> | **2. AI video or Facecam?**<br>The Director reads the script and suggests one. You choose.<br><br><img src="docs/screens/2-choose.webp" alt="2. AI video or Facecam?"> |
+| **3a. AI video: check the plan**<br>The look, style, voice and music are already picked. Press **Make my video**.<br><br><img src="docs/screens/3-plan.webp" alt="3a. AI video: check the plan"> | **Check the files**<br>Matching library files are attached to each line. The yellow box lists what is missing.<br><br><img src="docs/screens/4-files.webp" alt="Check the files"> |
+| **3b. Facecam: read and record**<br>The yellow box shows the pose and voice for each line. You can also upload a video you already have.<br><br><img src="docs/screens/5-prompter.webp" alt="3b. Facecam: read and record"> | **4. Watch and approve**<br>The pipeline stops here after the copyright check. It uploads only after you approve.<br><br><img src="docs/screens/6-approve.webp" alt="4. Watch and approve"> |
+
+Each video gets a look that fits its topic and differs from your last videos. These scenes come from two AI videos:
+
+![Four scenes from two AI videos with different looks](docs/screens/8-result.webp)
+
+If you are stuck, press **Help** at the top right of any page. The screenshots use demo data.
+
 ## Architecture
 
 - **Desktop Shell (`electron/`)**: Electron (`main.js`, `preload.js`) manages the macOS window, camera/mic permissions, system browser OAuth, and spawns the Python FastAPI sidecar on `127.0.0.1` (preferring port `8084`).
@@ -12,6 +26,7 @@ A minimal **Electron + Python FastAPI Sidecar** desktop application for YouTube 
   - `app/config.py`: Persists UI-configured credentials, LLM settings, auto-generated `secret_key` / `encryption_key`, and paths inside `userData/settings.json` (`~/Library/Application Support/Creator Studio/settings.json` on Mac).
   - `app/tasks.py`: one background task per job: channel sync, AI Shorts, clips and remakes from a URL, facecam editing, PDF packs, banner rotation, and copyright checks.
   - `app/agents/`: the Growth agent (video ideas) and the six-stage pipeline (Research, Script, Production, Review, Publish, Learn).
+  - `app/studio_engine/director.py`: reads a script, suggests AI video or Facecam, and picks the look, music, library files and acting directions.
   - `app/studio_engine/`: narration, scene planning, HyperFrames rendering, and FFmpeg mixing.
   - `app/scheduler.py`: runs due syncs, banner rotations, advisor briefs, idea refreshes, and pipeline stages every 30 seconds.
 
@@ -23,6 +38,10 @@ make prod   # freezes the Python backend and builds the .dmg in electron/dist/
 ```
 
 Needs `uv`, Node 22.19 or later, FFmpeg (`brew install ffmpeg`) and, for local AI, [Ollama](https://ollama.com/download).
+
+### In-app Help
+
+The **Help** button shows `electron/renderer/help.js`. When the app changes, a Claude Code Stop hook (`.claude/settings.json`) asks Claude to review that file, and the tests fail until someone does. After reviewing it, run `python3 scripts/check_help.py --reviewed`.
 
 Run the tests with `.venv/bin/python -m pytest`. GitHub Actions runs them on every push.
 

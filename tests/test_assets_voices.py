@@ -279,11 +279,11 @@ def test_samples_create_editable_scripts(env):
     env.track(env.db.get(ContentAsset, created["id"]))
 
 
-def test_per_line_beats_keep_one_beat_per_sentence_and_skip_the_llm(monkeypatch):
+def test_per_line_beats_keep_one_beat_per_sentence_when_the_llm_fails(monkeypatch):
     from app.studio_engine import beat_builder
 
     monkeypatch.setattr(beat_builder, "get_settings", lambda: SimpleNamespace(llm_model="ollama/x"))
-    monkeypatch.setattr(beat_builder, "complete", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM must not run")))
+    monkeypatch.setattr(beat_builder, "complete", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("model offline")))
     script = "Line one is here. Line two is here. Line three is here. Line four is here. Line five is here. Line six. Line seven. Line eight."
     _topic, beats = beat_builder.build_short_beats("Demo", script, per_line=True)
     assert [b["say"] for b in beats][1:3] == ["Line two is here.", "Line three is here."] and len(beats) == 8

@@ -34,7 +34,7 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.studio_engine import audio_mux, media_tools, narrator, scene_plan
+from app.studio_engine import audio_mux, director, media_tools, narrator, scene_plan
 from app.studio_engine.images import generate_scene_image
 from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
@@ -181,6 +181,12 @@ def _attach_thumbnail_and_metadata(db, asset: ContentAsset) -> None:
 
 def _library_audio(db, asset: ContentAsset, kind: str) -> Path | None:
     """Rotate background music / transition sound from the Asset library (None if the library has none)."""
+    if kind == "music":
+        decided, track = director.music_for(db, asset)
+        if decided:
+            if track is not None:
+                asset_library.mark_used(db, [track])
+            return Path(track.file_path) if track is not None and Path(track.file_path).is_file() else None
     pick = asset_library.pick(db, asset.owner_id, kind, f"{asset.style} {asset.title} {asset.script_text[:300]}")
     if pick is None:
         return None
@@ -367,6 +373,7 @@ def task_render_script_video(asset_id: int) -> None:
             music_path=_library_audio(db, asset, "music"),
             sfx_path=_library_audio(db, asset, "sfx"),
             scene_media=_scene_media(db, asset),
+            look=director.look_for(db, asset),
         )
         asset.output_path = result["output_path"]
         _attach_thumbnail_and_metadata(db, asset)
@@ -557,7 +564,8 @@ def task_check_copyright(asset_id: int) -> None:
                 issues.append(f"Risky keyword(s) found: {', '.join(matched_terms)}.")
             if not (asset.title or "").strip():
                 issues.append("Title is empty.")
-            unlicensed = [m["asset"].title for m in scene_plan.attached_media(db, asset) if not m["asset"].rights_confirmed]
+            used = [m["asset"] for m in scene_plan.attached_media(db, asset)] + [t for t in [director.music_for(db, asset)[1]] if t]
+            unlicensed = [a.title for a in used if not a.rights_confirmed]
             if unlicensed:
                 issues.append(f"Confirm you own or licensed these files in the Asset library: {', '.join(unlicensed[:5])}.")
             if not asset.output_path:

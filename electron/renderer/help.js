@@ -1,0 +1,51 @@
+// Words for the Help button. Every page in navigate() needs an entry in HELP.pages, and
+// scripts/check_help.py stops Claude and the tests when the app changed but this was not reviewed.
+const HELP = {
+  // The order a video goes through. "you" marks the steps where the app waits for the user.
+  flow: [
+    { name: "Idea", text: "Topic do, apni script likho, ya YouTube link do." },
+    { name: "Script", text: "AI research karke script likhta hai. Apni script di ho to wahi use hoti hai." },
+    { name: "AI video ya Facecam?", you: true, text: "Director script padh kar ek option suggest karta hai. Final choice aapki." },
+    { name: "Files check", you: true, text: "Library ki matching photo, clip aur music pehle se select hote hain. Kuch missing ho to add karo, ya chhod do." },
+    { name: "Video banta hai", text: "AI video: voice, graphics, music. Facecam: lambe pause cut, captions, cutaways, music." },
+    { name: "Copyright check", text: "Jis file ke rights confirm nahi hain, us par video ruk jata hai." },
+    { name: "Approve", you: true, text: "Video dekho aur Approve dabao. Pipeline iske bina upload nahi karti." },
+    { name: "Upload", text: "Video YouTube par jata hai. Default private hai." },
+    { name: "Seekhna", text: "24 ghante aur 7 din baad views dekh kar app agle video ke liye lesson save karta hai." },
+  ],
+  formats: [
+    { name: "AI video", steps: ["Look, voice, music aur files check karo", "Make my video dabao", "Pipeline page par video ka wait karo"] },
+    { name: "Facecam", steps: ["Open teleprompter dabao, camera on karo", "Badi line padho. Peele box me pose aur awaaz ka tarika likha hai", "Stop, phir Use this take. Video pehle se hai to I already have the video"] },
+  ],
+  pages: {
+    dashboard: { name: "Dashboard", what: "Poore studio ka short view.", steps: ["Needs your review me dekho kya aapka wait kar raha hai", "New video se naya video shuru karo", "System status me dekho kuch setup baaki to nahi"] },
+    calendar: { name: "Calendar", what: "Kaunsa video kis din jayega.", steps: ["Din par click karo", "Checklist poori karo", "YouTube mode: video abhi private upload hota hai, time par public hota hai", "Local plan: sirf reminder, kuch upload nahi hota"] },
+    library: { name: "Content library", what: "Aapke saare Shorts, videos, scripts aur PDF ek list me.", steps: ["Search ya filter karo", "Item kholo, dekho ya edit karo"] },
+    channel: { name: "Channel analytics", what: "YouTube channel ke views, top videos aur comments.", steps: ["Settings me Google connect karo", "Tags se dekho kaunsa content chal raha hai"] },
+    "channel-profile": { name: "Channel profile", what: "Banner, description aur keywords sudharna.", steps: ["Channel sync karo", "Score aur suggestions dekho", "Naya banner ya text banao, phir YouTube par bhejo"] },
+    comments: { name: "Comments", what: "Channel ke videos par aaye comments.", steps: ["Comments padho aur agle video ke idea nikalo"] },
+    "url-video": { name: "Video from URL", what: "YouTube link se Short ya naya video.", steps: ["Link daalo", "Short clip ya poora remake chuno", "Dusre ka video ho to uske rights ka dhyan rakho"] },
+    trends: { name: "Trending & search", what: "YouTube par abhi kya chal raha hai.", steps: ["Topic search karo", "Pasand ka video seedha idea ya script me bhejo"] },
+    strategy: { name: "Strategy", what: "App ko batao aap kiske liye video banate ho.", steps: ["Niche aur audience bharo", "Video ideas dekho", "Pasand ka idea pipeline me bhejo"] },
+    pipeline: { name: "Pipeline", what: "Har video idea se upload tak yahan dikhta hai.", steps: ["New video se shuru karo", "Choose AI or Facecam dikhe to Director kholo", "Video ready ho to dekho aur Approve karo", "Fail ho to reason padho aur Retry dabao"] },
+    director: { name: "Director", what: "Script padh kar video ka poora plan banata hai.", steps: ["Script check karo, chaho to badlo", "AI video ya Facecam chuno", "Look, style, music aur files pehle se chune hain. Jo chaho badlo", "AI video: Make my video. Facecam: Open teleprompter"] },
+    "record-session": { name: "Teleprompter", what: "Aap padhte ho, app record karta hai.", steps: ["Enable camera & mic, phir Start recording. 3-2-1 ke baad shuru", "Line apne aap aage badhti hai. Speed slider se badlo", "Arrow down = agli line, arrow up = pichhli, P = pause", "Stop, video dekho, phir Use this take"] },
+    "script-detail": { name: "Script details", what: "Ek script ki saari detail: scenes, voice, thumbnail, SEO aur upload.", steps: ["Script ya files badlo", "Open Director se format aur look badlo", "Title, description aur tags check karo"] },
+    assets: { name: "Asset library", what: "Aapka music, B-roll, photo aur face clip.", steps: ["File add karo aur tags likho, jaise chart, market", "Rights confirm karo, warna copyright check video rok dega", "Tags script se match hue to Director file khud select karta hai"] },
+    files: { name: "My files", what: "App ki banayi sab files aapke computer ke ek folder me.", steps: ["File kholo ya folder dekho"] },
+    jobs: { name: "Background jobs", what: "Peeche chal raha kaam: render, sync, upload.", steps: ["Status dekho", "Pause, cancel ya retry karo"] },
+    settings: { name: "Settings", what: "App ka setup.", steps: ["Local AI (Ollama) on karo", "HyperFrames folder do, AI video ke liye zaroori", "Voice aur language chuno", "YouTube upload ke liye Google connect karo"] },
+  },
+  needs: [
+    ["AI video", "HyperFrames, Google Chrome, FFmpeg. Microsoft Edge voice ke liye internet"],
+    ["Facecam", "Camera, mic, FFmpeg"],
+    ["Achhi script aur ideas", "Ollama ya cloud AI key"],
+    ["YouTube upload", "Google connect"],
+  ],
+  faq: [
+    ["Har video same dikhega?", "Nahi. Look topic ke hisaab se chunta hai aur pichhle videos se alag rakhta hai. Chaho to khud badlo."],
+    ["File nahi hai to?", "AI video me us line par animated graphics aate hain. Facecam me aap screen par rehte ho."],
+    ["Video ruk gaya, kya karun?", "Pipeline page par reason likha hota hai. Aksar choice, rights ya approval baaki hota hai."],
+    ["AI on nahi hai to?", "Script likhne ke liye AI chahiye. Apni script do to Director simple rules se plan bana deta hai."],
+  ],
+};

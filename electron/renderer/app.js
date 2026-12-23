@@ -52,6 +52,8 @@ const state = {
   voiceAudio: null,
   activeRecordId: null,
   activeScriptId: null,
+  activeDirectorId: null,
+  directorPrefer: "",
   activeCommentsVideoId: null,
   jobsTimer: null,
   refreshAi: null,
@@ -503,6 +505,7 @@ async function navigate(view, opts = {}) {
   state.view = view;
   if (opts.recordId !== undefined) state.activeRecordId = opts.recordId;
   if (opts.scriptId !== undefined) state.activeScriptId = opts.scriptId;
+  if (opts.directorId !== undefined) state.activeDirectorId = opts.directorId;
   if (opts.videoId !== undefined) {
     state.activeCommentsVideoId = opts.videoId;
     state.commentsPage = 1;
@@ -523,7 +526,7 @@ async function navigate(view, opts = {}) {
   setActiveNav(
     view === "comments"
       ? "channel"
-      : (view === "script-detail" || view === "record-session")
+      : ["script-detail", "record-session", "director"].includes(view)
         ? "pipeline"
         : view
   );
@@ -542,6 +545,7 @@ async function navigate(view, opts = {}) {
     else if (view === "script-detail") await renderScriptDetail(main);
     else if (view === "url-video") renderUrlVideo(main);
     else if (view === "record-session") await renderRecordSession(main);
+    else if (view === "director") await renderDirector(main);
     else if (view === "settings") await renderSettings(main);
     else if (view === "strategy") await renderStrategy(main);
     else if (view === "pipeline") {
@@ -815,10 +819,10 @@ async function renderDashboard(root) {
 async function renderReviewQueue(el, assets) {
   const runs = (await api("/api/pipeline").catch(() => ({ runs: [] }))).runs || [];
   const thumbOf = Object.fromEntries(assets.map((a) => [a.id, a.thumbnail_path]));
-  const waiting = runs.filter((r) => r.stage === "review" && r.status === "awaiting_approval");
+  const waiting = runs.filter((r) => ["awaiting_approval", "awaiting_choice"].includes(r.status));
   const inRuns = new Set(waiting.map((r) => r.asset_id));
   const items = [
-    ...waiting.map((r) => ({ title: r.title, thumb: thumbOf[r.asset_id] || "", badge: `<span class="status-pill status-queued">Awaiting approval</span>`, go: () => navigate("pipeline", { pipelineTab: "all" }) })),
+    ...waiting.map((r) => ({ title: r.title, thumb: thumbOf[r.asset_id] || "", badge: `<span class="status-pill status-queued">${r.status === "awaiting_choice" ? "Choose AI or Facecam" : "Awaiting approval"}</span>`, go: () => (r.status === "awaiting_choice" ? navigate("director", { directorId: r.asset_id }) : navigate("pipeline", { pipelineTab: "all" })) })),
     ...assets.filter((a) => ["copyright_check", "ready_to_upload"].includes(a.pipeline_stage) && !inRuns.has(a.id)).map((a) => ({
       title: a.title, thumb: a.thumbnail_path, badge: _pipelineStageBadge(a),
       go: () => { state.tabs[`script-${a.id}`] = "reviewing"; navigate("script-detail", { scriptId: a.id }); },
@@ -3630,6 +3634,7 @@ async function renderScriptDetail(root) {
         <p class="page-subtitle tabular-nums" id="sd-subtitle">${words} words · ~${estSec(150)}s read · Updated ${fmtDate(script.updated_at)}</p>
       </div>
       <div class="page-actions" style="align-items:center;">
+        ${script.kind === "short" && words && !script.youtube_video_id && !(runActive && ["running", "ready"].includes(run.status)) ? directorButton(script.id, "Open Director") : ""}
         <button type="button" class="btn btn-secondary btn-sm" id="sd-copy">Copy script</button>
         <button type="button" class="btn btn-ghost-danger btn-sm" id="sd-delete">Delete</button>
         <button type="button" class="btn btn-sm" id="sd-save-top">Save changes</button>
@@ -4181,34 +4186,207 @@ async function renderCutawaysCard(el, id) {
   };
 }
 
-async function renderRecordSession(root) {
-  const { asset } = await api(`/api/record/${state.activeRecordId}`);
+// Sends a take (or a video the user already has) to be edited: pauses cut, captions, cutaways, music.
+async function uploadTake(id, blob, name) {
+  const form = new FormData();
+  form.append("video", blob, name);
+  await api(`/api/record/${id}/upload`, { method: "POST", body: form });
+  state.unsavedRecording = false;
+  showToast("Got it. Editing your video now");
+  navigate("pipeline", { pipelineTab: "all" });
+}
+
+// ---------- Director: AI video or Facecam, with everything already picked ----------
+async function renderDirector(root) {
+  const id = state.activeDirectorId;
+  const base = `/api/director/${id}`;
+  const busy = (msg) => { root.innerHTML = `<div class="empty-state" role="status">${emptyIcon("film")}<h3>${esc(msg)}</h3><p class="hint">This can take about a minute with a local AI model.</p></div>`; };
+  let data = await api(base);
+  if (!data.brief.directed) {
+    busy("The Director is reading your script…");
+    data = await api(`${base}/prepare`, { method: "POST" });
+  }
+  if (state.directorPrefer && !data.brief.format) {
+    busy("Planning your shoot…");
+    data = await api(`${base}/choose`, { method: "POST", body: JSON.stringify({ format: state.directorPrefer }) });
+  }
+  state.directorPrefer = "";
+  if (root.isConnected) drawDirector(root, base, data, busy);
+}
+
+function drawDirector(root, base, { script, brief: b }, busy) {
+  const id = script.id;
+  const option = (key, ic, title, points) => `
+    <button type="button" class="start-card director-option ${b.format === key ? "active" : ""}" data-format="${key}" aria-pressed="${b.format === key}">
+      <span class="start-icon">${icon(ic, 22)}</span>
+      <strong>${title} ${b.recommended === key ? `<span class="badge badge-green">Director's pick</span>` : ""}</strong>
+      <span class="hint">${points}</span>
+      ${b.recommended === key ? `<span class="director-reason">${esc(b.reason)}</span>` : ""}
+    </button>`;
+  const looks = [...b.looks].sort((x, y) => y.fits - x.fits);
   root.innerHTML = `
     <div class="page-header">
-      <div><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Mirrored preview — saved recording is un-mirrored 9:16.</p></div>
-      <button class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${asset.id}}'>&larr; Back to script</button>
+      <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(script.title)}</h1><p class="page-subtitle tabular-nums">${script.word_count} words · about ${script.estimated_seconds}s · Tone: ${esc(b.tone)}</p></div>
+      <button type="button" class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${id}}'>Script details</button>
+    </div>
+    <details class="card director-script" ${b.format ? "" : "open"}>
+      <summary>Script</summary>
+      <div class="director-script-body">
+        <textarea id="dir-script" rows="8" aria-label="Script">${esc(script.script_text)}</textarea>
+        <button type="button" class="btn btn-secondary btn-sm" id="dir-save">Save script and plan again</button>
+      </div>
+    </details>
+    <h2 class="section-title director-q">How do you want to make it?</h2>
+    <div class="director-options">
+      ${option("ai_video", "sparkles", "AI video", "AI voice, graphics and music. You only check the files and press Make.")}
+      ${option("facecam", "mic", "Facecam", "You read the script like a teleprompter. The app tells you the pose, then edits it.")}
+    </div>
+    ${b.stale ? `<div class="notice notice-row"><span>The script changed after this plan.</span><button type="button" class="btn btn-secondary btn-sm" data-format="${b.format}">Plan again</button></div>` : ""}
+    ${!b.format ? "" : `
+      ${b.format === "ai_video" ? `
+        <div class="card card-pad">
+          <h2 class="card-title">Look</h2>
+          <p class="hint">Picked for this topic, and different from your last videos.</p>
+          <div class="look-grid" role="group" aria-label="Look">${looks.map((l) => `
+            <button type="button" class="look ${l.key === b.look ? "active" : ""}" data-look="${l.key}" aria-pressed="${l.key === b.look}">
+              <span class="look-swatch" style="background:linear-gradient(160deg,${l.bg[0]},${l.bg[1]});color:${l.accent}">Aa</span><span>${esc(l.label)}</span>
+            </button>`).join("")}</div>
+          <div class="field" style="margin-top:14px;max-width:420px;"><label class="field-label" for="dir-style">Style</label>
+            <select id="dir-style">${Object.keys(b.styles).map((k) => `<option value="${k}" ${k === b.style ? "selected" : ""}>${esc(k.replace(/_/g, " "))}</option>`).join("")}</select></div>
+        </div>
+        <div class="card card-pad"><h2 class="card-title" style="margin-bottom:10px;">Voice</h2><div id="dir-voice"><p class="hint">Loading…</p></div></div>` : `
+        <div class="card card-pad">
+          <h2 class="card-title">Your directions</h2>
+          <p class="hint">You will see these on the teleprompter too. Before you start: face a window or lamp, camera at eye level, quiet room.</p>
+          <ol class="shot-list">${b.lines.map((l) => `<li><strong>${esc(l.text)}</strong><span>${icon("user", 14)}${esc(l.pose)}</span><span>${icon("mic", 14)}${esc(l.voice)}</span></li>`).join("")}</ol>
+        </div>`}
+      <div class="card card-pad">
+        <h2 class="card-title">Background music</h2>
+        ${b.music.length ? `
+          <select id="dir-music" aria-label="Background music" style="max-width:420px;margin-top:10px;">
+            ${b.music_id === null ? `<option value="" selected>Automatic, from your library</option>` : ""}
+            ${b.music.map((m) => `<option value="${m.id}" ${m.id === b.music_id ? "selected" : ""}>${esc(m.title)}</option>`).join("")}
+            <option value="0" ${b.music_id === 0 ? "selected" : ""}>No music</option>
+          </select>
+          ${b.music_rights_ok ? "" : `<div class="notice notice-row" style="margin-top:10px;"><span>Do you own this track or have a licence for it? The copyright check stops the video until you confirm.</span><button type="button" class="btn btn-secondary btn-sm" id="dir-rights">Yes, I have the rights</button></div>`}`
+        : `<div class="notice-row" style="margin-top:8px;"><span class="hint">Your library has no music, so the video will have none.</span><button type="button" class="btn btn-secondary btn-sm" data-go="assets">${icon("upload", 14)}Add music</button></div>`}
+      </div>
+      <div class="card card-pad">
+        <h2 class="card-title">Pictures and clips</h2>
+        <p class="hint" style="margin-bottom:10px;">Matching files from your library are already selected. Missing files are optional: ${b.format === "ai_video" ? "those lines get animated graphics" : "you stay on screen for those lines"}.</p>
+        <div id="sd-scenes-body"><p class="hint">Loading…</p></div>
+      </div>
+      <div class="director-bar">
+        ${b.format === "ai_video"
+          ? `<button type="button" class="btn" id="dir-make">${icon("play")}${script.output_path ? "Make it again" : "Make my video"}</button>`
+          : `<button type="button" class="btn" data-go="record-session" data-go-opts='{"recordId":${id}}'>${icon("mic")}Open teleprompter</button>
+             <button type="button" class="btn btn-secondary" id="dir-have">${icon("upload")}I already have the video</button>
+             <input type="file" id="dir-file" accept="video/*" hidden />`}
+        <span class="hint">Next: copyright check, then you approve. Nothing goes to YouTube before that.</span>
+      </div>`}`;
+
+  // Runs a change and redraws; on failure the page stays as it was.
+  const act = async (msg, fn) => {
+    if (msg) busy(msg);
+    let next = { script, brief: b };
+    try { next = await fn(); } catch (err) { showToast(err.message, true); }
+    if (root.isConnected) drawDirector(root, base, next, busy);
+  };
+  const patch = (body) => act("", () => api(base, { method: "PATCH", body: JSON.stringify(body) }));
+  root.querySelectorAll("[data-format]").forEach((el) => {
+    el.onclick = () => {
+      if (el.dataset.format === b.format && !b.stale) return;
+      if (b.format && el.dataset.format !== b.format && script.output_path && !confirm("Change the format? The video made so far will be replaced.")) return;
+      act("Planning your video…", () => api(`${base}/choose`, { method: "POST", body: JSON.stringify({ format: el.dataset.format }) }));
+    };
+  });
+  root.querySelector("#dir-save").onclick = () => {
+    const script_text = root.querySelector("#dir-script").value.trim();
+    if (!script_text) return showToast("The script is empty.", true);
+    act("The Director is reading your script…", async () => {
+      await api(`/api/scripts/${id}`, { method: "PATCH", body: JSON.stringify({ script_text }) });
+      return api(`${base}/prepare`, { method: "POST" });
+    });
+  };
+  if (!b.format) return;
+  renderScenesCard(root, script, `director-${id}`);
+  root.querySelectorAll("[data-look]").forEach((el) => { el.onclick = () => patch({ look: el.dataset.look }); });
+  const onChange = (sel, key) => { const el = root.querySelector(sel); if (el) el.onchange = () => patch({ [key]: key === "music_id" ? Number(el.value) : el.value }); };
+  onChange("#dir-style", "style");
+  onChange("#dir-music", "music_id");
+  const rights = root.querySelector("#dir-rights");
+  if (rights) rights.onclick = () => act("", async () => {
+    await api(`/api/assets/${b.music_id}`, { method: "PATCH", body: JSON.stringify({ rights_confirmed: true }) });
+    return api(base);
+  });
+  if (b.format === "ai_video") {
+    renderVoicePlan(root.querySelector("#dir-voice"), script.script_text);
+    const make = root.querySelector("#dir-make");
+    make.onclick = async () => {
+      make.disabled = true;
+      try {
+        await api(`${base}/make`, { method: "POST" });
+        showToast("Making your video");
+        navigate("pipeline", { pipelineTab: "all" });
+      } catch (err) { showToast(err.message, true); make.disabled = false; }
+    };
+    return;
+  }
+  const have = root.querySelector("#dir-have"), file = root.querySelector("#dir-file");
+  have.onclick = () => file.click();
+  file.onchange = async () => {
+    const video = file.files[0];
+    file.value = "";
+    if (!video) return;
+    have.disabled = true;
+    have.textContent = "Uploading…";
+    try { await uploadTake(id, video, video.name); } catch (err) {
+      showToast(err.message, true);
+      have.disabled = false;
+      have.textContent = "I already have the video";
+    }
+  };
+}
+
+async function renderRecordSession(root) {
+  const { asset, lines } = await api(`/api/record/${state.activeRecordId}`);
+  root.innerHTML = `
+    <div class="page-header">
+      <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Read the big line. Follow the direction above it.</p></div>
+      <button class="btn btn-secondary btn-sm" data-go="director" data-go-opts='{"directorId":${asset.id}}'>&larr; Back to Director</button>
     </div>
     <div class="split">
       <div class="card card-pad" style="text-align:center;">
         <div class="recorder-stage">
           <video id="rec-preview" autoplay muted playsinline></video>
-          <div class="teleprompter" id="rec-prompter"><div class="teleprompter-text" id="rec-text">${esc(asset.script_text)}</div></div>
+          <div class="teleprompter">
+            <div class="tp-cue" id="tp-cue"></div>
+            <div class="tp-lines" id="rec-text"></div>
+            <div class="tp-count" id="tp-count" hidden></div>
+            <div class="tp-bar"><i id="tp-bar"></i></div>
+          </div>
         </div>
         <div style="display:flex;gap:8px;justify-content:center;margin-top:14px;flex-wrap:wrap;">
           <button class="btn btn-secondary" id="btn-cam">Enable camera &amp; mic</button>
           <button class="btn btn-danger" id="btn-rec-start" disabled>Start recording</button>
           <button class="btn btn-secondary" id="btn-rec-stop" disabled>Stop</button>
         </div>
-        <p class="hint" id="rec-status" style="margin-top:10px;"></p>
+        <p class="hint" id="rec-status" role="status" style="margin-top:10px;"></p>
       </div>
       <div class="card card-pad">
-        <h3 class="card-title" style="margin-bottom:12px;">Teleprompter &amp; Upload</h3>
-        <div class="field" style="margin-bottom:12px;"><label class="field-label">Scroll speed</label><input id="rec-speed" type="range" min="1" max="10" value="4" /></div>
-        <div class="field" style="margin-bottom:14px;"><label class="field-label">Font size</label><input id="rec-font" type="range" min="16" max="34" value="22" /></div>
+        <h3 class="card-title" style="margin-bottom:12px;">Teleprompter</h3>
+        <div class="tp-controls">
+          <button type="button" class="btn btn-secondary btn-sm" id="tp-prev">Previous line</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="tp-pause">Pause lines</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="tp-next">Next line</button>
+        </div>
+        <p class="hint" style="margin:6px 0 14px;">Keys: arrow down = next line, arrow up = go back, P = pause. Made a mistake? Stop and record again; only the take you choose is used.</p>
+        <div class="field" style="margin-bottom:12px;"><label class="field-label" for="rec-speed"><span>Reading speed</span><span class="hint" id="rec-wpm"></span></label><input id="rec-speed" type="range" min="80" max="220" step="10" value="140" /></div>
+        <div class="field" style="margin-bottom:14px;"><label class="field-label" for="rec-font">Font size</label><input id="rec-font" type="range" min="16" max="38" value="26" /></div>
         <video id="rec-playback" controls style="display:none;width:100%;border-radius:8px;margin-bottom:12px;background:#000;"></video>
         <div id="rec-alert" role="alert"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn" id="btn-rec-upload" style="display:none;">Upload &amp; process</button>
+          <button class="btn" id="btn-rec-upload" style="display:none;">Use this take</button>
           <button class="btn btn-secondary" id="btn-rec-save" style="display:none;">Save a copy</button>
         </div>
       </div>
@@ -4217,7 +4395,40 @@ async function renderRecordSession(root) {
   `;
   renderCutawaysCard(document.getElementById("rec-cutaways"), asset.id);
 
-  let stream, recorder, chunks = [], timer, playbackUrl = null;
+  // Line-by-line prompter: each line stays for as long as it takes to say at the chosen speed.
+  let line = 0, lineTimer = null, countTimer = null, running = false, paused = false;
+  const cueEl = document.getElementById("tp-cue"), barEl = document.getElementById("tp-bar"), countEl = document.getElementById("tp-count");
+  const speedEl = document.getElementById("rec-speed"), wpmEl = document.getElementById("rec-wpm"), pauseBtn = document.getElementById("tp-pause");
+  const lineMs = () => Math.max(1200, (lines[line].text.split(/\s+/).length / Number(speedEl.value)) * 60000 + 500);
+  const showLine = (n) => {
+    line = Math.max(0, Math.min(lines.length - 1, n));
+    const l = lines[line];
+    cueEl.innerHTML = `<b>${esc(l.pose)}</b><span>${esc(l.voice)}</span>`;
+    textEl.innerHTML = `<p class="tp-now">${esc(l.text)}</p>${lines[line + 1] ? `<p class="tp-next">${esc(lines[line + 1].text)}</p>` : ""}`;
+    clearTimeout(lineTimer);
+    barEl.style.transition = "none";
+    barEl.style.width = "0";
+    if (!running || paused) return;
+    const ms = lineMs();
+    void barEl.offsetWidth; // restart the progress bar
+    barEl.style.transition = `width ${ms}ms linear`;
+    barEl.style.width = "100%";
+    if (line < lines.length - 1) lineTimer = setTimeout(() => showLine(line + 1), ms);
+  };
+  const setPaused = (on) => { paused = on; pauseBtn.textContent = on ? "Continue lines" : "Pause lines"; showLine(line); };
+  const stopLines = () => { running = false; clearTimeout(lineTimer); clearInterval(countTimer); countEl.hidden = true; };
+  document.getElementById("tp-prev").onclick = () => showLine(line - 1);
+  document.getElementById("tp-next").onclick = () => showLine(line + 1);
+  pauseBtn.onclick = () => setPaused(!paused);
+  const onKey = (e) => {
+    if (!root.isConnected) return document.removeEventListener("keydown", onKey);
+    if (e.target.matches?.("input, textarea, select")) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); showLine(line + step); } else if (e.key.toLowerCase() === "p" && !e.metaKey && !e.ctrlKey) setPaused(!paused);
+  };
+  document.addEventListener("keydown", onKey);
+
+  let stream, recorder, chunks = [], playbackUrl = null;
   const revokePlayback = () => {
     if (playbackUrl) {
       URL.revokeObjectURL(playbackUrl);
@@ -4225,7 +4436,6 @@ async function renderRecordSession(root) {
     }
   };
   const preview = document.getElementById("rec-preview");
-  const prompter = document.getElementById("rec-prompter");
   const textEl = document.getElementById("rec-text");
   const statusEl = document.getElementById("rec-status");
   const playback = document.getElementById("rec-playback");
@@ -4245,7 +4455,7 @@ async function renderRecordSession(root) {
   // Stops every camera/mic track so the green camera light really turns off.
   const stopCamera = () => {
     if (recorder && recorder.state === "recording") recorder.stop();
-    clearInterval(timer);
+    stopLines();
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
     preview.srcObject = null;
@@ -4256,6 +4466,9 @@ async function renderRecordSession(root) {
   state.stopCamera = () => { stopCamera(); revokePlayback(); };
 
   document.getElementById("rec-font").oninput = (e) => { textEl.style.fontSize = `${e.target.value}px`; };
+  speedEl.oninput = () => { wpmEl.textContent = `${speedEl.value} words a minute`; };
+  speedEl.oninput();
+  showLine(0);
   btnCam.onclick = async () => {
     if (stream) {
       stopCamera();
@@ -4272,7 +4485,8 @@ async function renderRecordSession(root) {
       statusEl.textContent = `Camera error: ${err.message}`;
     }
   };
-  btnStart.onclick = () => {
+  const startTake = () => {
+    if (!stream) return;
     chunks = [];
     recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8,opus" });
     recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
@@ -4289,36 +4503,47 @@ async function renderRecordSession(root) {
         btnUpload.textContent = "Uploading…";
         alertEl.innerHTML = "";
         stopCamera();
-        const form = new FormData();
-        form.append("video", blob, "recording.webm");
         try {
-          await api(`/api/record/${asset.id}/upload`, { method: "POST", body: form });
+          await uploadTake(asset.id, blob, "recording.webm");
         } catch (err) {
           alertEl.innerHTML = `<div class="notice bad">Upload failed: ${esc(err.message)} Your recording is still here. Try again, or save a copy first.</div>`;
           btnSave.style.display = "inline-flex";
           btnUpload.disabled = false;
           btnUpload.textContent = "Try upload again";
-          return;
         }
-        state.unsavedRecording = false;
-        showToast("Recording uploaded & queued");
-        navigate("dashboard");
       };
     };
     recorder.start();
     state.unsavedRecording = true;
-    prompter.scrollTop = 0;
-    timer = setInterval(() => { prompter.scrollTop += Number(document.getElementById("rec-speed").value); }, 100);
-    btnStart.disabled = true;
+    running = true;
+    paused = false;
+    setPaused(false);
     btnStop.disabled = false;
-    statusEl.textContent = "Recording...";
+    statusEl.textContent = "Recording. Press Stop after the last line.";
+  };
+  btnStart.onclick = () => {
+    btnStart.disabled = true;
+    showLine(0);
+    let n = 3;
+    countEl.hidden = false;
+    countEl.textContent = n;
+    statusEl.textContent = "Get ready. Look at the camera.";
+    countTimer = setInterval(() => {
+      n -= 1;
+      countEl.textContent = n;
+      if (n > 0) return;
+      clearInterval(countTimer);
+      countEl.hidden = true;
+      startTake();
+    }, 1000);
   };
   btnStop.onclick = () => {
     recorder.stop();
-    clearInterval(timer);
+    stopLines();
+    showLine(0);
     btnStop.disabled = true;
     btnStart.disabled = false;
-    statusEl.textContent = "Stopped. Review on the right, then upload. The camera stays on until you press Turn off camera or leave this page.";
+    statusEl.textContent = "Stopped. Watch it on the right. Use this take, or record again. The camera stays on until you press Turn off camera or leave this page.";
   };
 }
 
@@ -4647,7 +4872,7 @@ const PIPELINE_STEPS = ["research", "script", "production", "review", "publish",
 const PIPE_STATUS_CLS = {
   done: "status-done", published: "status-done", scheduled: "status-done",
   failed: "status-failed", blocked: "status-failed", running: "status-running", paused: "status-paused",
-  ready: "status-queued", waiting: "status-queued", awaiting_approval: "status-queued", needs_review: "status-queued",
+  ready: "status-queued", waiting: "status-queued", awaiting_choice: "status-queued", awaiting_approval: "status-queued", needs_review: "status-queued",
 };
 const PIPE_CONFIRM = {
   approve: "Approve this video for publishing?\n\nThis lets the pipeline upload it to YouTube (visibility per the asset's setting, private by default).",
@@ -4718,6 +4943,16 @@ function bindPipelineActions(el, after) {
   });
 }
 
+// Shorts made from a script, before they are on their way to YouTube.
+function directable(i) {
+  return i.asset_id && i.kind === "short" && !i.source_type.startsWith("youtube_url")
+    && ["script", "production", "review"].includes(i.stage) && !["running", "ready", "paused"].includes(i.status);
+}
+
+function directorButton(id, label) {
+  return `<button type="button" class="btn btn-sm" data-go="director" data-go-opts='{"directorId":${Number(id)}}'>${icon("film", 14)}${label}</button>`;
+}
+
 function pipelineItemHtml(i) {
   return `
     <div class="pipe-item ${i.needs_you ? "needs-you" : ""}">
@@ -4737,9 +4972,9 @@ function pipelineItemHtml(i) {
         ${i.error ? `<p class="hint" style="color:var(--red);">${esc(i.error)}</p>` : ""}
         ${i.lesson ? lessonHtml(i.lesson, i.performance) : ""}
         <div class="idea-actions" style="justify-content:flex-start;margin-top:10px;">
+          ${directable(i) ? directorButton(i.asset_id, i.status === "awaiting_choice" ? "Choose AI or Facecam" : "Open Director") : ""}
           ${i.asset_id ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-open="${esc(i.asset_id)}">${icon("eye", 14)}Open</button>` : ""}
           ${i.mode === "auto" && i.run_id ? pipelineActionsHtml(i.run_id, i.stage, i.status) : ""}
-          ${i.mode === "manual" && i.status === "draft" ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-act="adopt" data-id="${esc(i.asset_id)}">${icon("sparkles", 14)}Let the pipeline finish it</button>` : ""}
         </div>
       </div>
     </div>`;
@@ -4770,7 +5005,7 @@ function drawPipelineList(root) {
 const PIPELINE_EXPLAINER = [
   ["Research", "AI plans the video: angle, hook and key points, using your Strategy and what worked before."],
   ["Script", "Writes the 110-150 word spoken script (or pulls it from a reference video)."],
-  ["Production", "Makes the video: voice-over, visuals, music, thumbnail, title, description and tags."],
+  ["Production", "The Director STOPS and asks you: AI video or Facecam? Then it makes or edits the video, with music, thumbnail and tags."],
   ["Review", "Runs the copyright check. If it is clear, the run STOPS and waits for you."],
   ["Publish", "Only after you press Approve: uploads to YouTube (private unless you set otherwise)."],
   ["Learn", "After 24 hours and 7 days it reads the real stats, compares them to your channel average and saves a lesson."],
@@ -4782,8 +5017,8 @@ const PIPELINE_EXAMPLE_TOPICS = [
   "What is stop-loss and why you should never remove it",
 ];
 const NEW_VIDEO_STARTS = [
-  ["topic", "sparkles", "AI makes it from a topic", "Research, script and video run on their own. You approve before upload."],
-  ["own", "edit", "Write your own script", "Type or paste the words, then make an AI video or record yourself."],
+  ["topic", "sparkles", "AI makes it from a topic", "It writes the script, then asks: AI video or Facecam? You approve before upload."],
+  ["own", "edit", "Write your own script", "Paste the words. The Director plans an AI video or guides you on camera."],
   ["url", "link", "From a video URL", "Cut a Short from a YouTube link, or rebuild it as a new video."],
   ["sample", "file", "Start from a sample", "A ready script to try voices and visuals."],
 ];
@@ -4795,7 +5030,6 @@ async function renderPipeline(root, fresh = false) {
   state.pipelineData = data;
   if (fresh) {
     const active = state.tabs.pipeline || "all";
-    const styles = state.bootstrap?.styles || {};
     const initUrl = state.prefillUrl || "";
     const initTitle = state.prefillTitle || "";
     const initMode = state.defaultScriptCreateAs || "ai_video";
@@ -4856,22 +5090,8 @@ async function renderPipeline(root, fresh = false) {
                 <textarea name="script_text" id="script-input" rows="7" placeholder="Leave empty if extracting from a video URL below"></textarea>
               </div>
               <div class="field"><label class="field-label" for="script-url">...or extract from reference video URL</label><input type="url" id="script-url" name="video_url" value="${esc(initUrl)}" placeholder="https://youtube.com/watch?v=..." /></div>
-              <div class="grid-2" style="margin-bottom:0;">
-                <div class="field">
-                  <label class="field-label" for="script-create-as">Create as</label>
-                  <select name="create_as" id="script-create-as">
-                    <option value="ai_video" ${initMode === "ai_video" ? "selected" : ""}>AI video Short (voice + visuals)</option>
-                    <option value="facecam" ${initMode === "facecam" ? "selected" : ""}>Facecam recording (teleprompter)</option>
-                  </select>
-                </div>
-                <div class="field" id="script-style-wrap">
-                  <label class="field-label" for="script-style">Style</label>
-                  <select name="style" id="script-style">
-                    ${Object.entries(styles).map(([k, d]) => `<option value="${esc(k)}">${esc(k.replace(/_/g, " "))} — ${esc(d)}</option>`).join("")}
-                  </select>
-                </div>
-              </div>
-              <button type="submit" class="btn">${icon("plus")}Create</button>
+              <input type="hidden" name="create_as" value="director" />
+              <button type="submit" class="btn">${icon("film")}Continue to Director</button>
             </form>
           </div>
         </div>
@@ -4917,15 +5137,12 @@ async function renderPipeline(root, fresh = false) {
       const words = box.value.trim() ? box.value.trim().split(/\s+/).length : 0;
       wc.textContent = `${words} words · ~${Math.round((words / 150) * 60)}s`;
     };
-    const modeSel = root.querySelector("#script-create-as");
-    const toggleStyle = () => { root.querySelector("#script-style-wrap").hidden = modeSel.value === "facecam"; };
-    modeSel.onchange = toggleStyle;
-    toggleStyle();
     root.querySelector("#script-form").onsubmit = async (e) => {
       e.preventDefault();
       try {
         const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(e.target).entries())) });
-        if (res.next_view === "record") navigate("record-session", { recordId: res.asset.id });
+        state.directorPrefer = initMode === "facecam" ? "facecam" : "";
+        if (res.next_view === "director") navigate("director", { directorId: res.asset.id });
         else navigate("script-detail", { scriptId: res.asset.id });
       } catch (err) { showToast(err.message, true); }
     };
@@ -5666,6 +5883,37 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.matches("[data-go][role=link]")) e.target.click();
   if (e.key === "Escape") [...document.querySelectorAll(".modal-backdrop .modal-close")].pop()?.click();
 });
+
+// ---------- Help (words live in help.js) ----------
+function openHelp() {
+  document.getElementById("help-modal")?.remove();
+  const steps = (list) => `<ol class="help-steps">${list.map((s) => `<li>${esc(s)}</li>`).join("")}</ol>`;
+  const page = HELP.pages[state.view];
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.id = "help-modal";
+  backdrop.innerHTML = `
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="modal-header"><h2 id="help-title">Help</h2><button type="button" class="modal-close" aria-label="Close">&times;</button></div>
+      <div class="modal-body help-body">
+        ${page ? `<section class="help-here"><h3>Is page par: ${esc(page.name)}</h3><p>${esc(page.what)}</p>${steps(page.steps)}</section>` : ""}
+        <section><h3>Video kaise banta hai</h3>
+          <p class="hint">Peele steps me app aapka wait karta hai. Baaki sab app khud karta hai.</p>
+          <ol class="help-flow">${HELP.flow.map((f) => `<li class="${f.you ? "you" : ""}"><strong>${esc(f.name)}${f.you ? ` <span class="badge badge-amber">Aap</span>` : ""}</strong><span>${esc(f.text)}</span></li>`).join("")}</ol>
+        </section>
+        <section class="help-two">${HELP.formats.map((f) => `<div><h3>${esc(f.name)}</h3>${steps(f.steps)}</div>`).join("")}</section>
+        <section><h3>Kis kaam ke liye kya chahiye</h3><dl class="help-needs">${HELP.needs.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl></section>
+        <section><h3>Sawaal</h3>${HELP.faq.map(([q, a]) => `<details><summary>${esc(q)}</summary><p>${esc(a)}</p></details>`).join("")}</section>
+        <section><h3>Saare pages</h3>${Object.values(HELP.pages).map((p) => `<details><summary>${esc(p.name)} <span class="hint">${esc(p.what)}</span></summary>${steps(p.steps)}</details>`).join("")}</section>
+      </div>
+    </div>`;
+  const close = () => { backdrop.remove(); document.getElementById("help-btn").focus(); };
+  backdrop.querySelector(".modal-close").onclick = close;
+  backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+  document.body.appendChild(backdrop);
+  backdrop.querySelector(".modal-close").focus();
+}
+document.getElementById("help-btn").onclick = openHelp;
 
 const searchEl = document.getElementById("quick-search");
 document.addEventListener("keydown", (e) => {
