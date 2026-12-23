@@ -137,7 +137,8 @@ def keep_segments(silences: list[tuple[float, float | None]], duration: float, p
     return [(round(max(0.0, a - pad), 3), round(min(duration, b + pad), 3)) for a, b in keep]
 
 
-def detect_speech_spans(media: Path) -> list[tuple[float, float]]:
+def detect_speech_spans(media: Path, cuts: list[tuple[float, float | None]] | None = None) -> list[tuple[float, float]]:
+    """The spans to keep. `cuts` (the pauses the user approved after recording) replace the silences found here."""
     res = run_process(
         [ffmpeg_bin(), "-hide_banner", "-i", str(media), "-af", "silencedetect=noise=-35dB:d=0.7", "-vn", "-f", "null", "-"],
         timeout=600,
@@ -145,7 +146,7 @@ def detect_speech_spans(media: Path) -> list[tuple[float, float]]:
     silences, duration = parse_silences(res.stderr)
     if duration <= 0:
         raise MediaToolError("Could not read the recording's duration.")
-    spans = keep_segments(silences, duration)
+    spans = keep_segments(silences if cuts is None else cuts, duration)
     if not spans:
         raise MediaToolError("No speech detected in the recording.")
     return spans

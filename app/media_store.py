@@ -11,6 +11,7 @@ files live here, so they are easy to find, back up, and move.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -47,6 +48,22 @@ def raw_recording(asset_id: int, output_path: str) -> Path | None:
         return current if current.is_file() else None
     found = (get_settings().workspace_path / "Recordings").glob(f"{asset_id:04d}-*/recording.webm")
     return max(found, key=lambda p: p.stat().st_mtime, default=None)
+
+
+def save_cuts(recording: Path, cuts: list[tuple[float, float]] | None) -> None:
+    """Keep the approved pause cuts beside the recording, so editing it again gives the same result."""
+    path = recording.with_name("cuts.json")
+    if cuts is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(json.dumps(cuts), encoding="utf-8")
+
+
+def load_cuts(recording: Path) -> list[tuple[float, float]] | None:
+    try:
+        return [(a, b) for a, b in json.loads(recording.with_name("cuts.json").read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        return None  # no list, or damaged: fall back to silence detection
 
 
 def list_workspace() -> dict:

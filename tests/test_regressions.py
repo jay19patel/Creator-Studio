@@ -110,7 +110,7 @@ def test_facecam_rerun_starts_from_the_raw_recording(env, monkeypatch):
     sources = []
     mt = tasks.media_tools
     monkeypatch.setattr(mt, "ffmpeg_bin", lambda: "ffmpeg")
-    monkeypatch.setattr(mt, "detect_speech_spans", lambda _src: [(0, 1)])
+    monkeypatch.setattr(mt, "detect_speech_spans", lambda _src, _cuts: [(0, 1)])
     monkeypatch.setattr(mt, "trim_to_vertical", lambda src, _spans, _out: sources.append(src))
     monkeypatch.setattr(mt, "transcribe", lambda _media: [])
     monkeypatch.setattr(mt, "finish_vertical", lambda _in, out, _work, **_k: Path(out).write_bytes(b"done"))

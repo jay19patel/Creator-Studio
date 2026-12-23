@@ -24,7 +24,7 @@ from app.job_control import JobCancelled, checkpoint, fraction, report, span
 from app.jobs import track_job
 from app.llm import classify_video_tag, complete
 from app import asset_library
-from app.media_store import asset_dir, raw_recording
+from app.media_store import asset_dir, load_cuts, raw_recording
 from app.models import (
     ChannelStrategy,
     ContentAsset,
@@ -482,7 +482,8 @@ def task_generate_pdf_report(asset_id: int) -> None:
 
 def task_process_facecam_recording(asset_id: int) -> None:
     """source_type == facecam_recording: turn the raw webcam recording into a
-    9:16 short. Silence detection drops dead air (video and audio stay in sync), faster-whisper
+    9:16 short. The pauses approved after recording are cut, or silence detection drops dead air when there
+    is no such list (video and audio stay in sync). faster-whisper
     transcribes the TRIMMED cut so caption timing matches the final video (captions are skipped, with a
     warning, if whisper is missing), a bundled royalty-free track sits under the voice at -18 dB, and
     the mix is loudness-normalised.
@@ -498,7 +499,7 @@ def task_process_facecam_recording(asset_id: int) -> None:
             work = Path(tmp)
             trimmed = work / "trimmed.mp4"
             span(2, 30, "Removing pauses")
-            media_tools.trim_to_vertical(src, media_tools.detect_speech_spans(src), trimmed)
+            media_tools.trim_to_vertical(src, media_tools.detect_speech_spans(src, load_cuts(src)), trimmed)
             span(30, 55, "Transcribing for captions")
             try:
                 segments = media_tools.transcribe(trimmed)

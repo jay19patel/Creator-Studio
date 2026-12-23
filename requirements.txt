@@ -16,4 +16,5 @@ pytest>=8.3
 itsdangerous>=2.2
 yt-dlp>=2024.10
 faster-whisper>=1.0
+vosk>=0.3.44  # macOS wheels stop at 0.3.44
 av<19  # 19 removed an option faster-whisper 1.2.1 still uses, so every transcription failed

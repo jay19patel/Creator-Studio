@@ -18,6 +18,7 @@ PYTHON="${PYTHON:-python3}"
   --collect-all googleapiclient \
   --collect-all yt_dlp \
   --collect-all faster_whisper \
+  --collect-all vosk \
   --add-data "$ROOT_DIR/app/studio_engine/explainer:app/studio_engine/explainer" \
   app/sidecar.py
 

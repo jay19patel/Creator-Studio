@@ -4187,9 +4187,10 @@ async function renderCutawaysCard(el, id) {
 }
 
 // Sends a take (or a video the user already has) to be edited: pauses cut, captions, cutaways, music.
-async function uploadTake(id, blob, name) {
+async function uploadTake(id, blob, name, cuts = null) {
   const form = new FormData();
   form.append("video", blob, name);
+  if (cuts) form.append("cuts", JSON.stringify(cuts));
   await api(`/api/record/${id}/upload`, { method: "POST", body: form });
   state.unsavedRecording = false;
   showToast("Got it. Editing your video now");
@@ -4349,10 +4350,10 @@ function drawDirector(root, base, { script, brief: b }, busy) {
 }
 
 async function renderRecordSession(root) {
-  const { asset, lines } = await api(`/api/record/${state.activeRecordId}`);
+  const { asset, lines, voice_language } = await api(`/api/record/${state.activeRecordId}`);
   root.innerHTML = `
     <div class="page-header">
-      <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Read the big line. Follow the direction above it.</p></div>
+      <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Say the blue words. They turn green when the app hears them.</p></div>
       <button class="btn btn-secondary btn-sm" data-go="director" data-go-opts='{"directorId":${asset.id}}'>&larr; Back to Director</button>
     </div>
     <div class="split">
@@ -4375,15 +4376,19 @@ async function renderRecordSession(root) {
       </div>
       <div class="card card-pad">
         <h3 class="card-title" style="margin-bottom:12px;">Teleprompter</h3>
+        <div class="field" style="margin-bottom:14px;"><label class="field-label" for="rec-voice">Follow my voice</label>
+          <select id="rec-voice">${[["hi", "Hindi / Hinglish"], ["gu", "Gujarati"], ["en", "English"], ["", "Off: move lines on a timer"]].map(([v, l]) => `<option value="${v}" ${v === voice_language ? "selected" : ""}>${l}</option>`).join("")}</select>
+          <span class="hint">Pick the language you speak. Your voice stays on this computer.</span></div>
         <div class="tp-controls">
           <button type="button" class="btn btn-secondary btn-sm" id="tp-prev">Previous line</button>
           <button type="button" class="btn btn-secondary btn-sm" id="tp-pause">Pause lines</button>
           <button type="button" class="btn btn-secondary btn-sm" id="tp-next">Next line</button>
         </div>
-        <p class="hint" style="margin:6px 0 14px;">Keys: arrow down = next line, arrow up = go back, P = pause. Made a mistake? Stop and record again; only the take you choose is used.</p>
-        <div class="field" style="margin-bottom:12px;"><label class="field-label" for="rec-speed"><span>Reading speed</span><span class="hint" id="rec-wpm"></span></label><input id="rec-speed" type="range" min="80" max="220" step="10" value="140" /></div>
+        <p class="hint" style="margin:6px 0 14px;">Keys: arrow down = next line, arrow up = go back, P = pause the timer. Made a mistake? Stop and record again; only the take you choose is used.</p>
+        <div class="field" id="rec-speed-field" style="margin-bottom:12px;"><label class="field-label" for="rec-speed"><span>Reading speed</span><span class="hint" id="rec-wpm"></span></label><input id="rec-speed" type="range" min="80" max="220" step="10" value="140" /></div>
         <div class="field" style="margin-bottom:14px;"><label class="field-label" for="rec-font">Font size</label><input id="rec-font" type="range" min="16" max="38" value="26" /></div>
         <video id="rec-playback" controls style="display:none;width:100%;border-radius:8px;margin-bottom:12px;background:#000;"></video>
+        <div id="rec-cuts"></div>
         <div id="rec-alert" role="alert"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn" id="btn-rec-upload" style="display:none;">Use this take</button>
@@ -4395,7 +4400,11 @@ async function renderRecordSession(root) {
   `;
   renderCutawaysCard(document.getElementById("rec-cutaways"), asset.id);
 
-  // Line-by-line prompter: each line stays for as long as it takes to say at the chosen speed.
+  // Line-by-line prompter. It follows the voice word by word, or moves on a timer when that is off.
+  let voice = null; // {pos, moveTo, stop()} while a take is followed
+  const lineStart = [0];
+  lines.forEach((l) => lineStart.push(lineStart.at(-1) + l.text.split(/\s+/).filter(Boolean).length));
+  const voiceEl = document.getElementById("rec-voice");
   let line = 0, lineTimer = null, countTimer = null, running = false, paused = false;
   const cueEl = document.getElementById("tp-cue"), barEl = document.getElementById("tp-bar"), countEl = document.getElementById("tp-count");
   const speedEl = document.getElementById("rec-speed"), wpmEl = document.getElementById("rec-wpm"), pauseBtn = document.getElementById("tp-pause");
@@ -4404,11 +4413,14 @@ async function renderRecordSession(root) {
     line = Math.max(0, Math.min(lines.length - 1, n));
     const l = lines[line];
     cueEl.innerHTML = `<b>${esc(l.pose)}</b><span>${esc(l.voice)}</span>`;
-    textEl.innerHTML = `<p class="tp-now">${esc(l.text)}</p>${lines[line + 1] ? `<p class="tp-next">${esc(lines[line + 1].text)}</p>` : ""}`;
+    const said = (voice ? voice.pos : lineStart[line]) - lineStart[line];
+    const words = l.text.split(/\s+/).filter(Boolean).map((w, i) => `<span class="${i < said ? "tp-said" : i < said + 4 ? "tp-say" : ""}">${esc(w)}</span>`).join(" ");
+    textEl.innerHTML = `<p class="tp-now">${voiceEl.value ? words : esc(l.text)}</p>${lines[line + 1] ? `<p class="tp-next">${esc(lines[line + 1].text)}</p>` : ""}`;
     clearTimeout(lineTimer);
     barEl.style.transition = "none";
     barEl.style.width = "0";
-    if (!running || paused) return;
+    if (voice) barEl.style.width = `${(voice.pos / lineStart.at(-1)) * 100}%`;
+    if (!running || paused || voice) return;
     const ms = lineMs();
     void barEl.offsetWidth; // restart the progress bar
     barEl.style.transition = `width ${ms}ms linear`;
@@ -4416,15 +4428,20 @@ async function renderRecordSession(root) {
     if (line < lines.length - 1) lineTimer = setTimeout(() => showLine(line + 1), ms);
   };
   const setPaused = (on) => { paused = on; pauseBtn.textContent = on ? "Continue lines" : "Pause lines"; showLine(line); };
-  const stopLines = () => { running = false; clearTimeout(lineTimer); clearInterval(countTimer); countEl.hidden = true; };
-  document.getElementById("tp-prev").onclick = () => showLine(line - 1);
-  document.getElementById("tp-next").onclick = () => showLine(line + 1);
+  const stopLines = () => { running = false; voice = null; clearTimeout(lineTimer); clearInterval(countTimer); countEl.hidden = true; };
+  const moveLine = (step) => {
+    const to = Math.max(0, Math.min(lines.length - 1, line + step));
+    if (voice) voice.pos = voice.moveTo = lineStart[to];
+    showLine(to);
+  };
+  document.getElementById("tp-prev").onclick = () => moveLine(-1);
+  document.getElementById("tp-next").onclick = () => moveLine(1);
   pauseBtn.onclick = () => setPaused(!paused);
   const onKey = (e) => {
     if (!root.isConnected) return document.removeEventListener("keydown", onKey);
     if (e.target.matches?.("input, textarea, select")) return;
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-    if (step) { e.preventDefault(); showLine(line + step); } else if (e.key.toLowerCase() === "p" && !e.metaKey && !e.ctrlKey) setPaused(!paused);
+    if (step) { e.preventDefault(); moveLine(step); } else if (!pauseBtn.disabled && e.key.toLowerCase() === "p" && !e.metaKey && !e.ctrlKey) setPaused(!paused);
   };
   document.addEventListener("keydown", onKey);
 
@@ -4452,10 +4469,108 @@ async function renderRecordSession(root) {
     link.click();
   };
 
+  // Get the voice model ready while the camera is on. A failure only means the timer moves the lines.
+  let ready = null;
+  const setVoice = (language) => {
+    voiceEl.value = language;
+    pauseBtn.disabled = Boolean(language); // these two belong to the timer
+    document.getElementById("rec-speed-field").hidden = Boolean(language);
+    showLine(line);
+  };
+  const prepareVoice = async () => {
+    const language = voiceEl.value;
+    setVoice(language);
+    if (!stream) return;
+    btnStart.disabled = true;
+    const mine = ready = (async () => {
+      if (!language) return;
+      statusEl.textContent = "Getting voice following ready. The first time, it downloads a voice model (36 to 103 MB).";
+      await api(`/api/record/${asset.id}/listen/start`, { method: "POST", body: JSON.stringify({ language }) });
+    })();
+    let message = "Camera & mic ready.";
+    try { await mine; } catch (err) {
+      if (mine !== ready) return;
+      setVoice("");
+      message = `${err.message} Lines will move on a timer.`;
+    }
+    if (mine !== ready || !stream) return; // the language changed, or the camera is off again
+    btnStart.disabled = false;
+    statusEl.textContent = message;
+  };
+  voiceEl.onchange = prepareVoice;
+  prepareVoice();
+
+  // Streams the take's audio to the local backend and turns the words green.
+  const followVoice = (startedAt) => {
+    const ctx = new AudioContext({ sampleRate: 16000 });
+    const source = ctx.createMediaStreamSource(stream);
+    // shortcut: ScriptProcessor is deprecated but needs no worker file; move to AudioWorklet if Chromium drops it.
+    const tap = ctx.createScriptProcessor(2048, 1, 1);
+    const me = { pos: 0, moveTo: null };
+    let queue = [], queueAt = 0, base = null, sending = null, failed = false;
+    const send = async () => {
+      while (queue.length && !failed) {
+        const body = new Blob(queue), at = queueAt, moveTo = me.moveTo;
+        queue = [];
+        me.moveTo = null;
+        try {
+          const r = await api(`/api/record/${asset.id}/listen?at=${at.toFixed(3)}${moveTo === null ? "" : `&move_to=${moveTo}`}`, { method: "POST", body, headers: { "Content-Type": "application/octet-stream" } });
+          if (voice !== me) continue; // stopped: only the cuts still need the audio
+          if (me.moveTo === null && r.pos !== me.pos) {
+            me.pos = r.pos;
+            showLine(lineStart.findLastIndex((n) => n <= r.pos));
+          }
+          statusEl.textContent = me.pos >= lineStart.at(-1) ? "All lines are done. Press Stop."
+            : r.silent_s >= 1.2 && me.pos ? "Paused. This gap will be cut. Go on from the blue words." : "Recording. Say the blue words.";
+        } catch (err) {
+          failed = true;
+          if (voice !== me) return;
+          voice = null;
+          pauseBtn.disabled = false;
+          statusEl.textContent = `Voice following stopped: ${err.message} Still recording; lines now move on a timer.`;
+          showLine(line);
+        }
+      }
+    };
+    tap.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      if (base === null) base = (performance.now() - startedAt) / 1000 - input.length / ctx.sampleRate - e.playbackTime;
+      if (!queue.length) queueAt = base + e.playbackTime;
+      queue.push(Int16Array.from(input, (v) => Math.max(-1, Math.min(1, v)) * 32767));
+      if (!sending) sending = send().finally(() => { sending = null; });
+    };
+    source.connect(tap);
+    tap.connect(ctx.destination); // it only runs when connected; it outputs silence
+    // Ends the take and returns the pauses to cut, or null when they are not known.
+    me.stop = async () => {
+      source.disconnect();
+      tap.disconnect();
+      ctx.close();
+      await sending;
+      await send();
+      if (failed) return null;
+      const { cuts } = await api(`/api/record/${asset.id}/listen/finish`, { method: "POST" });
+      return cuts.length ? cuts : null;
+    };
+    return me;
+  };
+
+  const cutsEl = document.getElementById("rec-cuts");
+  const showCuts = (cuts) => {
+    cutsEl.innerHTML = !cuts ? "" : `<fieldset class="rec-cuts"><legend>Pauses to cut</legend>
+      <p class="hint">Untick a pause to keep it. Press the time to watch it.</p>
+      ${cuts.map((c, i) => `<div><label><input type="checkbox" data-cut="${i}" checked /> ${(c.end - c.start).toFixed(1)} s ${c.after ? `after “${esc(c.after)}”` : "before you start"}</label>
+        <button type="button" class="btn btn-secondary btn-sm" data-cut-play="${c.start}" aria-label="Watch the pause at ${fmtDuration(Math.floor(c.start))}">${fmtDuration(Math.floor(c.start))}</button></div>`).join("")}</fieldset>`;
+    cutsEl.querySelectorAll("[data-cut-play]").forEach((el) => {
+      el.onclick = () => { playback.currentTime = Math.max(0, Number(el.dataset.cutPlay) - 1); playback.play(); };
+    });
+  };
+
   // Stops every camera/mic track so the green camera light really turns off.
   const stopCamera = () => {
     if (recorder && recorder.state === "recording") recorder.stop();
     stopLines();
+    voiceEl.disabled = false;
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
     preview.srcObject = null;
@@ -4468,7 +4583,6 @@ async function renderRecordSession(root) {
   document.getElementById("rec-font").oninput = (e) => { textEl.style.fontSize = `${e.target.value}px`; };
   speedEl.oninput = () => { wpmEl.textContent = `${speedEl.value} words a minute`; };
   speedEl.oninput();
-  showLine(0);
   btnCam.onclick = async () => {
     if (stream) {
       stopCamera();
@@ -4479,15 +4593,16 @@ async function renderRecordSession(root) {
       stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
       preview.srcObject = stream;
       btnCam.textContent = "Turn off camera";
-      btnStart.disabled = false;
-      statusEl.textContent = "Camera & mic ready.";
+      await prepareVoice();
     } catch (err) {
       statusEl.textContent = `Camera error: ${err.message}`;
     }
   };
-  const startTake = () => {
+  const startTake = async () => {
+    try { await ready; } catch (_) { setVoice(""); } // follow this take on the timer
     if (!stream) return;
     chunks = [];
+    let cuts = Promise.resolve(null);
     recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8,opus" });
     recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
     recorder.onstop = () => {
@@ -4498,13 +4613,16 @@ async function renderRecordSession(root) {
       playback.style.display = "block";
       btnUpload.style.display = "inline-flex";
       btnUpload.disabled = false;
+      cuts = (following ? following.stop() : cuts).catch(() => null); // unknown: the edit finds the silences itself
+      cuts.then((found) => { if (playback.src === playbackUrl) showCuts(found); });
       btnUpload.onclick = async () => {
         btnUpload.disabled = true;
         btnUpload.textContent = "Uploading…";
         alertEl.innerHTML = "";
         stopCamera();
         try {
-          await uploadTake(asset.id, blob, "recording.webm");
+          const found = await cuts;
+          await uploadTake(asset.id, blob, "recording.webm", found && found.filter((_, i) => cutsEl.querySelector(`[data-cut="${i}"]`)?.checked).map((c) => [c.start, c.end]));
         } catch (err) {
           alertEl.innerHTML = `<div class="notice bad">Upload failed: ${esc(err.message)} Your recording is still here. Try again, or save a copy first.</div>`;
           btnSave.style.display = "inline-flex";
@@ -4512,6 +4630,12 @@ async function renderRecordSession(root) {
           btnUpload.textContent = "Try upload again";
         }
       };
+    };
+    let following = null;
+    recorder.onstart = () => {
+      if (!voiceEl.value || !running) return;
+      following = voice = followVoice(performance.now());
+      showLine(0);
     };
     recorder.start();
     state.unsavedRecording = true;
@@ -4523,6 +4647,12 @@ async function renderRecordSession(root) {
   };
   btnStart.onclick = () => {
     btnStart.disabled = true;
+    voiceEl.disabled = true;
+    showCuts(null);
+    if (voiceEl.value) {
+      ready = api(`/api/record/${asset.id}/listen/start`, { method: "POST", body: JSON.stringify({ language: voiceEl.value }) });
+      ready.catch(() => {}); // startTake handles it
+    }
     showLine(0);
     let n = 3;
     countEl.hidden = false;
@@ -4543,6 +4673,7 @@ async function renderRecordSession(root) {
     showLine(0);
     btnStop.disabled = true;
     btnStart.disabled = false;
+    voiceEl.disabled = false;
     statusEl.textContent = "Stopped. Watch it on the right. Use this take, or record again. The camera stays on until you press Turn off camera or leave this page.";
   };
 }

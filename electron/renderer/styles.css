@@ -1805,6 +1805,12 @@ body.dock-visible .director-bar { bottom: 56px; }
 .tp-cue b, .tp-cue span { display: block; }
 .tp-lines { flex: 1; min-height: 0; overflow-y: auto; padding-top: 16px; font-size: 26px; line-height: 1.35; font-weight: 600; color: #fff; text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9); }
 .tp-lines p { margin: 0 0 16px; }
+.tp-now span { opacity: 0.7; }
+.tp-now .tp-said { color: #5be49b; opacity: 1; }
+.tp-now .tp-say { color: #8ec5ff; opacity: 1; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; }
+.rec-cuts { border: 1px solid var(--border-strong); border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
+.rec-cuts legend { font-weight: 600; padding: 0 4px; }
+.rec-cuts > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .tp-next { opacity: 0.55; font-size: 0.72em; }
 .tp-count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 120px; font-weight: 700; color: #fff; background: rgba(0, 0, 0, 0.45); }
 .tp-count[hidden] { display: none; }

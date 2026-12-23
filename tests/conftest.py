@@ -20,6 +20,7 @@ def env(tmp_path, monkeypatch):
     """Isolated settings dir + DB session + owner; rows created through `env.track` are removed afterwards."""
     monkeypatch.setattr(cfg, "_SETTINGS_CACHE", None)
     monkeypatch.setenv("CREATOR_STUDIO_DATA_DIR", str(tmp_path))
+    cfg.update_user_settings({"workspace_dir": str(tmp_path / "ws")})  # never the real ~/Documents folder
     Base.metadata.create_all(bind=engine)
     ensure_schema_columns()
     db = SessionLocal()

@@ -15,7 +15,7 @@ const HELP = {
   ],
   formats: [
     { name: "AI video", steps: ["Look, voice, music aur files check karo", "Make my video dabao", "Pipeline page par video ka wait karo"] },
-    { name: "Facecam", steps: ["Open teleprompter dabao, camera on karo", "Badi line padho. Peele box me pose aur awaaz ka tarika likha hai", "Stop, phir Use this take. Video pehle se hai to I already have the video"] },
+    { name: "Facecam", steps: ["Open teleprompter dabao, camera on karo", "Blue shabd bolo, bole hue green hote hain. Peele box me pose aur awaaz ka tarika likha hai", "Stop, phir Use this take. Video pehle se hai to I already have the video"] },
   ],
   pages: {
     dashboard: { name: "Dashboard", what: "Poore studio ka short view.", steps: ["Needs your review me dekho kya aapka wait kar raha hai", "New video se naya video shuru karo", "System status me dekho kuch setup baaki to nahi"] },
@@ -29,7 +29,7 @@ const HELP = {
     strategy: { name: "Strategy", what: "App ko batao aap kiske liye video banate ho.", steps: ["Niche aur audience bharo", "Video ideas dekho", "Pasand ka idea pipeline me bhejo"] },
     pipeline: { name: "Pipeline", what: "Har video idea se upload tak yahan dikhta hai.", steps: ["New video se shuru karo", "Choose AI or Facecam dikhe to Director kholo", "Video ready ho to dekho aur Approve karo", "Fail ho to reason padho aur Retry dabao"] },
     director: { name: "Director", what: "Script padh kar video ka poora plan banata hai.", steps: ["Script check karo, chaho to badlo", "AI video ya Facecam chuno", "Look, style, music aur files pehle se chune hain. Jo chaho badlo", "AI video: Make my video. Facecam: Open teleprompter"] },
-    "record-session": { name: "Teleprompter", what: "Aap padhte ho, app record karta hai.", steps: ["Enable camera & mic, phir Start recording. 3-2-1 ke baad shuru", "Line apne aap aage badhti hai. Speed slider se badlo", "Arrow down = agli line, arrow up = pichhli, P = pause", "Stop, video dekho, phir Use this take"] },
+    "record-session": { name: "Teleprompter", what: "Aap padhte ho, app record karta hai.", steps: ["Follow my voice me apni bhasha chuno. Pehli baar voice model download hota hai (36 se 103 MB)", "Enable camera & mic, phir Start recording. 3-2-1 ke baad shuru", "Blue shabd bolo. Jo bol diya wo green ho jata hai. Aap ruke to line bhi rukti hai", "Arrow down = agli line, arrow up = pichhli", "Stop ke baad Pauses to cut list dekho. Jo pause rakhna hai uska tick hatao, phir Use this take", "Follow my voice Off ho to line timer se badhti hai. Speed slider se badlo, P = pause"] },
     "script-detail": { name: "Script details", what: "Ek script ki saari detail: scenes, voice, thumbnail, SEO aur upload.", steps: ["Script ya files badlo", "Open Director se format aur look badlo", "Title, description aur tags check karo"] },
     assets: { name: "Asset library", what: "Aapka music, B-roll, photo aur face clip.", steps: ["File add karo aur tags likho, jaise chart, market", "Rights confirm karo, warna copyright check video rok dega", "Tags script se match hue to Director file khud select karta hai"] },
     files: { name: "My files", what: "App ki banayi sab files aapke computer ke ek folder me.", steps: ["File kholo ya folder dekho"] },
@@ -38,7 +38,7 @@ const HELP = {
   },
   needs: [
     ["AI video", "HyperFrames, Google Chrome, FFmpeg. Microsoft Edge voice ke liye internet"],
-    ["Facecam", "Camera, mic, FFmpeg"],
+    ["Facecam", "Camera, mic, FFmpeg. Awaaz follow karne ke liye pehli baar internet"],
     ["Achhi script aur ideas", "Ollama ya cloud AI key"],
     ["YouTube upload", "Google connect"],
   ],
