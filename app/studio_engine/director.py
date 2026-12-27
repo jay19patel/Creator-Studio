@@ -37,6 +37,9 @@ LOOKS: dict[str, dict[str, Any]] = {
     "trading_gold": {"label": "Trading gold", "theme": "dark", "accent": "#f2b632", "bg": ["#110d05", "#231a08"], "deep": "#4a3408", "font": "sans", "motion": "slide", "styles": ("trading_breakdown", "news_breakdown")},
     "night_blue": {"label": "Night blue", "theme": "dark", "accent": "#5b9bff", "bg": ["#070a14", "#0e1730"], "deep": "#17306e", "font": "sans", "motion": "blur", "styles": ("trading_breakdown", "sci_fi", "tutorial")},
     "neon_violet": {"label": "Neon violet", "theme": "dark", "accent": "#b98aff", "bg": ["#0d0716", "#1c0f33"], "deep": "#3d1c78", "font": "mono", "motion": "zoom", "styles": ("sci_fi", "trading_breakdown")},
+    # fx = an extra animation layer in runtime.js: tempo = flash cuts, star, arc kicker, bouncing letters; glow = typed narration, dust, HUD
+    "tempo_red": {"label": "Tempo red", "theme": "dark", "accent": "#ff2b3a", "bg": ["#0d0304", "#1c0507"], "deep": "#4a0610", "font": "display", "motion": "zoom", "fx": "tempo", "styles": ("listicle", "news_breakdown", "explainer")},
+    "glow_green": {"label": "Glow green", "theme": "dark", "accent": "#33f08a", "bg": ["#010302", "#03120a"], "deep": "#063a20", "font": "sans", "motion": "blur", "fx": "glow", "styles": ("tutorial", "explainer", "sci_fi")},
 }
 
 _STYLE_WORDS = (  # first match wins
@@ -56,8 +59,12 @@ def _plan(asset: ContentAsset) -> dict[str, Any]:
 
 
 def info(asset: ContentAsset) -> dict[str, Any]:
-    """What the Director decided for this video ({} if it was never directed)."""
-    return _plan(asset).get("director") or {}
+    """What the Director decided for this video ({} if it was never directed). The format always follows
+    the video's own type, which the Script page or the Planner may have switched after the Director chose."""
+    d = _plan(asset).get("director") or {}
+    if d.get("format") and FORMATS.get(d["format"]) != asset.source_type:
+        d = {**d, "format": next((k for k, v in FORMATS.items() if v == asset.source_type), "")}
+    return d
 
 
 def _save(db: Session, asset: ContentAsset, plan: dict[str, Any]) -> None:
@@ -73,8 +80,8 @@ def rule_analysis(title: str, script: str) -> dict[str, str]:
     style = next((s for s, keys in _STYLE_WORDS if keys & set(words)), "explainer")
     personal = sum(w in _PERSONAL for w in words) >= max(3, len(words) * 0.03)
     if personal:
-        return {"style": style, "recommended": "facecam", "reason": "The script talks about you, so viewers will trust it more from your own face.", "tone": "Honest and calm, like talking to a friend"}
-    return {"style": style, "recommended": "ai_video", "reason": "The script explains facts, so clear graphics can carry it.", "tone": "Clear and confident"}
+        return {"style": style, "recommended": "facecam", "reason": "The script talks about you, so viewers will trust it more from your own face.", "tone": "Warm, happy and honest, like a friend"}
+    return {"style": style, "recommended": "ai_video", "reason": "The script explains facts, so clear graphics can carry it.", "tone": "Warm, happy and clear, like a friendly teacher"}
 
 
 def analyse(title: str, script: str) -> dict[str, str]:
@@ -85,7 +92,8 @@ def analyse(title: str, script: str) -> dict[str, str]:
             f"Styles: {'; '.join(f'{k} = {d}' for k, d in SCRIPT_VIDEO_STYLES.items())}\n"
             "Formats: ai_video = voice-over with animated graphics; facecam = the creator speaks to the camera.\n"
             'Reply with only JSON: {"style": one style key, "recommended": "ai_video" or "facecam", '
-            '"reason": one short simple sentence, "tone": how the voice should feel, under 8 words}.\n\n'
+            '"reason": one short simple sentence, "tone": how the voice should feel, under 8 words}.\n'
+            "The voice always teaches: warm, happy and clear, like a friendly teacher, never a flat announcer.\n\n"
             f"Title: {title}\nScript:\n{script[:3000]}",
             max_tokens=200, timeout=60,
         ))
@@ -170,7 +178,7 @@ def prepare(db: Session, asset: ContentAsset) -> None:
     script = (asset.script_text or "").strip()
     if not script:
         raise ValueError("Write the script first.")
-    title = asset.title
+    title, fmt = asset.title, info(asset).get("format")
     db.commit()  # the AI can take a minute; do not hold the database meanwhile
     found = analyse(title, script)
     plan = _plan(asset)
@@ -180,8 +188,8 @@ def prepare(db: Session, asset: ContentAsset) -> None:
     plan["director"] = {**old, "recommended": found["recommended"], "reason": found["reason"], "tone": found["tone"],
                         "look": old.get("look") or pick_look(db, asset, asset.style)}
     _save(db, asset, plan)
-    if old.get("format"):
-        choose(db, asset, old["format"])
+    if fmt:
+        choose(db, asset, fmt)
 
 
 def choose(db: Session, asset: ContentAsset, fmt: str) -> None:

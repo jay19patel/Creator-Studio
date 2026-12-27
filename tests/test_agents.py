@@ -536,8 +536,7 @@ def test_failed_stage_is_recorded_and_retry_resumes_from_checkpoint(env, fakes, 
     assert "research" in json.loads(run.checkpoint)  # research output survived the failure
 
     researched = []
-    monkeypatch.setattr(pipeline, "_research", lambda *a: researched.append(1))
-    pipeline.HANDLERS[PipelineStage.research] = pipeline._research
+    monkeypatch.setitem(pipeline.HANDLERS, PipelineStage.research, lambda *a: researched.append(1))  # undone after the test
     pipeline.retry_run(env.db, run)
     run = _drive(env.db, run.id)
     assert researched == [] and run.status == "awaiting_choice"  # did not redo research

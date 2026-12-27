@@ -233,3 +233,18 @@ def test_parent_watch_is_off_without_a_parent_pid():
     from app.sidecar import exit_with_parent
 
     assert exit_with_parent(0) is None and exit_with_parent(1) is None
+
+
+def test_videos_left_processing_by_a_closed_app_are_unlocked(env):
+    from app.jobs import reset_interrupted_assets
+    from app.models import ContentAsset
+
+    made = env.tmp / "made.mp4"
+    made.write_bytes(b"v")
+    old = ContentAsset(owner_id=env.user.id, title="T-stuck-a", kind="short", source_type="script", status="processing", output_path=str(made))
+    new = ContentAsset(owner_id=env.user.id, title="T-stuck-b", kind="short", source_type="script", status="queued")
+    env.db.add_all([old, new])
+    env.db.commit()
+    assert reset_interrupted_assets(env.db) >= 2
+    env.db.expire_all()
+    assert (old.status, new.status) == ("done", "draft") and "closed" in new.error

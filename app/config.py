@@ -59,10 +59,14 @@ class Settings(BaseSettings):
     advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
     # Narration voices (Settings -> Voices). voice_mode: "single" = one voice for the whole video, picked by
     # the script's main language; "per_line" = each sentence gets the voice of its own language (mixed scripts).
-    voice_en: str = "en-US-AndrewMultilingualNeural"
-    voice_hi: str = "hi-IN-SwaraNeural"
-    voice_gu: str = "gu-IN-DhwaniNeural"
+    voice_en: str = "chatterbox"
+    voice_hi: str = "chatterbox"
+    voice_gu: str = "gu-IN-DhwaniNeural"  # Chatterbox has no Gujarati
     voice_mode: str = "single"
+    # The user's own recorded voices: [{"id", "name", "engine": "chatterbox" (local clone) | absent (ElevenLabs)}]
+    my_voices: list[dict] = []
+    chatterbox_url: str = "http://127.0.0.1:8765"  # the local voice server; started on first use (make voice)
+    chatterbox_venv: str = "~/chatterbox-venv"
     idea_refresh_minutes: int = 0  # 0 = manual only, 360 | 1440 | 10080 = Growth agent idea re-ranking
 
     @property

@@ -62,8 +62,10 @@ def download_media(url: str, dest_dir: Path, *, audio_only: bool = False) -> Pat
     return files[0]
 
 
-def transcribe(media: Path) -> list[dict]:
-    """Time-aligned transcript: [{start, end, text, words: [[word, start, end], ...]}]."""
+def transcribe(media: Path, *, prompt: str = "", language: str | None = None) -> list[dict]:
+    """Time-aligned transcript: [{start, end, text, words: [[word, start, end], ...]}].
+    `prompt` (e.g. the script that was read) teaches Whisper the spelling of names and Hinglish words;
+    `language` ("hi", "en") skips detection."""
     global _whisper_model
     checkpoint()  # a Whisper pass can't be interrupted, so honour cancel/pause before starting one
     try:
@@ -73,7 +75,8 @@ def transcribe(media: Path) -> list[dict]:
     with _whisper_lock:
         if _whisper_model is None:
             _whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
-        segments, _info = _whisper_model.transcribe(str(media), word_timestamps=True, vad_filter=True)
+        segments, _info = _whisper_model.transcribe(str(media), word_timestamps=True, vad_filter=True,
+                                                   initial_prompt=" ".join(prompt.split()[:120]) or None, language=language)
         return [
             {
                 "start": float(seg.start),
@@ -156,13 +159,14 @@ def _frame_filter() -> str:
     return f"crop='min(iw,ih*9/16)':ih,scale={FRAME_W}:{FRAME_H},setsar=1"
 
 
-def trim_to_vertical(src: Path, spans: list[tuple[float, float]], out: Path) -> None:
-    """Keep only `spans` of video+audio (in sync) and frame the result as 9:16."""
+def trim_spans(src: Path, spans: list[tuple[float, float]], out: Path) -> None:
+    """Keep only `spans` of video+audio (in sync) at a constant 30 fps, in the recording's own frame
+    (the facecam edit crops each layout from it)."""
     parts, labels = [], ""
     for i, (a, b) in enumerate(spans):
         parts.append(f"[0:v]trim=start={a}:end={b},setpts=PTS-STARTPTS[v{i}];[0:a]atrim=start={a}:end={b},asetpts=PTS-STARTPTS[a{i}]")
         labels += f"[v{i}][a{i}]"
-    graph = ";".join(parts) + f";{labels}concat=n={len(spans)}:v=1:a=1[cv][ca];[cv]{_frame_filter()}[v]"
+    graph = ";".join(parts) + f";{labels}concat=n={len(spans)}:v=1:a=1[cv][ca];[cv]fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[v]"
     _run([ffmpeg_bin(), "-v", "error", "-y", "-i", str(src), "-filter_complex", graph, "-map", "[v]", "-map", "[ca]",
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)])
 
@@ -238,8 +242,8 @@ MEDIA_BOX = (60, 640, 960, 960)
 
 def overlay_media(video: Path, items: list[dict], out: Path, *, backdrop: str = "black@0") -> None:
     """Lay each item's file over `video` from item["start"] to item["end"] with a short fade.
-    item: {path, media: "image" | "video", start, end, full: bool}. `full` covers the whole 1080x1920 frame
-    (face clips, facecam cutaways); otherwise the file sits in MEDIA_BOX: footage fills it, images fit inside it
+    item: {path, media: "image" | "video", start, end, full: bool, box?}. `full` covers the whole 1080x1920 frame
+    (face clips); otherwise the file sits in item["box"] or MEDIA_BOX: footage fills it, images fit inside it
     whole on `backdrop` (a solid card colour hides the animated visual behind letterboxed screenshots).
     Clip audio is never used."""
     inputs, chain, prev = ["-i", str(video)], [], "0:v"
@@ -249,7 +253,7 @@ def overlay_media(video: Path, items: list[dict], out: Path, *, backdrop: str = 
             inputs += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(it["path"])]
         else:
             inputs += ["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(it["path"])]  # short clips loop to fill
-        x, y, w, h = (0, 0, FRAME_W, FRAME_H) if it.get("full") else MEDIA_BOX
+        x, y, w, h = (0, 0, FRAME_W, FRAME_H) if it.get("full") else it.get("box", MEDIA_BOX)
         fade_out = max(0.0, dur - 0.25)
         if it["media"] == "image" and not it.get("full"):
             # Screenshots and photos are shown whole (letterboxed on a transparent pad), never cropped.

@@ -5,11 +5,14 @@
 @font-face { font-family: 'Instrument Serif'; src: url('fonts/InstrumentSerif-Italic.ttf') format('truetype'); font-style: italic; font-display: block; }
 @font-face { font-family: 'JetBrains Mono'; src: url('fonts/JetBrainsMono-Variable.ttf') format('truetype'); font-weight: 100 800; font-display: block; }
 @font-face { font-family: 'Noto Sans Devanagari'; src: url('fonts/NotoSansDevanagari.ttf') format('truetype'); font-weight: 100 900; font-display: block; }
+@font-face { font-family: 'Anton'; src: url('fonts/Anton-Regular.ttf') format('truetype'); font-display: block; }
+@font-face { font-family: 'Kalam'; src: url('fonts/Kalam-Bold.ttf') format('truetype'); font-weight: 700; font-display: block; }
 
 :root {
   --sans: 'Inter Tight', 'Noto Sans Devanagari', sans-serif;
   --serif: 'Instrument Serif', 'Noto Sans Devanagari', serif;
   --mono: 'JetBrains Mono', 'Noto Sans Devanagari', monospace;
+  --display: 'Anton', 'Noto Sans Devanagari', sans-serif;
 }
 .t-light {
   --ink: #121318; --mute: #5f6473; --faint: #a3a8b6;
@@ -72,6 +75,10 @@ body.t-dark { background: #0a0a0b; }
 .f-short .body { display: none; }
 .f-short .novis .title { font-size: 104px; }
 .f-short .novis .head { flex: 1; }
+/* facecam split: the visual above, the creator below 980 px (facecam_edit.SPLIT_Y); the caption names it */
+.f-short .scene.split { padding: 90px 40px 1090px; gap: 24px; }
+.f-short .split.novis .title { font-size: 92px; }
+.f-short .split:not(.novis) .head { display: none; }
 
 .f-post .scene { flex-direction: column; padding: 132px 70px 96px; gap: 36px; }
 .f-post .head { align-items: center; text-align: center; gap: 16px; }
@@ -257,3 +264,53 @@ body.t-dark { background: #0a0a0b; }
 .dots { mix-blend-mode: difference; } .dots i { background: #fff; } .dots i.on { background: #fff; }
 .notitle .head { display: none; }
 .f-long .notitle .stage { margin-left: 0; }
+
+/* ---------- look fx (director.py LOOKS "fx", body.fx-*) ---------- */
+.fx-tempo .moodbg, .fx-glow .moodbg { display: none; }
+
+/* tempo: dark red, halftone dots, flash cuts, a turning star behind the headline, letters that bounce */
+body.fx-tempo .bg { background: radial-gradient(90% 55% at 50% 105%, color-mix(in srgb, var(--accent) 32%, #000) 0%, transparent 70%), linear-gradient(180deg, #0b0203, #1a0406); }
+.halftone { position: absolute; inset: 0; pointer-events: none; opacity: .11; mix-blend-mode: screen;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, .95) 0 1.7px, transparent 2.3px); background-size: 16px 16px;
+  -webkit-mask-image: radial-gradient(75% 60% at 50% 42%, transparent 25%, #000 100%); }
+.flash { position: absolute; inset: 0; z-index: 30; opacity: 0; background: #fff; pointer-events: none; }
+.star { position: absolute; left: 50%; top: 0; width: 720px; height: 720px; margin-left: -360px; z-index: 0; pointer-events: none;
+  filter: drop-shadow(0 0 46px color-mix(in srgb, var(--accent) 60%, transparent)); }
+.scene:not(.novis) .star { width: 440px; height: 440px; margin-left: -220px; }
+.star svg { width: 100%; height: 100%; overflow: visible; }
+.star .fill { fill: color-mix(in srgb, var(--accent) 22%, #140204); }  /* dark enough for the red headline word on top */
+.star .edge { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+.fx-tempo .kicker.arc { position: relative; display: block; width: 900px; height: 110px; font: 700 40px/1 var(--sans); color: #fff; letter-spacing: .03em;
+  text-shadow: 0 4px 20px rgba(0, 0, 0, .6); }
+.fx-tempo .kicker .ch { position: absolute; white-space: pre; transform-origin: 50% 100%; }
+.fx-tempo .kicker .ch i { display: inline-block; font-style: normal; }
+.fx-tempo .title { font-size: 100px; font-weight: 400; line-height: .98; letter-spacing: .005em; text-transform: uppercase; color: #fff;
+  text-shadow: 0 0 36px color-mix(in srgb, var(--accent) 55%, transparent); }
+.fx-tempo .novis .title { font-size: 156px; }
+.fx-tempo .split.novis .title { font-size: 124px; }
+.fx-tempo .title .c { display: inline-block; white-space: pre; }
+.fx-tempo .title em { position: relative; display: inline-block; color: var(--accent); }
+.fx-tempo .title .hand { position: absolute; left: 50%; top: 56%; z-index: 1; font: 700 .56em/1 'Kalam', var(--sans); color: #fff; letter-spacing: 0;
+  text-transform: none; white-space: nowrap; text-shadow: 0 6px 24px rgba(0, 0, 0, .6); }
+.fx-tempo .card { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+/* glow: black with an emerald glow, dust, the narration typed under the headline, small HUD labels */
+body.fx-glow .bg { background: radial-gradient(95% 42% at 50% -4%, color-mix(in srgb, var(--accent) 36%, #000) 0%, transparent 72%),
+  radial-gradient(70% 38% at 0% 104%, color-mix(in srgb, var(--accent) 20%, #000) 0%, transparent 70%), #010302; }
+.dust { position: absolute; inset: 0; pointer-events: none; }
+.dust i { position: absolute; border-radius: 50%; background: #fff; }
+.orb { position: absolute; left: 86%; top: 8%; width: 22px; height: 22px; border-radius: 50%; background: #fff; z-index: 3; opacity: .9;
+  box-shadow: 0 0 18px 6px var(--accent), 0 0 70px 24px color-mix(in srgb, var(--accent) 50%, transparent); }
+.fx-glow .handle { display: none; }
+.fx-glow .kicker { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+.fx-glow .title em { color: var(--accent); text-shadow: 0 0 24px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 70px color-mix(in srgb, var(--accent) 45%, transparent); }
+.fx-glow .card { border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), 0 0 80px -20px color-mix(in srgb, var(--accent) 70%, transparent); }
+.say { align-self: stretch; text-align: left; margin-top: 18px; }
+.say .hud { font: 500 22px/1 var(--mono); letter-spacing: .08em; color: color-mix(in srgb, var(--accent) 75%, #fff); opacity: .85; }
+.say .lines { margin-top: 16px; min-height: 2.64em; font: 500 48px/1.32 var(--sans); color: #fff; letter-spacing: -.01em; }
+.say .line { display: none; }
+.say .dot { display: inline-block; width: 16px; height: 16px; margin-left: 8px; border-radius: 50%; background: #fff; vertical-align: .08em;
+  box-shadow: 0 0 12px 4px var(--accent), 0 0 34px 12px color-mix(in srgb, var(--accent) 55%, transparent); }
+.say .foot { display: flex; align-items: center; gap: 16px; margin-top: 16px; font: 400 20px/1 var(--mono); color: rgba(255, 255, 255, .42); }
+.say .foot i { flex: 1; border-top: 2px dashed rgba(255, 255, 255, .16); }

@@ -79,6 +79,19 @@ def test_every_style_has_several_looks_and_each_look_renders_css():
     assert explainer.look_css(None) == ""
 
 
+def test_a_look_fx_reaches_the_page_and_scenes_carry_the_spoken_words(tmp_path):
+    gsap = tmp_path / "gsap.min.js"
+    gsap.write_text("//", encoding="utf-8")
+    spec = {"theme": "dark", "topic": "t", "handle": "@h", "brand": "B", "end": 3.0, "scenes": []}
+    for key, look in director.LOOKS.items():
+        html = (explainer.write_project(spec, tmp_path / key, gsap, look=look) / "index.html").read_text(encoding="utf-8")
+        fx = look.get("fx", "")
+        assert ('class="t-dark f-short fx-' in html) == bool(fx) and (f'"fx": "{fx}"' in html) == bool(fx), key
+    assert {v.get("fx") for v in director.LOOKS.values()} >= {"tempo", "glow"}
+    scene = explainer.video_scenes([{"title": "T"}], [None], [(0.0, 2.0, [["Hello", 0.1, 0.4], ["bad"]])], "t")[0]
+    assert scene["say"] == [["Hello", 0.1, 0.4]]
+
+
 def test_choosing_ai_video_preselects_library_files_and_keeps_user_picks(env, make):
     chart = _library(env, "image", "chart.png", "chart, market")
     music = _library(env, "music", "calm.mp3", rights=False)
@@ -169,6 +182,19 @@ def test_switching_format_drops_the_old_video_and_busy_videos_are_locked(env, ma
     assert client.post(f"/api/director/{asset.id}/choose", json={"format": "ai_video"}).status_code == 409
 
 
+def test_format_switched_on_the_script_page_wins_and_planning_again_keeps_the_video(env, make):
+    asset = make()
+    director.choose(env.db, asset, "ai_video")
+    assert client.patch(f"/api/scripts/{asset.id}", json={"source_type": "facecam_recording"}).status_code == 200
+    asset.output_path, asset.status = "/x/facecam.mp4", "done"
+    env.db.commit()
+    assert client.get(f"/api/director/{asset.id}").json()["brief"]["format"] == "facecam"
+    assert client.post(f"/api/director/{asset.id}/prepare").status_code == 200  # "Save script and plan again"
+    env.db.expire_all()
+    assert (asset.source_type, asset.output_path) == ("facecam_recording", "/x/facecam.mp4")
+    assert client.post(f"/api/director/{asset.id}/make").status_code == 400  # facecam is made from a recording
+
+
 def test_ai_graphics_change_but_spoken_words_do_not(monkeypatch):
     from types import SimpleNamespace
 
@@ -178,6 +204,12 @@ def test_ai_graphics_change_but_spoken_words_do_not(monkeypatch):
     _topic, beats = beat_builder.build_short_beats("Demo", "First line here. Second line here.", per_line=True)
     assert [b["say"] for b in beats] == ["First line here.", "Second line here."]
     assert [b["visual"]["type"] for b in beats] == ["words", "flow"]
+
+
+def test_visual_lines_sent_as_objects_are_not_printed_as_code():
+    beats = beat_builder._sanitize_beats([{"say": "Stop losing money.", "visual": {"type": "messages", "lines": [
+        {"title": "ALERT", "sub": "STOP LOSING REAL MONEY TODAY", "badge": "WARNING"}]}}])
+    assert beats[0]["visual"]["lines"] == ["ALERT | STOP LOSING REAL MONEY TODAY | WARNING"]
 
 
 def test_script_form_saves_a_draft_for_the_director(env):

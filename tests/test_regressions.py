@@ -111,9 +111,10 @@ def test_facecam_rerun_starts_from_the_raw_recording(env, monkeypatch):
     mt = tasks.media_tools
     monkeypatch.setattr(mt, "ffmpeg_bin", lambda: "ffmpeg")
     monkeypatch.setattr(mt, "detect_speech_spans", lambda _src, _cuts: [(0, 1)])
-    monkeypatch.setattr(mt, "trim_to_vertical", lambda src, _spans, _out: sources.append(src))
-    monkeypatch.setattr(mt, "transcribe", lambda _media: [])
-    monkeypatch.setattr(mt, "finish_vertical", lambda _in, out, _work, **_k: Path(out).write_bytes(b"done"))
+    monkeypatch.setattr(mt, "trim_spans", lambda src, _spans, _out: sources.append(src))
+    monkeypatch.setattr(mt, "transcribe", lambda _media, **_k: [])
+    monkeypatch.setattr(tasks.facecam_edit, "compose", lambda *_a, **_k: None)
+    monkeypatch.setattr(tasks.facecam_edit, "mix_audio", lambda _in, out, _work, **_k: Path(out).write_bytes(b"done"))
     monkeypatch.setattr(tasks, "_attach_thumbnail_and_metadata", lambda *_a: None)
     monkeypatch.setattr(worker, "enqueue", lambda fn, *a, **_k: fn(*a))
     tasks.task_process_facecam_recording(asset.id)

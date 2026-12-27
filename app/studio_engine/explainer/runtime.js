@@ -6,6 +6,7 @@
   const tl = gsap.timeline({ paused: true });
   const root = document.getElementById('root');
   const D = (s) => (POST ? Math.min(s, 0.25) : s);  // carousel slides: everything lands fast before the still
+  const FX = P.fx || '';  // a look's extra layer (director.py LOOKS "fx"): '' changes nothing
 
   const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -51,6 +52,82 @@
     bg.appendChild(b);
     if (!POST) tl.to(b, { x: (k % 2 ? -1 : 1) * P.w * 0.08, y: (k < 2 ? 1 : -1) * P.h * 0.06, duration: 9 + k * 2, ease: 'sine.inOut', repeat: Math.ceil(P.end / (9 + k * 2)), yoyo: true }, 0);
   });
+
+  // ---------- look fx ----------
+  const arcs = [], stars = [];
+  if (FX === 'tempo') root.appendChild(el('div', 'halftone'));
+  if (FX === 'glow') {  // drifting dust and one floating light, like a lens in a dark room
+    const dust = el('div', 'dust'); root.appendChild(dust); const r = rng(1234);
+    for (let k = 0; k < 70; k++) {
+      const d = el('i'); const size = 2 + r() * 5;
+      Object.assign(d.style, { width: size + 'px', height: size + 'px', left: (r() * P.w) + 'px', top: (r() * P.h) + 'px', opacity: (0.15 + r() * 0.45).toFixed(2) });
+      if (size > 5.5) d.style.filter = 'blur(2px)';
+      dust.appendChild(d);
+      const dx = (r() - 0.5) * 120, dy = -(60 + r() * 160);
+      if (!POST) tl.to(d, { x: dx, y: dy, duration: P.end, ease: 'none' }, 0);
+    }
+    const orb = el('div', 'orb'); root.appendChild(orb);
+    if (!POST) tl.to(orb, { y: 46, x: -20, duration: 3.2, ease: 'sine.inOut', repeat: Math.ceil(P.end / 3.2), yoyo: true }, 0);
+  }
+  const STAR = (() => {  // a 14-point burst; the outline is roughened so it looks hand cut
+    const pts = []; for (let k = 0; k < 28; k++) { const rr = k % 2 ? 31 : 50, an = (k / 28) * Math.PI * 2; pts.push(`${(Math.sin(an) * rr).toFixed(1)},${(-Math.cos(an) * rr).toFixed(1)}`); }
+    return `<svg viewBox="-60 -60 120 120"><defs><filter id="rough" x="-20%" y="-20%" width="140%" height="140%"><feTurbulence type="fractalNoise" baseFrequency="0.09" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.2"/></filter></defs>`
+      + `<polygon class="fill" points="${pts.join(' ')}"/><polygon class="edge" points="${pts.join(' ')}" filter="url(#rough)"/></svg>`;
+  })();
+  function arcify(node, at) {  // the kicker on an arc, letters bouncing up one by one (placed by layoutFx)
+    const text = node.textContent; node.textContent = ''; node.classList.add('arc');
+    [...text].forEach((ch) => { const s = el('span', 'ch'); const i = el('i'); i.textContent = ch; s.appendChild(i); node.appendChild(s); });
+    tl.fromTo(node.querySelectorAll('i'), { opacity: 0, y: 40, scale: 0.2 }, { opacity: 1, y: 0, scale: 1, duration: D(0.5), ease: 'back.out(3)', stagger: POST ? 0 : Math.min(0.04, 0.9 / Math.max(1, text.length)) }, at);
+    arcs.push(node);
+  }
+  function bounceTitle(title, at) {  // letters jump in; an emphasised word gets a white handwritten copy over it
+    const chars = [];
+    title.querySelectorAll('.w').forEach((w) => {
+      const host = w.querySelector('em') || w; const word = host.textContent; host.textContent = '';
+      [...word].forEach((ch) => { const c = el('span', 'c'); c.textContent = ch; host.appendChild(c); chars.push(c); });
+      if (host !== w && /[^\d\s%.,+-]/.test(word)) { const hand = el('span', 'hand'); hand.textContent = word; host.appendChild(hand); }  // a number reads best alone
+    });
+    const st = POST ? 0 : Math.min(0.035, 0.8 / Math.max(1, chars.length));
+    tl.fromTo(chars, { opacity: 0, y: 80, scaleY: 0.2 }, { opacity: 1, y: 0, scaleY: 1, duration: D(0.5), ease: 'back.out(2.4)', stagger: st }, at);
+    const t = at + st * chars.length + (POST ? 0 : 0.15);
+    title.querySelectorAll('.hand').forEach((h) => tl.fromTo(h, { xPercent: -50, yPercent: -50, rotation: -16, scale: 0, opacity: 0 },
+      { xPercent: -50, yPercent: -50, rotation: -6, scale: 1, opacity: 1, duration: D(0.45), ease: 'back.out(2.6)' }, t));
+  }
+  function typed(head, s, i, a, b) {  // the narration typed as it is spoken, a glowing dot at its edge; 2 lines a page
+    const ws = (s.say || []).filter((w) => String(w[0]).trim()); if (!ws.length) return;
+    const box = el('div', 'say'); box.appendChild(el('div', 'hud', i ? `[ step ${i} ]` : '[ start ]'));
+    const pages = [[]]; let n = 0;
+    ws.forEach((w) => { const len = String(w[0]).length + 1; if (pages[pages.length - 1].length && n + len > 58) { pages.push([]); n = 0; } pages[pages.length - 1].push(w); n += len; });
+    const lines = el('div', 'lines'); box.appendChild(lines);
+    pages.forEach((pg, p) => {
+      const line = el('div', 'line'); lines.appendChild(line);
+      const from = p ? Math.max(a, pg[0][1] - 0.05) : a;
+      tl.set(line, { display: 'block' }, from);
+      if (p + 1 < pages.length) tl.set(line, { display: 'none' }, Math.max(from + 0.1, pages[p + 1][0][1] - 0.05));
+      pg.forEach((w, k) => {
+        const t0 = Math.min(Math.max(w[1], from), b - 0.2), t1 = Math.max(t0 + 0.05, Math.min(w[2], b - 0.1));
+        const txt = (k ? ' ' : '') + String(w[0]);
+        [...txt].forEach((ch, c) => { const sp = el('span'); sp.textContent = ch; sp.style.display = 'none'; line.appendChild(sp); tl.set(sp, { display: 'inline' }, POST ? from : t0 + (t1 - t0) * c / txt.length); });
+      });
+      line.appendChild(el('span', 'dot'));
+    });
+    box.appendChild(el('div', 'foot', `<i></i><span>${esc(P.handle || '')}</span>`));
+    head.appendChild(box); pop(box, a + 0.15, { y: 14 });
+  }
+  function layoutFx() {  // needs real glyph widths, so it runs again once the fonts load
+    arcs.forEach((node) => {
+      const spans = [...node.children]; if (!spans.length) return;
+      const ws = spans.map((s) => s.offsetWidth); const total = ws.reduce((x, y) => x + y, 0);
+      const R = Math.max(280, total / 1.6), W = node.clientWidth; let s = -total / 2, low = 0;
+      spans.forEach((sp, k) => {
+        const phi = (s + ws[k] / 2) / R; s += ws[k];
+        const y = 10 + R * (1 - Math.cos(phi)); low = Math.max(low, y);
+        Object.assign(sp.style, { left: (W / 2 + R * Math.sin(phi)) + 'px', top: y + 'px', transform: `translate(-50%, 0) rotate(${(phi * 180 / Math.PI).toFixed(2)}deg)` });
+      });
+      node.style.height = (low + spans[0].offsetHeight + 6) + 'px';
+    });
+    stars.forEach(([ring, head, title]) => { ring.style.top = (head.offsetTop + title.offsetTop + title.offsetHeight / 2 - ring.offsetHeight / 2) + 'px'; });
+  }
 
   function moodLayer(mood, seed) {
     const m = el('div', 'moodbg');
@@ -308,7 +385,7 @@
   const dots = POST ? el('div', 'dots') : null; if (dots) { P.scenes.forEach(() => dots.appendChild(el('i'))); root.appendChild(dots); }
   const fits = [];
   P.scenes.forEach((s, i) => {
-    const sc = el('section', `scene ${s.visual ? '' : 'novis'} ${plain(s.title).trim() || !s.visual ? '' : 'notitle'} kind-${s.kind || 'beat'} mood-${s.mood || 'base'}`);
+    const sc = el('section', `scene ${s.visual ? '' : 'novis'} ${plain(s.title).trim() || !s.visual ? '' : 'notitle'} kind-${s.kind || 'beat'} mood-${s.mood || 'base'} ${s.layout === 'split' ? 'split' : ''}`);
     if (s.mood === 'dark' || s.mood === 'sky') sc.appendChild(moodLayer(s.mood, i));
     const head = el('div', 'head');
     if (s.kicker) head.appendChild(el('div', 'kicker', esc(s.kicker)));
@@ -331,9 +408,18 @@
       if (!last) tl.to(sc, { autoAlpha: 0, ...M[1], duration: 0.3, ease: 'power2.in' }, b - 0.3);
     }
     if (dots) { tl.set(dots.children[i], { className: 'on' }, a); if (!last) tl.set(dots.children[i], { className: '' }, b); }
-    const kick = head.querySelector('.kicker'); if (kick) pop(kick, a + 0.05, { y: 12 });
-    tl.fromTo(title.querySelectorAll('.w'), { opacity: 0, y: 22, filter: 'blur(12px)' },
+    const kick = head.querySelector('.kicker');
+    if (kick && FX === 'tempo') arcify(kick, a + 0.05); else if (kick) pop(kick, a + 0.05, { y: 12 });
+    const shown = plain(s.title).trim() && !(s.layout === 'split' && s.visual);  // .split:not(.novis) hides the head
+    if (FX === 'tempo' && shown) {
+      const ring = el('div', 'star', STAR); sc.appendChild(ring); stars.push([ring, head, title]);
+      tl.fromTo(ring, { scale: 0, rotation: -40 }, { scale: 1, rotation: 0, duration: D(0.6), ease: 'back.out(1.8)' }, a + 0.05);
+      if (!POST) tl.fromTo(ring.firstChild, { rotation: 0 }, { rotation: 20 + 10 * (b - a), duration: b - a, ease: 'none' }, a);
+    }
+    if (FX === 'tempo') bounceTitle(title, a + 0.12);
+    else tl.fromTo(title.querySelectorAll('.w'), { opacity: 0, y: 22, filter: 'blur(12px)' },
       { opacity: 1, y: 0, filter: 'blur(0px)', duration: D(0.5), stagger: POST ? 0 : Math.min(0.09, 0.9 / Math.max(1, title.querySelectorAll('.w').length)), ease: 'power3.out' }, a + 0.12);
+    if (FX === 'glow' && s.layout !== 'split') typed(head, s, i, a, b);
     const body = head.querySelector('.body'); if (body) pop(body, a + 0.3, { y: 12 });
     if (s.visual && C[s.visual.type]) {
       const stage = el('div', 'stage'); const fit = el('div', 'fit'); stage.appendChild(fit); sc.appendChild(stage);
@@ -342,12 +428,19 @@
       C[s.visual.type](fit, s.visual, ctx); fits.push([stage, fit]);
     }
   });
+  if (FX === 'tempo' && !POST) {  // every cut: one white frame, one accent frame
+    const fl = el('div', 'flash'); root.appendChild(fl);
+    const acc = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#ff2b3a';
+    P.scenes.slice(1).forEach((s) => tl.set(fl, { opacity: 0.9, backgroundColor: '#ffffff' }, s.start)
+      .set(fl, { opacity: 0.55, backgroundColor: acc }, s.start + 1 / 30).set(fl, { opacity: 0 }, s.start + 2 / 30));
+  }
   if (!POST) tl.set({}, {}, P.end);
   else tl.set({}, {}, P.end);
 
   function refit() {  // scale each visual to its stage (cards are designed ~900 px wide)
+    layoutFx();
     fits.forEach(([stage, fit]) => {
-      const s = Math.min(1.3, stage.clientWidth / Math.max(1, fit.scrollWidth), stage.clientHeight / Math.max(1, fit.scrollHeight));
+      const s = Math.min(stage.closest('.split') ? 1.7 : 1.3, stage.clientWidth / Math.max(1, fit.scrollWidth), stage.clientHeight / Math.max(1, fit.scrollHeight));
       fit.style.transform = `translate(-50%, -50%) scale(${s.toFixed(4)})`;
     });
   }

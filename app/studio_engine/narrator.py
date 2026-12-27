@@ -1,4 +1,5 @@
-"""Neural voiceover synthesis for Shorts using edge-tts with exact word timestamps."""
+"""Voiceover synthesis for Shorts: Chatterbox (natural, local, can be the creator's own voice) by default,
+Microsoft Edge as the fallback, ElevenLabs / OpenAI with their keys."""
 
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 SAMPLE_RATE = 24000
 PAUSE_SENTENCE_S = 0.24
 PAUSE_SCENE_S = 0.45
+# Every TTS line is cleaned the same way: no rumble, softer "s", an even level from line to line.
+_CLEAN_VOICE = "highpass=f=70,deesser=i=0.35,acompressor=threshold=-18dB:ratio=2.5:attack=8:release=120:makeup=1.5"
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
 _GUJARATI_RE = re.compile(r"[\u0A80-\u0AFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
@@ -32,11 +35,9 @@ _HINGLISH_WORDS_RE = re.compile(
     re.I,
 )
 
-DEFAULT_VOICES: dict[str, str] = {
-    "en": "en-US-AndrewMultilingualNeural",
-    "hi": "hi-IN-SwaraNeural",
-    "gu": "gu-IN-DhwaniNeural",
-}
+DEFAULT_VOICES: dict[str, str] = {"en": "chatterbox", "hi": "chatterbox", "gu": "gu-IN-DhwaniNeural"}
+# Read the whole video when the chosen voice can't run (no Chatterbox install, no key, offline model).
+EDGE_FALLBACK: dict[str, str] = {"en": "en-US-AndrewMultilingualNeural", "hi": "hi-IN-SwaraNeural", "gu": "gu-IN-DhwaniNeural"}
 
 
 class VoiceSynthesisError(RuntimeError):
@@ -67,7 +68,21 @@ def detect_voice(text: str, requested_voice: str = "") -> str:
     return voice_for_language(detect_language(text))
 
 
+def my_voice_sample(voice_id: str) -> Path:
+    """The recording a local "My voice" is cloned from."""
+    from app.config import get_settings
+
+    return get_settings().data_path / "my_voices" / f"{voice_id}.wav"
+
+
 def voice_label(voice: str) -> str:
+    if voice == "chatterbox":
+        return "Natural voice · Chatterbox"
+    if voice.startswith(("elevenlabs:", "chatterbox:")):
+        from app.config import get_settings
+
+        name = next((v.get("name") for v in get_settings().my_voices if v.get("id") == voice[11:]), "")
+        return f"Your voice · {name}" if name else voice.split(":")[0].title()
     if voice == "elevenlabs":
         return "ElevenLabs"
     if voice.startswith("openai:"):
@@ -95,7 +110,7 @@ async def _synthesize_edge_with_words(text: str, voice: str, *, retries: int = 3
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
-            communicate = edge_tts.Communicate(text=text, voice=voice, boundary="WordBoundary")
+            communicate = edge_tts.Communicate(text=text, voice=voice, rate="+4%", pitch="+2Hz", boundary="WordBoundary")  # a touch brighter
             audio_chunks: list[bytes] = []
             words: list[list[Any]] = []
             async for chunk in communicate.stream():
@@ -134,6 +149,8 @@ def _decode_mp3_to_pcm24k(mp3_bytes: bytes, work_dir: Path, ffmpeg_bin: str) -> 
                 "-y",
                 "-i",
                 str(mp3_path),
+                "-af",
+                _CLEAN_VOICE,
                 "-ac",
                 "1",
                 "-ar",
@@ -152,12 +169,18 @@ def _decode_mp3_to_pcm24k(mp3_bytes: bytes, work_dir: Path, ffmpeg_bin: str) -> 
         return reader.readframes(reader.getnframes())
 
 
-def _fallback_word_timings(text: str, duration_s: float) -> list[list[Any]]:
+def _fallback_word_timings(text: str, duration_s: float, start_s: float = 0.0) -> list[list[Any]]:
+    """Spread the words over the speech by length: "backtesting" takes longer to say than "ko"."""
     tokens = [tok for tok in text.split() if tok.strip()]
     if not tokens:
         return []
-    step = duration_s / len(tokens)
-    return [[tok, round(idx * step, 3), round((idx + 1) * step, 3)] for idx, tok in enumerate(tokens)]
+    total = sum(len(tok) + 2 for tok in tokens)
+    out, cursor = [], start_s
+    for tok in tokens:
+        end = cursor + duration_s * (len(tok) + 2) / total
+        out.append([tok, round(cursor, 3), round(end, 3)])
+        cursor = end
+    return out
 
 
 def _synth_edge(voice: str):
@@ -165,17 +188,31 @@ def _synth_edge(voice: str):
 
 
 def _synth_elevenlabs(api_key: str, voice_id: str):
+    previous = [""]  # the line read before: with it each line continues the tone instead of restarting flat
+
     def synth(text: str) -> tuple[bytes, list[list[Any]]]:
         import httpx
 
+        if detect_language(text) == "gu":  # multilingual_v2 has no Gujarati; v3 does
+            body: dict[str, Any] = {"text": text, "model_id": "eleven_v3"}
+        else:
+            body = {
+                "text": text,
+                "model_id": "eleven_multilingual_v2",
+                # less stable + some style = a happier, livelier read; high similarity = closer to a cloned voice
+                "voice_settings": {"stability": 0.4, "similarity_boost": 0.85, "style": 0.3, "use_speaker_boost": True},
+            }
+            if previous[0]:
+                body["previous_text"] = previous[0]
         r = httpx.post(
             f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
             headers={"xi-api-key": api_key, "accept": "audio/mpeg"},
-            json={"text": text, "model_id": "eleven_multilingual_v2"},
+            json=body,
             timeout=60,
         )
         r.raise_for_status()
-        return r.content, []  # no word timings: _fallback_word_timings spreads them evenly
+        previous[0] = text
+        return r.content, []  # no word timings: _fallback_word_timings spreads them by length
 
     return synth
 
@@ -187,7 +224,9 @@ def _synth_openai(api_key: str, voice: str = "alloy"):
         r = httpx.post(
             "https://api.openai.com/v1/audio/speech",
             headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": "gpt-4o-mini-tts", "voice": voice, "input": text, "response_format": "mp3"},
+            json={"model": "gpt-4o-mini-tts", "voice": voice, "input": text, "response_format": "mp3",
+                  "instructions": "Talk like a happy teacher on YouTube explaining to a friend: smiling, warm, "
+                                  "clear and relaxed, natural pace with small pauses. Not like an announcer."},
             timeout=60,
         )
         r.raise_for_status()
@@ -205,8 +244,9 @@ def _synth_macos_say(text: str, voice: str = "") -> tuple[bytes, list[list[Any]]
 
 
 def synth_for_voice(voice: str):
-    """A `synth(text) -> (audio_bytes, word_spans)` for any voice id: an Edge ShortName, "say:<Name>",
-    "elevenlabs" or "openai:<voice>". Paid voices raise when their key is missing, so the chain falls back."""
+    """A `synth(text) -> (audio_bytes, word_spans)` for any voice id: "chatterbox", "chatterbox:<id>" (a local
+    My voice), an Edge ShortName, "say:<Name>", "elevenlabs", "elevenlabs:<voice_id>" (an ElevenLabs My voice) or
+    "openai:<voice>". A voice that can't run raises on the first line, so the chain falls back."""
     from app.config import get_settings
 
     s = get_settings()
@@ -216,8 +256,19 @@ def synth_for_voice(voice: str):
             raise RuntimeError(f"{name} key is not set in Settings.")
         return fail
 
-    if voice == "elevenlabs":
-        return _synth_elevenlabs(s.elevenlabs_api_key, s.elevenlabs_voice_id) if s.elevenlabs_api_key else missing("ElevenLabs")
+    def missing_sample(_text: str):
+        raise RuntimeError("The recording of this voice is gone. Record My voice again in Settings.")
+
+    if voice == "chatterbox" or voice.startswith("chatterbox:"):
+        from app.studio_engine import chatterbox
+
+        ref = my_voice_sample(voice[11:]) if voice.startswith("chatterbox:") else None
+        if ref is not None and not ref.is_file():
+            return missing_sample
+        return chatterbox.synth(ref)
+    if voice == "elevenlabs" or voice.startswith("elevenlabs:"):
+        voice_id = voice.partition(":")[2] or s.elevenlabs_voice_id
+        return _synth_elevenlabs(s.elevenlabs_api_key, voice_id) if s.elevenlabs_api_key else missing("ElevenLabs")
     if voice.startswith("openai:"):
         return _synth_openai(s.openai_api_key, voice.split(":", 1)[1]) if s.openai_api_key else missing("OpenAI")
     if voice.startswith("say:"):
@@ -257,7 +308,7 @@ def _narrate_lines(lines: list[tuple[str, float]], out_wav: Path, ffmpeg_bin: st
 
 
 def narration_attempts(text: str, requested_voice: str = "") -> list[tuple[str, Any]]:
-    """Provider order: the voice chosen in Settings (any provider; ElevenLabs/OpenAI only work with their key),
+    """Provider order: the voice chosen in Settings (Chatterbox by default; ElevenLabs/OpenAI only with their key),
     then the free Edge voice for the script's language, then the offline macOS voice.
 
     voice_mode "per_line" gives each sentence the Settings voice of its own language, for mixed
@@ -273,7 +324,7 @@ def narration_attempts(text: str, requested_voice: str = "") -> list[tuple[str, 
     else:
         voice = detect_voice(text, requested_voice)
         attempts.append((voice_label(voice), synth_for_voice(voice)))
-    fallback = DEFAULT_VOICES[detect_language(text)]
+    fallback = EDGE_FALLBACK[detect_language(text)]
     attempts.append((voice_label(fallback), _synth_edge(fallback)))
     if shutil.which("say"):
         attempts.append(("macOS system voice", _synth_macos_say))

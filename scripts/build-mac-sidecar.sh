@@ -9,6 +9,7 @@ cd "$ROOT_DIR"
 PYTHON="${PYTHON:-python3}"
 "$PYTHON" -m PyInstaller --version >/dev/null 2>&1 || "$PYTHON" -m pip install pyinstaller
 # The explainer folder (animation runtime, CSS, fonts) is data, so PyInstaller skips it unless told.
+# onnxruntime runs the facecam matte (matte.py); its native libraries must come along.
 "$PYTHON" -m PyInstaller \
   --noconfirm \
   --clean \
@@ -19,6 +20,7 @@ PYTHON="${PYTHON:-python3}"
   --collect-all yt_dlp \
   --collect-all faster_whisper \
   --collect-all vosk \
+  --collect-all onnxruntime \
   --add-data "$ROOT_DIR/app/studio_engine/explainer:app/studio_engine/explainer" \
   app/sidecar.py
 

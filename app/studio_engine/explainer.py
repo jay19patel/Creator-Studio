@@ -233,12 +233,14 @@ def video_scenes(
                 "mood": beat.get("mood") if beat.get("mood") in MOODS else "base",
                 "visual": visual,
                 "cues": cues(item_texts(visual), words, start + 0.35, end),
+                "say": [[str(w[0]), round(float(w[1]), 3), round(float(w[2]), 3)] for w in words if len(w) >= 3],  # fx glow types it
             }
         )
     return scenes
 
 
-_LOOK_FONTS = {"sans": "var(--sans)", "serif": "var(--serif)", "mono": "var(--mono)"}
+_LOOK_FONTS = {"sans": "var(--sans)", "serif": "var(--serif)", "mono": "var(--mono)", "display": "var(--display)"}
+FX = ("tempo", "glow")  # runtime.js animation layers a look can add (director.LOOKS "fx")
 
 
 def look_css(look: dict[str, Any] | None) -> str:
@@ -279,9 +281,10 @@ def write_project(
 
     width, height = SIZES["short"]
     theme = spec.get("theme") if spec.get("theme") in THEMES else "light"
-    data_json = json.dumps({**spec, "format": "short", "theme": theme, "w": width, "h": height}, ensure_ascii=False).replace(
-        "</", "<\\/"
-    )
+    fx = (look or {}).get("fx", "")
+    fx = fx if fx in FX else ""
+    data = {**spec, "format": "short", "theme": theme, "w": width, "h": height} | ({"fx": fx} if fx else {})
+    data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     (project_dir / "index.html").write_text(
         f"""<!doctype html>
 <html lang="en">
@@ -294,7 +297,7 @@ def write_project(
 {look_css(look)}</style>
 <script src="assets/gsap.min.js"></script>
 </head>
-<body class="t-{theme} f-short">
+<body class="t-{theme} f-short{f' fx-{fx}' if fx else ''}">
 <div id="root" data-composition-id="root" data-start="0" data-duration="{spec['end']:.3f}" data-width="{width}" data-height="{height}" data-fps="30"></div>
 <script>window.PACK = {data_json};</script>
 <script src="assets/runtime.js"></script>

@@ -830,7 +830,11 @@ async function renderReviewQueue(el, assets) {
   const waiting = runs.filter((r) => ["awaiting_approval", "awaiting_choice"].includes(r.status));
   const inRuns = new Set(waiting.map((r) => r.asset_id));
   const items = [
-    ...waiting.map((r) => ({ title: r.title, thumb: thumbOf[r.asset_id] || "", badge: `<span class="status-pill status-queued">${r.status === "awaiting_choice" ? "Choose AI or Facecam" : "Awaiting approval"}</span>`, go: () => (r.status === "awaiting_choice" ? navigate("director", { directorId: r.asset_id }) : navigate("pipeline", { pipelineTab: "all" })) })),
+    ...waiting.map((r) => ({ title: r.title, thumb: thumbOf[r.asset_id] || "", badge: `<span class="status-pill status-queued">${r.status === "awaiting_choice" ? "Choose AI or Facecam" : "Awaiting approval"}</span>`, go: () => {
+      if (r.status === "awaiting_choice") return navigate("director", { directorId: r.asset_id });
+      state.tabs[`script-${r.asset_id}`] = "reviewing";
+      navigate("script-detail", { scriptId: r.asset_id });
+    } })),
     ...assets.filter((a) => ["copyright_check", "ready_to_upload"].includes(a.pipeline_stage) && !inRuns.has(a.id)).map((a) => ({
       title: a.title, thumb: a.thumbnail_path, badge: _pipelineStageBadge(a),
       go: () => { state.tabs[`script-${a.id}`] = "reviewing"; navigate("script-detail", { scriptId: a.id }); },
@@ -3653,7 +3657,7 @@ async function renderScriptDetail(root) {
 
     ${run ? `<div class="card card-pad pipe-strip" id="sd-run">
       <div class="pipe-head">
-        <strong>AI pipeline</strong>
+        <strong>Progress</strong>
         ${pipelineStatusHtml(pipelineStatusOf(run))}
         <div class="idea-actions" style="margin-left:auto;">${pipelineActionsHtml(run.id, run.stage, pipelineStatusOf(run), false)}</div>
       </div>
@@ -3732,42 +3736,38 @@ async function renderScriptDetail(root) {
         </div>
       </div>`)}
 
-    ${tabPanelHtml(scope, "creating", activeTab, "Step 3. Choose how the video is made (AI video or your own facecam recording), then make the thumbnail and the YouTube title text.", `
+    ${tabPanelHtml(scope, "creating", activeTab, "Step 3. Make the video, then the thumbnail and the YouTube title text.", `
+      <div class="card card-pad">
+        <h2 class="card-title" style="margin-bottom:4px;display:flex;align-items:center;gap:8px;">${icon(isFacecam ? "mic" : "sparkles")}${isFacecam ? "Made with your facecam" : "Made as an AI video"}</h2>
+        <p class="hint" style="margin-bottom:12px;">${isFacecam
+          ? "You read the script on the teleprompter; the app cuts the pauses and edits it with captions, visuals and music."
+          : "An AI voice reads the script over animated graphics and music."}
+          ${script.output_path ? " Making it again replaces the current video." : ""}</p>
+        <div class="idea-actions" style="flex-wrap:wrap;">
+          ${isFacecam
+            ? `<button type="button" class="btn" id="sd-record-card">${icon("mic", 14)}${script.output_path ? "Record again" : "Record with teleprompter"}</button>`
+            : `<button type="button" class="btn" id="sd-queue-ai">${icon("play", 14)}${script.output_path ? "Make it again" : "Make my video"}</button>`}
+          ${script.kind === "short" ? `<button type="button" class="btn btn-secondary" id="sd-switch" data-format="${isFacecam ? "ai_video" : "facecam"}">${icon(isFacecam ? "sparkles" : "mic", 14)}Make it ${isFacecam ? "as an AI video" : "with your facecam"} instead</button>` : ""}
+        </div>
+      </div>
       <div class="card card-pad" id="sd-scenes">
         <h2 class="card-title" style="margin-bottom:4px;display:flex;align-items:center;gap:8px;">${icon("film")}Scenes &amp; assets</h2>
         <p class="hint" style="margin-bottom:12px;">${isFacecam
-          ? "These cutaways cover your recording while you say that line."
+          ? "These files show above you (split screen) while you say that line."
           : "Files play in the visual area while that line is spoken; face clips fill the screen."}</p>
         <div id="sd-scenes-body"><p class="hint">Loading scenes…</p></div>
       </div>
       <div class="profile-grid">
         <div class="stack-col">
         <div class="card card-pad">
-          <h2 class="card-title" style="margin-bottom:12px;">Format &amp; output settings</h2>
+          <h2 class="card-title" style="margin-bottom:12px;">Video settings</h2>
           <div class="form" style="gap:12px;">
             <div class="field">
-              <label class="field-label">Output mode</label>
-              <select id="sd-mode">
-                <option value="facecam_recording" ${isFacecam ? "selected" : ""}>Facecam recording (teleprompter)</option>
-                <option value="script" ${!isFacecam ? "selected" : ""}>AI video script</option>
+              <label class="field-label">Format</label>
+              <select id="sd-kind">
+                <option value="short" ${script.kind === "short" ? "selected" : ""}>Short (9:16)</option>
+                <option value="long" ${script.kind === "long" ? "selected" : ""}>Long (16:9)</option>
               </select>
-            </div>
-            <div class="grid-2" style="margin-bottom:0;">
-              <div class="field">
-                <label class="field-label">Format</label>
-                <select id="sd-kind">
-                  <option value="short" ${script.kind === "short" ? "selected" : ""}>Short (9:16)</option>
-                  <option value="long" ${script.kind === "long" ? "selected" : ""}>Long (16:9)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label">Status</label>
-                <select id="sd-status">
-                  <option value="draft" ${script.status === "draft" ? "selected" : ""}>Draft</option>
-                  <option value="queued" ${script.status === "queued" ? "selected" : ""}>Queued</option>
-                  <option value="done" ${script.status === "done" ? "selected" : ""}>Done</option>
-                </select>
-              </div>
             </div>
             <div class="field" id="sd-style-wrap" style="display:${isFacecam ? "none" : "flex"};">
               <label class="field-label">AI video style</label>
@@ -3778,11 +3778,6 @@ async function renderScriptDetail(root) {
             <div class="field">
               <label class="field-label">Reference URL (optional)</label>
               <input type="url" id="sd-source-url" value="${esc(script.source_url || "")}" placeholder="https://youtube.com/watch?v=..." />
-            </div>
-            <div id="sd-mode-action" style="padding-top:4px;">
-              ${isFacecam
-                ? `<button type="button" class="btn" style="width:100%;" id="sd-record-card">Open in Facecam Teleprompter</button>`
-                : `<button type="button" class="btn btn-secondary" style="width:100%;" id="sd-queue-ai">Queue AI Video Render</button>`}
             </div>
           </div>
         </div>
@@ -3937,10 +3932,7 @@ async function renderScriptDetail(root) {
   bindPipelineActions(root, () => renderScriptDetail(root));
   const titleEl = document.getElementById("sd-title");
   const textEl = document.getElementById("sd-text");
-  const modeEl = document.getElementById("sd-mode");
   const kindEl = document.getElementById("sd-kind");
-  const statusEl = document.getElementById("sd-status");
-  const styleWrap = document.getElementById("sd-style-wrap");
   const styleEl = document.getElementById("sd-style");
   const srcUrlEl = document.getElementById("sd-source-url");
   const ytDescEl = document.getElementById("sd-yt-desc");
@@ -3953,10 +3945,6 @@ async function renderScriptDetail(root) {
     const localIso = new Date(base.getTime() - base.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
     schedDtEl.value = localIso;
   }
-
-  modeEl.onchange = () => {
-    styleWrap.style.display = modeEl.value === "facecam_recording" ? "none" : "flex";
-  };
 
   const updateStats = () => {
     const w = textEl.value.trim() ? textEl.value.trim().split(/\s+/).length : 0;
@@ -3985,10 +3973,8 @@ async function renderScriptDetail(root) {
         title: titleEl.value.trim(),
         script_text: textEl.value,
         kind: kindEl.value,
-        source_type: modeEl.value,
-        style: modeEl.value === "facecam_recording" ? "" : (styleEl?.value || ""),
+        style: isFacecam ? "" : (styleEl?.value || ""),
         source_url: srcUrlEl.value.trim(),
-        status: statusEl.value,
         youtube_description: ytDescEl ? ytDescEl.value : "",
         youtube_tags: ytTagsEl ? ytTagsEl.value : "",
         youtube_visibility: ytVisEl ? ytVisEl.value : "private",
@@ -4021,8 +4007,17 @@ async function renderScriptDetail(root) {
   document.getElementById("sd-queue-ai")?.addEventListener("click", async () => {
     await saveScript();
     await api(`/api/scripts/${script.id}/queue-ai`, { method: "POST" });
-    showToast("Queued AI video job!");
+    showToast("Making your video. It shows under Review when it is ready.");
     renderScriptDetail(root);
+  });
+  document.getElementById("sd-switch")?.addEventListener("click", async (e) => {
+    const toFacecam = e.currentTarget.dataset.format === "facecam";
+    if (script.output_path && !confirm(`Make it ${toFacecam ? "with your facecam" : "as an AI video"} instead? The current video is set aside; the new one replaces it.`)) return;
+    try {
+      await saveScript();
+      await api(`/api/director/${script.id}/choose`, { method: "POST", body: JSON.stringify({ format: e.currentTarget.dataset.format }) });
+      navigate("director", { directorId: script.id });
+    } catch (err) { showToast(err.message, true); }
   });
 
   bindOpenButtons(root);
@@ -4245,6 +4240,14 @@ function drawDirector(root, base, { script, brief: b }, busy) {
         <button type="button" class="btn btn-secondary btn-sm" id="dir-save">Save script and plan again</button>
       </div>
     </details>
+    ${script.output_path ? `
+      <details class="card director-script">
+        <summary>Your video now${script.source_type === "facecam_recording" ? " · facecam" : " · AI video"}</summary>
+        <div class="director-script-body">
+          <video controls preload="metadata" src="file://${encodeURI(script.output_path)}" style="width:100%;max-height:360px;border-radius:10px;background:#000;"></video>
+          <p class="hint">Choose below how to make it. Making it again replaces this video.</p>
+        </div>
+      </details>` : ""}
     <h2 class="section-title director-q">How do you want to make it?</h2>
     <div class="director-options">
       ${option("ai_video", "sparkles", "AI video", "AI voice, graphics and music. You only check the files and press Make.")}
@@ -4598,7 +4601,11 @@ async function renderRecordSession(root) {
       return;
     }
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      // Ask for HD: the default 640x480 leaves a 270 px wide strip once cropped to 9:16.
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+        audio: true,
+      });
       preview.srcObject = stream;
       btnCam.textContent = "Turn off camera";
       await prepareVoice();
@@ -4611,7 +4618,7 @@ async function renderRecordSession(root) {
     if (!stream) return;
     chunks = [];
     let cuts = Promise.resolve(null);
-    recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8,opus" });
+    recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8,opus", videoBitsPerSecond: 8_000_000 });
     recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
     recorder.onstop = () => {
       const blob = new Blob(chunks, { type: "video/webm" });
@@ -4730,6 +4737,7 @@ async function renderSettings(root) {
     </div>
 
     <div class="card card-pad" id="db-card"></div>
+    <div class="card card-pad" id="pack-card"></div>
 
     <details class="card" id="adv-card">
       <summary>Advanced: cloud AI keys, Ollama address, FFmpeg, HyperFrames</summary>
@@ -4793,6 +4801,7 @@ async function renderSettings(root) {
   renderLocalAi(document.getElementById("ai-card"), modelInput);
   renderVoicesCard(document.getElementById("voice-card"));
   renderDatabaseCard(document.getElementById("db-card"));
+  renderSharePackCard(document.getElementById("pack-card"));
   const refreshStatus = () => renderStatus();
   state.refreshStatus = refreshStatus;
   refreshStatus();
@@ -5104,7 +5113,7 @@ function pipelineItemHtml(i) {
             ? `<button type="button" class="pipe-title link-btn" data-pipe-open="${esc(i.asset_id)}" title="${esc(i.title)}">${esc(i.title)}</button>`
             : `<strong class="pipe-title" title="${esc(i.title)}">${esc(i.title)}</strong>`}
           ${pipelineStatusHtml(i.status)}
-          <span class="badge ${i.mode === "auto" ? "badge-blue" : ""}">${i.mode === "auto" ? "AI pipeline" : "Made by you"}</span>
+          <span class="badge ${i.mode === "auto" ? "badge-blue" : ""}">${i.mode === "auto" ? "Started by AI" : "Made by you"}</span>
         </div>
         ${pipelineStepperHtml(i.stage, i.status)}
         ${i.hold ? `<p class="hint">${esc(i.hold)}</p>` : ""}
@@ -5527,6 +5536,7 @@ function openPlanItem(root, plan, item) {
 
 // ---------- Settings: Voices ----------
 const VOICE_SAMPLES = { en: ["en"], hi: ["hi", "hinglish"], gu: ["gu", "mix"] };
+const MY_VOICE_READ = "Namaste doston! Aaj ki video me hum ek aisi cheez ki baat karenge jo almost har naya trader galat karta hai. Main bhi shuru me yahi galti karta tha. Dekho, market me paisa banana utna mushkil nahi hai, mushkil hai paisa bachana. Isliye sabse pehle risk ki baat. Har trade se pehle khud se poochho: agar ye trade galat gaya, toh mera kitna nuksaan hoga? Jawab clear nahi hai, toh trade mat lo. Simple. Aap soch rahe hoge ki stop-loss se profit kam ho jayega. Haan, kabhi kabhi hoga. Lekin lambe time me wahi aapko market me tikaye rakhega. Toh chalo, step by step samajhte hain — aur video end tak zaroor dekhna!";
 const voicePlayer = new Audio();
 
 function stopVoicePreview() {
@@ -5574,9 +5584,33 @@ async function renderVoicesCard(card) {
     ["single", "One voice per video", "The whole video is read by the voice of its main language."],
     ["per_line", "Per line — for mixed Hindi, Gujarati, English scripts", "Each line is read by the voice of its own language."],
   ];
+  const mine = v.voices.filter((x) => x.mine);
+  const langsOf = (id) => v.voices.find((x) => x.id === id)?.langs || ["en", "hi", "gu"];
+  const isDefault = (id) => langsOf(id).every((lang) => v.selected[lang] === id);
   card.innerHTML = `
     <h2 class="card-title" style="margin-bottom:4px;display:flex;align-items:center;gap:8px;">${icon("mic")}Voices</h2>
     <p class="hint" style="margin-bottom:12px;">Who reads your scripts. Press Listen to hear a voice; the first play can take 2-5 seconds.</p>
+    <div class="sub-title" style="display:flex;align-items:center;gap:6px;">${icon("user", 13)}My voice</div>
+    ${v.can_clone ? `
+      <p class="hint" style="margin-top:4px;">Your AI videos can speak in your own voice, made on this Mac (nothing is uploaded). Record 1–2 minutes in a quiet room, the way you talk in your videos. Your energy, pace and pauses are what the voice copies, so don't read flat. Read this out loud, then keep talking about your topic:</p>
+      <p class="hint" style="margin-top:6px;font-style:italic;">“${esc(MY_VOICE_READ)}”</p>
+      <div class="idea-actions" style="margin:10px 0;align-items:center;flex-wrap:wrap;">
+        <input type="text" id="my-voice-name" placeholder="Name, e.g. My voice" maxlength="60" aria-label="Voice name" style="max-width:200px;" />
+        <button type="button" class="btn btn-secondary btn-sm" id="my-voice-rec">${icon("mic", 14)}Record</button>
+        <span class="hint tabular-nums" id="my-voice-time" aria-live="polite"></span>
+        <button type="button" class="btn btn-sm" id="my-voice-save" disabled>${icon("check", 14)}Save my voice</button>
+      </div>
+      <audio id="my-voice-take" controls hidden style="width:100%;margin-bottom:8px;"></audio>
+      ${mine.map((x) => `
+        <div class="row-item" style="padding:8px 0;">
+          <span><strong>${esc(x.label)}</strong>${isDefault(x.id) ? ` <span class="badge">Default</span>` : ""}</span>
+          <div class="idea-actions">
+            ${["hinglish", "gu", "en"].map((k) => `<button type="button" class="btn btn-secondary btn-sm" data-listen="${esc(x.id)}" data-sample="${k}">${icon("play", 14)}${esc(v.samples[k].label)}</button>`).join("")}
+            ${isDefault(x.id) ? "" : `<button type="button" class="btn btn-sm" data-use-everywhere="${esc(x.id)}" data-label="${esc(x.label)}">${icon("star", 14)}Use as default</button>`}
+            <button type="button" class="btn btn-secondary btn-sm" data-delete-mine="${esc(x.id.slice("elevenlabs:".length))}" aria-label="Delete ${esc(x.label)}">${icon("trash", 14)}</button>
+          </div>
+        </div>`).join("")}`
+    : `<p class="hint" style="margin:4px 0 12px;">Want scripts read in your own voice? Add an ElevenLabs key under Advanced above (voice cloning needs their Starter plan or higher), then record yourself here.</p>`}
     <div class="grid-2" style="margin-bottom:6px;">
       ${modes.map(([val, label, desc]) => `
         <label class="choice-card">
@@ -5589,7 +5623,7 @@ async function renderVoicesCard(card) {
       return `
         <div class="sub-title" style="display:flex;align-items:center;gap:6px;">${icon("globe", 13)}${esc(label)}</div>
         ${samples.map((k) => `<p class="hint" style="margin-top:4px;">${esc(v.samples[k].label)}: “${esc(v.samples[k].text)}”</p>`).join("")}
-        ${v.voices.filter((x) => x.lang === lang || x.lang === "any").map((x) => `
+        ${v.voices.filter((x) => (x.langs ? x.langs.includes(lang) : x.lang === lang || x.lang === "any")).map((x) => `
           <div class="row-item" style="padding:8px 0;">
             <label class="voice-pick">
               <input type="radio" name="voice-${esc(lang)}" value="${esc(x.id)}" data-lang="${esc(lang)}" data-label="${esc(x.label)}" ${v.selected[lang] === x.id ? "checked" : ""} />
@@ -5618,6 +5652,95 @@ async function renderVoicesCard(card) {
     };
   });
   card.querySelectorAll("[data-listen]").forEach((b) => { b.onclick = () => playVoicePreview(b); });
+  card.querySelectorAll("[data-use-everywhere]").forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.useEverywhere;
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify(Object.fromEntries(langsOf(id).map((lang) => [`voice_${lang}`, id]))) });
+        showToast(`${b.dataset.label} now reads every script`);
+        renderVoicesCard(card);
+      } catch (err) { showToast(err.message, true); }
+    };
+  });
+  card.querySelectorAll("[data-delete-mine]").forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm(`Delete this voice?${b.dataset.deleteMine.startsWith("cb-") ? "" : " It is also removed from your ElevenLabs account."} Languages that used it go back to the natural voice.`)) return;
+      try {
+        await api(`/api/voices/mine/${encodeURIComponent(b.dataset.deleteMine)}`, { method: "DELETE" });
+        renderVoicesCard(card);
+      } catch (err) { showToast(err.message, true); }
+    };
+  });
+  if (v.can_clone) bindMyVoiceRecorder(card);
+}
+
+// Record a sample of the user's own voice and save it as a voice (cloned on ElevenLabs).
+function bindMyVoiceRecorder(card) {
+  const recBtn = card.querySelector("#my-voice-rec");
+  const timeEl = card.querySelector("#my-voice-time");
+  const saveBtn = card.querySelector("#my-voice-save");
+  const nameEl = card.querySelector("#my-voice-name");
+  const takeEl = card.querySelector("#my-voice-take");
+  let rec = null;
+  let take = null;
+  let seconds = 0;
+  const canSave = () => { saveBtn.disabled = !take || seconds < 30 || !nameEl.value.trim(); };
+  const stop = () => { if (rec?.state === "recording") rec.stop(); };
+  nameEl.oninput = canSave;
+  recBtn.onclick = async () => {
+    if (rec?.state === "recording") return stop();
+    let stream;
+    try {
+      // the browser's noise suppression and auto gain change how you sound, so the clone gets the raw voice
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    } catch (err) {
+      showToast(`Microphone: ${err.message}`, true);
+      return;
+    }
+    const chunks = [];
+    take = null;
+    seconds = 0;
+    takeEl.hidden = true;
+    canSave();
+    rec = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 128000 });
+    const ticker = setInterval(() => {
+      if (!recBtn.isConnected) return stop(); // left Settings, or the card re-rendered, while recording
+      seconds += 1;
+      timeEl.textContent = `Recording ${fmtDuration(seconds)}${seconds < 60 ? " — keep going to 1 minute or more" : ""}`;
+      if (seconds >= 180) stop(); // a longer sample does not make the voice better
+    }, 1000);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = () => {
+      clearInterval(ticker);
+      stream.getTracks().forEach((t) => t.stop());
+      take = new Blob(chunks, { type: "audio/webm" });
+      if (takeEl.src) URL.revokeObjectURL(takeEl.src);
+      takeEl.src = URL.createObjectURL(take);
+      takeEl.hidden = false;
+      recBtn.innerHTML = `${icon("mic", 14)}Record again`;
+      timeEl.textContent = seconds < 30 ? `${seconds}s is too short. Record at least 30 seconds.` : `${fmtDuration(seconds)} recorded. Play it back, then save.`;
+      canSave();
+    };
+    rec.start(1000);
+    recBtn.innerHTML = `${icon("stop", 14)}Stop`;
+    timeEl.textContent = "Recording 0:00";
+  };
+  saveBtn.onclick = async () => {
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = `${icon("loader", 14)}Making your voice…`;
+    const form = new FormData();
+    form.append("name", nameEl.value.trim());
+    form.append("sample", take, "my-voice.webm");
+    try {
+      await api("/api/voices/mine", { method: "POST", body: form });
+      showToast("Your voice is ready. Listen to it, then press Use as default.");
+      renderVoicesCard(card);
+    } catch (err) {
+      showToast(err.message, true);
+      saveBtn.innerHTML = `${icon("check", 14)}Save my voice`;
+      canSave();
+    }
+  };
 }
 
 async function renderDatabaseCard(card) {
@@ -5655,23 +5778,7 @@ async function renderDatabaseCard(card) {
     try {
       const authHeader = desktop.apiToken ? { Authorization: `Bearer ${desktop.apiToken}` } : {};
       const resp = await fetch(`${desktop.apiBase}/api/settings/database/export`, { headers: authHeader });
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => ({}));
-        throw new Error(body.detail || `Export failed (${resp.status})`);
-      }
-      const disp = resp.headers.get("content-disposition") || "";
-      const match = disp.match(/filename="?([^"]+)"?/i);
-      const filename = match ? match[1] : "creator-studio-backup.db";
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(`Backup downloaded: ${filename}`);
+      showToast(`Backup downloaded: ${await saveDownload(resp, "creator-studio-backup.db")}`);
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -5716,6 +5823,211 @@ async function renderDatabaseCard(card) {
       }
       importBtn.disabled = false;
     }
+  };
+}
+
+// Save a file response through a download link; returns the name the server gave the file.
+async function saveDownload(resp, fallbackName) {
+  if (!resp.ok) throw new Error(errorText(await resp.json().catch(() => ({})), resp.status));
+  const match = (resp.headers.get("content-disposition") || "").match(/filename="?([^"]+)"?/i);
+  const filename = match ? match[1] : fallbackName;
+  const url = URL.createObjectURL(await resp.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
+// ---------- Settings: Share pack ----------
+const PACK_GROUPS = { music: "Music", sfx: "Sound effects", broll: "B-roll", image: "Images", logo: "Logos", face: "Face clips", font: "Fonts" };
+
+// Grouped tick-box list with a select-all per group and a live "N selected · size" total.
+// groups: [{ key, label, items: [{ id, title, size, media, note (trusted HTML), disabled }] }]; `media` bytes count only
+// while the optional `toggle` box is ticked. onSubmit({ [groupKey]: [ids] }, toggleOn) closes the modal when it resolves.
+function openPackModal({ heading, hint, groups, ticked, toggle, action, onSubmit, onCancel }) {
+  document.getElementById("pack-modal")?.remove();
+  const shown = groups.filter((g) => g.items.length);
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.id = "pack-modal";
+  backdrop.innerHTML = `
+    <div class="modal-card" style="max-width:640px;" role="dialog" aria-modal="true" aria-labelledby="pack-heading">
+      <div class="modal-header">
+        <div><h2 id="pack-heading">${esc(heading)}</h2><div class="hint">${esc(hint)}</div></div>
+        <button type="button" class="modal-close" id="pack-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        ${shown.length ? shown.map((g) => `
+          <div class="table-wrap" data-group="${esc(g.key)}"><table class="data-table">
+            <thead><tr>
+              <th style="width:32px;"><input type="checkbox" class="pack-all" aria-label="Select all ${esc(g.label)}" /></th>
+              <th>${esc(g.label)} <span class="badge tabular-nums">${g.items.length}</span> <span class="pack-count tabular-nums"></span></th>
+              <th style="text-align:right;">Size</th>
+            </tr></thead>
+            <tbody>${g.items.map((i) => `
+              <tr>
+                <td><input type="checkbox" class="pack-pick" value="${esc(i.id)}" data-size="${Number(i.size) || 0}" data-media="${Number(i.media) || 0}" ${i.disabled ? "disabled" : ticked ? "checked" : ""} aria-label="Select ${esc(i.title)}" /></td>
+                <td><strong>${esc(i.title)}</strong> ${i.note || ""}</td>
+                <td class="tabular-nums hint" style="text-align:right;white-space:nowrap;">${fmtBytes((Number(i.size) || 0) + (Number(i.media) || 0))}</td>
+              </tr>`).join("")}</tbody>
+          </table></div>`).join("") : `<p class="hint">Nothing here yet.</p>`}
+        ${toggle && shown.length ? `<label class="check-row"><input type="checkbox" id="pack-toggle" checked /> ${esc(toggle)}</label>` : ""}
+      </div>
+      <div class="modal-footer">
+        <span class="hint tabular-nums" id="pack-total" style="margin-right:auto;"></span>
+        <button type="button" class="btn btn-secondary btn-sm" id="pack-cancel">Cancel</button>
+        <button type="button" class="btn btn-sm" id="pack-go">${esc(action)}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(backdrop);
+
+  const go = backdrop.querySelector("#pack-go");
+  const toggleBox = backdrop.querySelector("#pack-toggle");
+  const groupEls = [...backdrop.querySelectorAll("[data-group]")];
+  const picks = (g) => [...g.querySelectorAll(".pack-pick:not(:disabled)")];
+  const sync = () => {
+    let n = 0;
+    let bytes = 0;
+    groupEls.forEach((g) => {
+      const all = picks(g);
+      const on = all.filter((c) => c.checked);
+      const allBox = g.querySelector(".pack-all");
+      allBox.checked = on.length > 0 && on.length === all.length;
+      allBox.indeterminate = on.length > 0 && on.length < all.length;
+      allBox.disabled = !all.length;
+      g.querySelector(".pack-count").textContent = on.length ? `· ${on.length} ticked` : "";
+      n += on.length;
+      on.forEach((c) => { bytes += Number(c.dataset.size) + (toggleBox && !toggleBox.checked ? 0 : Number(c.dataset.media)); });
+    });
+    backdrop.querySelector("#pack-total").textContent = `${n} selected · ${fmtBytes(bytes)}`;
+    go.disabled = n === 0;
+  };
+  groupEls.forEach((g) => {
+    const allBox = g.querySelector(".pack-all");
+    allBox.onchange = () => { picks(g).forEach((c) => { c.checked = allBox.checked; }); sync(); };
+  });
+  backdrop.querySelectorAll(".pack-pick").forEach((c) => { c.onchange = sync; });
+  if (toggleBox) toggleBox.onchange = sync;
+  sync();
+
+  let busy = false;
+  const close = (submitted) => {
+    if (busy) return;
+    backdrop.remove();
+    if (submitted !== true) onCancel?.();
+  };
+  backdrop.querySelector("#pack-close").onclick = close;
+  backdrop.querySelector("#pack-cancel").onclick = close;
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  go.onclick = async () => {
+    const chosen = Object.fromEntries(groupEls.map((g) => [g.dataset.group, picks(g).filter((c) => c.checked).map((c) => Number(c.value))]));
+    busy = true;
+    go.disabled = true;
+    go.textContent = "Working…";
+    try {
+      await onSubmit(chosen, toggleBox ? toggleBox.checked : true);
+      busy = false;
+      close(true);
+    } catch (err) {
+      busy = false;
+      showToast(err.message, true);
+      go.textContent = action;
+      sync();
+    }
+  };
+}
+
+// Library files grouped by kind, then scripts; assetItem / scriptItem turn one row into a modal item.
+function packGroups(assets, scripts, assetItem, scriptItem) {
+  return [
+    ...Object.entries(PACK_GROUPS).map(([key, label]) => ({ key, label, items: assets.filter((a) => a.kind === key).map(assetItem) })),
+    { key: "scripts", label: "Scripts & videos", items: scripts.map(scriptItem) },
+  ];
+}
+
+function packSelection(chosen) {
+  const { scripts = [], ...kinds } = chosen;
+  return { assets: Object.values(kinds).flat(), scripts };
+}
+
+async function exportSharePack() {
+  const d = await api("/api/share-pack");
+  openPackModal({
+    heading: "Export pack",
+    hint: "Tick what to send. You get one .zip with the files; the other person imports it in Settings.",
+    groups: packGroups(d.assets, d.scripts,
+      (a) => ({ id: a.id, title: a.title, size: a.size_bytes, disabled: !a.file_exists,
+                note: a.file_exists ? "" : `<span class="badge badge-red">File missing</span>` }),
+      (s) => ({ id: s.id, title: s.title, media: s.media_bytes, note: `<span class="badge">${esc(s.kind)}</span>` })),
+    toggle: "Include video and thumbnail files",
+    action: "Export pack",
+    onSubmit: async (chosen, withMedia) => {
+      const { assets, scripts } = packSelection(chosen);
+      const resp = await fetch(`${desktop.apiBase}/api/share-pack/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(desktop.apiToken ? { Authorization: `Bearer ${desktop.apiToken}` } : {}) },
+        body: JSON.stringify({ asset_ids: assets, script_ids: scripts, include_media: withMedia }),
+      });
+      showToast(`Pack downloaded: ${await saveDownload(resp, "creator-studio-pack.zip")}`);
+    },
+  });
+}
+
+async function importSharePack(file, card) {
+  const form = new FormData();
+  form.append("file", file);
+  const p = await api("/api/share-pack/inspect", { method: "POST", body: form });
+  openPackModal({
+    heading: "Import pack",
+    hint: `${file.name}: ticked items are added to your library. Nothing you already have is replaced.`,
+    groups: packGroups(p.assets, p.scripts,
+      (a) => ({ id: a.index, title: a.title, size: a.size_bytes,
+                note: a.duplicate ? `<span class="badge badge-amber">Already in library</span>` : "" }),
+      (s) => ({ id: s.index, title: s.title, size: s.size_bytes, note: s.has_video ? `<span class="badge">With video</span>` : "" })),
+    ticked: true,
+    action: "Import selected",
+    onCancel: () => api(`/api/share-pack/import/${encodeURIComponent(p.token)}`, { method: "DELETE" }).catch(() => {}),
+    onSubmit: async (chosen) => {
+      const res = await api("/api/share-pack/import", { method: "POST", body: JSON.stringify({ token: p.token, ...packSelection(chosen) }) });
+      const { assets: na, scripts: ns } = res.imported;
+      const skipped = res.skipped.length ? ` · ${res.skipped.length} skipped` : "";
+      showToast(`Imported ${na} asset${na === 1 ? "" : "s"} and ${ns} script${ns === 1 ? "" : "s"}${skipped}`);
+      card.querySelector("#pack-notice").innerHTML = `<div class="notice ${res.skipped.length ? "" : "ok"}" style="margin-top:10px;margin-bottom:0;">
+        Added ${fmtNum(na)} library file${na === 1 ? "" : "s"} and ${fmtNum(ns)} script${ns === 1 ? "" : "s"}. Find them in the Asset library and Content library.${na ? " Confirm each file's licence there before you use it." : ""}
+        ${res.skipped.map((s) => `<div class="hint" style="margin-top:4px;">Skipped ${esc(s.title)}: ${esc(s.reason)}</div>`).join("")}
+      </div>`;
+      renderDatabaseCard(document.getElementById("db-card"));
+    },
+  });
+}
+
+function renderSharePackCard(card) {
+  if (!card) return;
+  card.innerHTML = `
+    <h2 class="card-title" style="margin-bottom:4px;">Share pack</h2>
+    <p class="hint" style="margin-bottom:12px;">Send chosen library files (music, B-roll, logos, fonts…) and scripts with their videos to someone as one .zip. Importing a pack only adds; it never replaces your data. For a full copy of everything, use the database backup above.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-pack-export">Export pack</button>
+      <button type="button" class="btn btn-sm" id="btn-pack-import">Import pack</button>
+      <input type="file" id="pack-import-file" accept=".zip,application/zip" hidden />
+    </div>
+    <div id="pack-notice"></div>`;
+  const run = async (btn, work) => {
+    btn.disabled = true;
+    try { await work(); } catch (err) { showToast(err.message, true); } finally { btn.disabled = false; }
+  };
+  card.querySelector("#btn-pack-export").onclick = (e) => run(e.currentTarget, exportSharePack);
+  const fileInput = card.querySelector("#pack-import-file");
+  const importBtn = card.querySelector("#btn-pack-import");
+  importBtn.onclick = () => fileInput.click();
+  fileInput.onchange = (e) => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (file) run(importBtn, () => importSharePack(file, card));
   };
 }
 

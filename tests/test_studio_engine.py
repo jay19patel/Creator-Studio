@@ -62,7 +62,8 @@ def test_narrator_detects_language_and_splits_sentences():
     assert narrator.detect_language("Python algo trading tips for beginners.") == "en"
     assert narrator.detect_language("Aaj hum dekhenge ki ye bot kaise kaam karta hai.") == "hi"
     assert narrator.detect_language("નમસ્તે મિત્રો આજે આપણે શીખીશું.") == "gu"
-    assert narrator.detect_voice("hello world") == "en-US-AndrewMultilingualNeural"
+    assert narrator.detect_voice("hello world") == narrator.voice_for_language("en")
+    assert narrator.detect_voice("hello world", "gu-IN-DhwaniNeural") == "gu-IN-DhwaniNeural"
 
     pairs = narrator.split_sentences(["First line. Second line!", "Third beat."])
     assert len(pairs) == 3

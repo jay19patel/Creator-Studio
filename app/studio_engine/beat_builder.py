@@ -164,6 +164,14 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return data
 
 
+def _visual_line(ln: Any) -> str:
+    """Models sometimes send {"title": .., "sub": ..} for a line: join the values the way the visuals expect
+    ("title | sub | BADGE") instead of printing the dict on screen."""
+    if isinstance(ln, dict):
+        return " | ".join(str(v).strip() for v in ln.values() if str(v).strip())
+    return str(ln).strip()
+
+
 def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_beats, list):
         return []
@@ -184,7 +192,7 @@ def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
                     "title": title or _highlight_headline(say),
                     "visual": {
                         "type": vtype if vtype in VISUALS else "none",
-                        "lines": [str(ln).strip()[:120] for ln in lines if str(ln).strip()][:8],
+                        "lines": [t[:120] for t in map(_visual_line, lines) if t][:8],
                     },
                     "mood": mood if mood in MOODS else "base",
                 }
@@ -217,6 +225,11 @@ def _vary_visuals(beats: list[dict[str, Any]], style: str) -> list[dict[str, Any
         clean = _sanitize_beats([{**(choice if isinstance(choice, dict) else {}), "say": beat["say"]}])
         out.append(clean[0] if clean and clean[0]["visual"]["type"] != "none" else beat)
     return out
+
+
+def beats_for_lines(title: str, lines: list[str], *, style: str = "explainer") -> list[dict[str, Any]]:
+    """One beat per line exactly as given (already timed elsewhere, e.g. in a facecam take); the AI picks each graphic."""
+    return _vary_visuals(_beats_from_segments(title, lines, style), style)
 
 
 def build_short_beats(title: str, script_text: str, *, style: str = "explainer", per_line: bool = False) -> tuple[str, list[dict[str, Any]]]:

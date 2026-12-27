@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -220,16 +221,16 @@ def test_library_audio_rotates_and_is_none_when_empty(env):
 
 def test_voice_catalogue_and_settings_validation(env):
     ids = {v["id"] for v in client.get("/api/voices").json()["voices"]}
-    assert {"hi-IN-SwaraNeural", "gu-IN-DhwaniNeural", "en-IN-NeerjaNeural"} <= ids
-    assert client.post("/api/settings", json={"voice_hi": "hi-IN-MadhurNeural", "voice_mode": "per_line"}).json()["voice_hi"] == "hi-IN-MadhurNeural"
+    assert {"chatterbox", "gu-IN-DhwaniNeural", "gu-IN-NiranjanNeural"} <= ids  # English and Hindi are read by Chatterbox
+    assert client.post("/api/settings", json={"voice_gu": "gu-IN-NiranjanNeural", "voice_mode": "per_line"}).json()["voice_gu"] == "gu-IN-NiranjanNeural"
     assert client.post("/api/settings", json={"voice_hi": "made-up-voice"}).status_code == 400
     assert client.post("/api/settings", json={"voice_mode": "random"}).status_code == 400
 
 
 def test_voice_plan_shows_each_line_language_and_voice(env):
-    client.post("/api/settings", json={"voice_en": "en-IN-NeerjaNeural", "voice_gu": "gu-IN-NiranjanNeural", "voice_mode": "per_line"})
+    client.post("/api/settings", json={"voice_en": "chatterbox", "voice_gu": "gu-IN-NiranjanNeural", "voice_mode": "per_line"})
     plan = client.post("/api/voices/plan", json={"text": "આજે આપણે શીખીશું. This line is English. Aaj hum trading seekhenge."}).json()
-    assert [(l["lang"], l["voice"]) for l in plan["lines"]] == [("gu", "gu-IN-NiranjanNeural"), ("en", "en-IN-NeerjaNeural"), ("hi", plan["lines"][2]["voice"])]
+    assert [(l["lang"], l["voice"]) for l in plan["lines"]] == [("gu", "gu-IN-NiranjanNeural"), ("en", "chatterbox"), ("hi", plan["lines"][2]["voice"])]
     client.post("/api/settings", json={"voice_mode": "single"})
     single = client.post("/api/voices/plan", json={"text": "This line is English. Aaj hum trading seekhenge."}).json()
     assert len({l["voice"] for l in single["lines"]}) == 1
@@ -248,11 +249,11 @@ def test_voice_preview_is_cached_and_errors_are_readable(env, monkeypatch, tmp_p
 
     monkeypatch.setattr(narrator, "synth_for_voice", fake)
     for _ in range(2):
-        res = client.post("/api/voices/preview", json={"voice": "hi-IN-SwaraNeural", "sample": "hinglish"})
+        res = client.post("/api/voices/preview", json={"voice": "chatterbox", "sample": "hinglish"})
         assert res.status_code == 200 and res.headers["content-type"] == "audio/mpeg" and len(res.content) > 100
-    assert calls == [("hi-IN-SwaraNeural", voices.SAMPLES["hinglish"]["text"])]  # second play came from the cache
+    assert calls == [("chatterbox", voices.SAMPLES["hinglish"]["text"])]  # second play came from the cache
     assert client.post("/api/voices/preview", json={"voice": "nope", "sample": "en"}).status_code == 400
-    assert client.post("/api/voices/preview", json={"voice": "hi-IN-SwaraNeural", "sample": "zz"}).status_code == 400
+    assert client.post("/api/voices/preview", json={"voice": "chatterbox", "sample": "zz"}).status_code == 400
 
     def broken(voice):
         return lambda text: (_ for _ in ()).throw(RuntimeError("service closed the connection"))
@@ -260,6 +261,50 @@ def test_voice_preview_is_cached_and_errors_are_readable(env, monkeypatch, tmp_p
     monkeypatch.setattr(narrator, "synth_for_voice", broken)
     res = client.post("/api/voices/preview", json={"voice": "gu-IN-DhwaniNeural", "sample": "gu"})
     assert res.status_code == 502 and "service closed" in res.json()["detail"]
+
+
+def test_my_voice_is_recorded_cloned_and_removed(env, monkeypatch, tmp_path):
+    take = tmp_path / "me.webm"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus", str(take)], check=True)
+    upload = {"data": {"name": " Jay "}, "files": {"sample": ("me.webm", take.read_bytes(), "audio/webm")}}
+    from app.studio_engine import chatterbox
+
+    monkeypatch.setattr(chatterbox, "installed", lambda: False)
+    local = client.post("/api/voices/mine", **upload).json()["voice"]  # no ElevenLabs key: kept on this Mac for Chatterbox
+    assert local["engine"] == "chatterbox" and local["name"] == "Jay" and narrator.my_voice_sample(local["id"]).stat().st_size > 0
+    assert client.delete(f"/api/voices/mine/{local['id']}").status_code == 200
+
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "xi-test")  # the settings save copies the key here; undone after the test
+    client.post("/api/settings", json={"elevenlabs_api_key": "xi-test"})
+    sent = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: sent.append((url, kw)) or httpx.Response(200, json={"voice_id": "abc123"}, request=httpx.Request("POST", url)))
+    monkeypatch.setattr(httpx, "delete", lambda url, **kw: sent.append((url, kw)))
+    res = client.post("/api/voices/mine", **upload)
+    assert res.status_code == 200 and res.json()["voice"] == {"id": "abc123", "name": "Jay"}
+    url, kw = sent[0]
+    assert url.endswith("/v1/voices/add") and kw["data"] == {"name": "Jay"} and kw["files"]["files"][2] == "audio/mpeg"
+    assert (env.tmp / "my_voices" / "abc123.mp3").stat().st_size > 0
+
+    assert "elevenlabs:abc123" in {x["id"] for x in client.get("/api/voices").json()["voices"]}
+    assert client.post("/api/settings", json={"voice_en": "elevenlabs:abc123", "voice_hi": "elevenlabs:abc123"}).status_code == 200
+    assert narrator.voice_label("elevenlabs:abc123") == "Your voice · Jay"
+
+    assert client.delete("/api/voices/mine/nope").status_code == 404
+    assert client.delete("/api/voices/mine/abc123").status_code == 200
+    assert sent[-1][0].endswith("/v1/voices/abc123")
+    s = client.get("/api/settings").json()
+    assert (s["voice_en"], s["voice_hi"]) == (narrator.DEFAULT_VOICES["en"], narrator.DEFAULT_VOICES["hi"])
+    assert not (env.tmp / "my_voices" / "abc123.mp3").exists()
+
+
+def test_elevenlabs_lines_carry_tone_and_gujarati_uses_v3(monkeypatch):
+    bodies = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: bodies.append(kw["json"]) or httpx.Response(200, content=b"mp3", request=httpx.Request("POST", url)))
+    synth = narrator._synth_elevenlabs("k", "v")
+    for line in ("Aaj hum trading seekhenge.", "Stop loss ko kabhi mat hatao.", "આજે આપણે શીખીશું."):
+        synth(line)
+    assert "previous_text" not in bodies[0] and bodies[1]["previous_text"] == "Aaj hum trading seekhenge."
+    assert bodies[2]["model_id"] == "eleven_v3" and "previous_text" not in bodies[2]
 
 
 def test_hinglish_lines_are_detected_as_hindi():
@@ -287,3 +332,13 @@ def test_per_line_beats_keep_one_beat_per_sentence_when_the_llm_fails(monkeypatc
     script = "Line one is here. Line two is here. Line three is here. Line four is here. Line five is here. Line six. Line seven. Line eight."
     _topic, beats = beat_builder.build_short_beats("Demo", script, per_line=True)
     assert [b["say"] for b in beats][1:3] == ["Line two is here.", "Line three is here."] and len(beats) == 8
+
+
+def test_devanagari_rewrite_that_changes_a_number_is_rejected(monkeypatch):
+    from app.studio_engine import chatterbox
+
+    line = "Rs 50,000 ka 1% hota hai Rs 500."
+    monkeypatch.setattr(chatterbox, "complete", lambda *_a, **_k: '{"text": "आरएस फिफ्टी कांश ० का वन प्रतिशत होता है आरएस फिफ्टी।"}')
+    assert chatterbox.to_devanagari(line) == line  # the voice reads the roman line, numbers intact
+    monkeypatch.setattr(chatterbox, "complete", lambda *_a, **_k: '{"text": "आरएस ५०,००० का 1% होता है आरएस 500।"}')
+    assert chatterbox.to_devanagari(line) == "आरएस ५०,००० का 1% होता है आरएस 500।"

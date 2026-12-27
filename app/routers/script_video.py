@@ -148,7 +148,7 @@ class PlanRequest(BaseModel):
 
 @router.get("/samples")
 def list_samples(user: User = Depends(get_current_user)):
-    """Starter scripts: an Hinglish system intro, an English tip and a Gujarati + English mix."""
+    """Starter scripts: an Hinglish step-by-step tutorial, an English tip and a Gujarati + English mix."""
     return {"samples": [{"key": k, **v} for k, v in SAMPLES.items()]}
 
 

@@ -25,6 +25,7 @@ from app.jobs import track_job
 from app.llm import classify_video_tag, complete
 from app import asset_library
 from app.media_store import asset_dir, load_cuts, raw_recording
+from app.styles import TEACHING_VOICE
 from app.models import (
     ChannelStrategy,
     ContentAsset,
@@ -34,7 +35,7 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.studio_engine import audio_mux, director, media_tools, narrator, scene_plan
+from app.studio_engine import audio_mux, director, facecam_edit, matte, media_tools, narrator, scene_plan
 from app.studio_engine.images import generate_scene_image
 from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
@@ -194,6 +195,15 @@ def _library_audio(db, asset: ContentAsset, kind: str) -> Path | None:
     return Path(pick.file_path)
 
 
+def _transition_sfx(db, asset: ContentAsset) -> Path | None:
+    """A whoosh-like library sound for scene changes (never a coin or an error buzz), else None (generated)."""
+    pick = asset_library.pick(db, asset.owner_id, "sfx", "whoosh swoosh swipe transition", require_match=True)
+    if pick is None:
+        return None
+    asset_library.mark_used(db, [pick])
+    return Path(pick.file_path)
+
+
 def _scene_media(db, asset: ContentAsset) -> list[dict]:
     media = scene_plan.attached_media(db, asset)
     asset_library.mark_used(db, [m["asset"] for m in media])
@@ -263,7 +273,7 @@ def _rewrite_script(transcript: str, title: str, voice_notes: str) -> str:
         "Rewrite this video transcript as an ORIGINAL narration script for a new YouTube video"
         f" titled '{title}'. Keep the facts and the order of ideas, but use completely different wording and"
         " do not reuse any sentence. Plain spoken text only: no markdown, headings, stage directions or"
-        f" timestamps. About {target} words, and add no facts that are not in the transcript.\n{voice_notes}\n\nTranscript:\n{transcript[:12000]}",
+        f" timestamps. About {target} words, and add no facts that are not in the transcript.\n{TEACHING_VOICE}\n{voice_notes}\n\nTranscript:\n{transcript[:12000]}",
         max_tokens=1800, timeout=240,
     )
 
@@ -371,7 +381,7 @@ def task_render_script_video(asset_id: int) -> None:
             channel_handle=handle,
             channel_name=name,
             music_path=_library_audio(db, asset, "music"),
-            sfx_path=_library_audio(db, asset, "sfx"),
+            sfx_path=_transition_sfx(db, asset),
             scene_media=_scene_media(db, asset),
             look=director.look_for(db, asset),
         )
@@ -421,7 +431,7 @@ def task_extract_script_from_video(asset_id: int) -> None:
             script = complete(
                 "Condense this transcript into a spoken short-form video script of 120-160 words. Keep the same"
                 " point and structure, start with a hook, plain text only (no markdown or headings)."
-                f"\n{_voice_notes(db, asset.owner_id)}\n\nTranscript:\n{transcript[:12000]}",
+                f"\n{TEACHING_VOICE}\n{_voice_notes(db, asset.owner_id)}\n\nTranscript:\n{transcript[:12000]}",
                 max_tokens=450, timeout=120,
             )
         except Exception:
@@ -481,12 +491,13 @@ def task_generate_pdf_report(asset_id: int) -> None:
 
 
 def task_process_facecam_recording(asset_id: int) -> None:
-    """source_type == facecam_recording: turn the raw webcam recording into a
-    9:16 short. The pauses approved after recording are cut, or silence detection drops dead air when there
-    is no such list (video and audio stay in sync). faster-whisper
-    transcribes the TRIMMED cut so caption timing matches the final video (captions are skipped, with a
-    warning, if whisper is missing), a bundled royalty-free track sits under the voice at -18 dB, and
-    the mix is loudness-normalised.
+    """source_type == facecam_recording: edit the raw webcam take into a 9:16 short (see facecam_edit).
+    The pauses approved after recording are cut, or silence detection drops dead air when there is no such
+    list (video and audio stay in sync). faster-whisper times the TRIMMED cut and the script's own words
+    become the captions. Each sentence gets a layout (face, punched-in face, visual over face, full-screen
+    visual); library files attached to script lines sit on top of their line. Library music is ducked under
+    the voice, a whoosh marks each layout change, and the mix is loudness-normalised. Without HyperFrames or
+    a transcript the edit stays on the face (captions need the transcript).
     """
 
     def body(db, asset):
@@ -494,29 +505,50 @@ def task_process_facecam_recording(asset_id: int) -> None:
         if src is None or src.stat().st_size == 0:
             raise FileNotFoundError("The recording file is missing or empty.")
         out_dir = asset_dir(asset.id, asset.title, "Shorts")
-        ffmpeg = media_tools.ffmpeg_bin()
         with tempfile.TemporaryDirectory(prefix="cs-facecam-") as tmp:
             work = Path(tmp)
             trimmed = work / "trimmed.mp4"
-            span(2, 30, "Removing pauses")
-            media_tools.trim_to_vertical(src, media_tools.detect_speech_spans(src, load_cuts(src)), trimmed)
-            span(30, 55, "Transcribing for captions")
+            span(2, 20, "Removing pauses")
+            media_tools.trim_spans(src, media_tools.detect_speech_spans(src, load_cuts(src)), trimmed)
+            span(20, 40, "Transcribing for captions")
             try:
-                segments = media_tools.transcribe(trimmed)
+                segments = media_tools.transcribe(trimmed, prompt=asset.script_text or "")
             except media_tools.MediaToolError:
                 logger.warning("facecam_captions_skipped", extra={"asset_id": asset.id}, exc_info=True)
                 segments = []
-            # B-roll / image cutaways attached to script lines, shown while the matching words are spoken.
-            overlays = scene_plan.timed_overlays(_scene_media(db, asset), [w for s in segments for w in s["words"]])
+            from app.config import get_settings
+            from app.studio_engine.renderer import probe_duration_seconds
+
+            duration = probe_duration_seconds(trimmed) or max((s["end"] for s in segments), default=1.0)
+            words = facecam_edit.align_to_script([w for s in segments for w in s["words"]], asset.script_text or "")
+            beats = facecam_edit.split_beats(words, duration)
+            # Library files attached to script lines, shown on top while the matching words are spoken.
+            overlays = scene_plan.timed_overlays(_scene_media(db, asset), words)
+            layouts = facecam_edit.plan_layouts(beats, overlays=overlays)
+            span(40, 55, "Cutting you out of the background", expected_s=max(15.0, duration * 2))  # ~65 ms a frame on CPU
+            cutout = matte.make(trimmed, work / "matte.mp4")
+            heads = facecam_edit.beat_heads(beats, cutout["heads"], *cutout["size"]) if cutout else None
+            span(55, 75, "Animating the visuals", expected_s=max(20.0, duration * 1.1))
+            handle, name = _channel_branding(db, asset.owner_id)
+            look = director.look_for(db, asset)
+            visuals = facecam_edit.render_visuals(asset, beats, layouts, work, look=look, handle=handle, brand=name)
+            if visuals is None:
+                layouts = facecam_edit.plan_layouts(beats, visuals=False)
+            span(75, 88, "Cutting layouts & captions")
+            edited = work / "edited.mp4"
+            facecam_edit.compose(trimmed, edited, work, beats=beats, layouts=layouts, visuals=visuals,
+                                 matte=work / "matte.mp4" if cutout else None, heads=heads, accent=look["accent"])
             if overlays:
-                span(55, 65, f"Adding {len(overlays)} cutaways")
-                media_tools.overlay_media(trimmed, overlays, work / "cutaways.mp4")
-                trimmed = work / "cutaways.mp4"
-            music_src = _library_audio(db, asset, "music")
-            music = audio_mux.level_music_track(music_src, work / "music.wav", ffmpeg) if music_src else None
+                span(88, 91, f"Adding {len(overlays)} of your files")
+                box = {} if visuals is None else {"full": False, "box": facecam_edit.TOP_BOX}
+                media_tools.overlay_media(edited, [{**o, **box} for o in overlays], work / "cutaways.mp4",
+                                          backdrop="0xF6F7FB" if look["theme"] == "light" else "0x111827")
+                edited = work / "cutaways.mp4"
+            span(91, 97, "Music, sound effects & loudness")
             final = out_dir / "video.mp4"
-            span(65, 97, "Captions, music & loudness")
-            media_tools.finish_vertical(trimmed, final, work, cues=media_tools.caption_cues(segments), music=music)
+            sfx = _transition_sfx(db, asset) or audio_mux.ensure_whoosh_sfx(get_settings().data_path / "studio_sounds", media_tools.ffmpeg_bin())
+            facecam_edit.mix_audio(edited, final, work, duration=duration, changes=facecam_edit.transitions(beats, layouts),
+                                   music=_library_audio(db, asset, "music"), sfx=sfx)
         asset.output_path = str(final)
         _attach_thumbnail_and_metadata(db, asset)
         db.commit()

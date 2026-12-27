@@ -8,7 +8,7 @@ import datetime as dt
 from contextlib import contextmanager
 
 from app.job_control import JobCancelled, attach, detach
-from app.models import BackgroundJob
+from app.models import BackgroundJob, ContentAsset
 
 
 @contextmanager
@@ -63,5 +63,18 @@ def mark_stale_running_jobs_failed(db) -> int:
         job.status = "failed"
         job.error = "Interrupted because Creator Studio closed or restarted."
         job.finished_at = now
+    db.commit()
+    return len(rows)
+
+
+def reset_interrupted_assets(db) -> int:
+    """At startup: a video left 'queued'/'processing' by a closed app has no job any more and would stay locked
+    ("being made right now") forever. It goes back to done (its last video is still there) or draft."""
+    from pathlib import Path
+
+    rows = db.query(ContentAsset).filter(ContentAsset.status.in_(("queued", "processing"))).all()
+    for asset in rows:
+        asset.status = "done" if asset.output_path and Path(asset.output_path).is_file() else "draft"
+        asset.error = "Stopped because Creator Studio closed. Make it again to finish it."
     db.commit()
     return len(rows)

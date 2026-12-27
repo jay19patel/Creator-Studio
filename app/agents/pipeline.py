@@ -34,6 +34,7 @@ from app.llm import complete_with_provider, extract_json
 from app import job_control
 from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, PlanItem, YouTubeChannel, YouTubeVideo
 from app.studio_engine import director
+from app.styles import TEACHING_VOICE
 from app.tasks import (
     _ActiveTaskRegistry,
     task_check_copyright,
@@ -149,7 +150,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         channel = _channel(db, run.owner_id)
         text, provider = complete_with_provider(
             "Write the spoken script for a 9:16 YouTube Short of 110-150 words. The first sentence is a hook. Plain "
-            "sentences only — no markdown, headings, emoji, stage directions or hashtags.\n"
+            f"sentences only — no markdown, headings, emoji, stage directions or hashtags.\n{TEACHING_VOICE}\n"
             f"{_plan_text(ck)}"
             f"Topic: {brief['topic']}\nAngle: {brief['angle']}\nSuggested hook: {brief['hook']}\n"
             f"Key points: {'; '.join(brief['key_points'])}\n"

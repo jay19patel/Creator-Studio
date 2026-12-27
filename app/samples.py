@@ -2,19 +2,17 @@
 
 SAMPLES: dict[str, dict[str, str]] = {
     "intro": {
-        "title": "Creator Studio kya hai? (system intro)",
+        "title": "Creator Studio me pehla Short kaise banaye (step by step)",
         "language": "Hinglish",
-        "style": "explainer",
+        "style": "tutorial",
         "text": (
-            "Ek video banane me ghanton lagte hain? Ab nahi.\n"
-            "Creator Studio aapka apna YouTube studio hai, jo poora aapke Mac par chalta hai.\n"
-            "Strategy tab me aap batate ho ki aapki audience kaun hai aur aapko kya banana hai.\n"
-            "Phir system trending topics aur competitors dekh ke aapko video ideas deta hai.\n"
-            "Ek idea chuno, aur Pipeline khud research, script aur video bana deti hai.\n"
-            "Asset library me apna music, B-roll aur images rakho, har video me naya asset lagta hai.\n"
-            "Hindi, Gujarati aur English, teeno me voice-over ban sakta hai.\n"
-            "Aur YouTube par kuch bhi tab tak nahi jaata, jab tak aap khud Approve na karo.\n"
-            "Toh aaj hi apna pehla video banao."
+            "Aaj main aapko sikhaunga ki Creator Studio me apna pehla Short sirf paanch steps me kaise banate hain.\n"
+            "Step one, Strategy tab kholo aur likho ki aapki audience kaun hai, taaki ideas aapke channel ke hisaab se aaye.\n"
+            "Step two, Ideas page par wo idea chuno jo aapko sach me pasand ho, kyunki pasand ka topic achha bolte ho.\n"
+            "Step three, script khud likho ya Pipeline ko likhne do, aur ek baar zor se padh ke check karo.\n"
+            "Step four, Director me AI video ya Facecam chuno, look aur music pehle se chune milte hain.\n"
+            "Step five, video dekho aur pasand aaye tabhi Approve karo, uske bina YouTube par kuch nahi jaata.\n"
+            "Bas, aaj aapne apna pehla Short banana seekh liya."
         ),
     },
     "english_tip": {

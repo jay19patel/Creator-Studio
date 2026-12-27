@@ -88,6 +88,8 @@ BUILTIN_FONTS: dict[str, tuple[str, Path, str | None]] = {
     "serif-italic": ("Instrument Serif · Italic", _FONT_DIR / "InstrumentSerif-Italic.ttf", None),
     "mono": ("JetBrains Mono · Bold", _FONT_DIR / "JetBrainsMono-Variable.ttf", "Bold"),
     "devanagari": ("Noto Sans Devanagari · Bold (Hindi)", _FONT_DIR / "NotoSansDevanagari.ttf", "Bold"),
+    "anton": ("Anton · tall condensed", _FONT_DIR / "Anton-Regular.ttf", None),
+    "kalam": ("Kalam · Bold handwritten", _FONT_DIR / "Kalam-Bold.ttf", None),
 }
 if _GUJARATI_SYSTEM_FONT.exists():
     BUILTIN_FONTS["gujarati"] = ("Gujarati Sangam (macOS)", _GUJARATI_SYSTEM_FONT, None)
