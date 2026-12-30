@@ -378,6 +378,211 @@
     if (!POST) tl.to(logo, { rotation: 90, duration: Math.max(1, c.end - c.t0 - 1), ease: 'none' }, c.t0 + 0.8);
   };
 
+  // ---------- neon looks (fx marker and iso) ----------
+  const NEON = FX === 'marker' || FX === 'iso';
+  const ICONS = [  // the picture that goes with a line: the first match in its words
+    [/(code|python|script|function|\bapi\b|terminal|command|program|docker|github|deploy)/, '<path d="M8 6l-6 6 6 6M16 6l6 6-6 6M14 4l-4 16"/>'],
+    [/(₹|paisa|paise|rupee|rupay|money|cost|price|kharch|kamai|salary|budget)/, '<path d="M7 4h11M7 9h11M7 4h4a4.5 4.5 0 0 1 0 9H7l8 8"/>'],
+    [/(profit|loss|trad|market|stock|chart|growth|views|backtest|percent|invest)/, '<path d="M3 20h18M4 15l5-5 4 3 7-8M15 5h5v5"/>'],
+    [/(secur|password|safe|lock|privacy|secret|key\b|hack)/, '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4M12 15v2"/>'],
+    [/(galat|error|bug|problem|mistake|warning|khatra|risk|fraud|fail|danger)/, '<path d="M12 3L2 20h20zM12 10v4M12 17v.5"/>'],
+    [/(photo|camera|image|picture|tasveer|scan)/, '<path d="M3 8h4l2-3h6l2 3h4v11H3z"/><circle cx="12" cy="13" r="3.6"/>'],
+    [/(fasal|kisan|patt[aeo]|crop|plant|leaf|khet|nature|health|beemar)/, '<path d="M5 20c0-10 5-15 15-15 0 10-5 14-12 14M5 20c2-5 5-8 9-10"/>'],
+    [/(database|\bdata\b|\bsql\b|table|record|storage|backup)/, '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'],
+    [/(cloud|server|aws|azure|host)/, '<path d="M7 19a5 5 0 0 1-.5-10A6 6 0 0 1 18 10a4.5 4.5 0 0 1 0 9z"/>'],
+    [/(internet|website|\bweb\b|online|network|browser|duniya|world)/, '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/>'],
+    [/(comment|message|\bchat|poocho|batao|hindi|bhasha|language|whatsapp|question|sawaal)/, '<path d="M4 4h16v12H10l-5 5v-5H4z"/>'],
+    [/(setting|setup|install|config|tool|machine|system)/, '<circle cx="12" cy="12" r="3.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>'],
+    [/(second|minute|\btime\b|jaldi|roz|daily|ghant|calendar)/, '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>'],
+    [/(expert|\buser|\blog\b|customer|team|dost|viewer|student)/, '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-5 4-7 8-7s8 2 8 7"/>'],
+    [/(file|document|report|news|article|notes?\b|list\b|seekh|learn|book)/, '<path d="M6 2h9l4 4v16H6zM9 10h7M9 14h7M9 18h4"/>'],
+    [/(phone|mobile|\bapp\b)/, '<rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18.5h2"/>'],
+    [/(sahi|done|jawab|answer|result|ready|correct)/, '<path d="M4 13l5 5L20 6"/>'],
+  ];
+  const SPARK = '<path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/>';
+  const iconFor = (text) => (ICONS.find(([re]) => re.test(String(text).toLowerCase())) || [0, SPARK])[1];
+  const said = (s) => (s.say || []).map((w) => w[0]).join(' ') || plain(s.title);
+  const whole = (text, s) => (said(s).includes(plain(text)) ? said(s) : plain(text));  // a graphic's text may be the line cut short
+  const hotWords = (s) => (s.stack || []).flatMap((p) => p.lines.filter((l) => l.style === 'caps' || l.style === 'serif').map((l) => l.text));
+
+  // The rooms of the marker look, painted once per scene on a canvas (a filter per frame would be slow).
+  const ROOMS = [['weave', [27, 36, 38]], ['paper', [240, 239, 236]], ['topo', [11, 24, 43]], ['concrete', [30, 31, 34]], ['grid', [36, 72, 164]], ['leather', [62, 34, 26]], ['moss', [30, 66, 50]]];
+  function room(kind, base, seed) {
+    const w = P.w / 2, h = P.h / 2, cv = el('canvas', 'room'); cv.width = w; cv.height = h;
+    const g = cv.getContext('2d'), im = g.createImageData(w, h), r = rng(seed * 97 + 13);
+    const N = 64, lat = Float32Array.from({ length: N * N }, () => r());
+    const noise = (x, y) => {
+      const xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi, su = u * u * (3 - 2 * u), sv = v * v * (3 - 2 * v);
+      const at = (i, j) => lat[((j % N) + N) % N * N + ((i % N) + N) % N];
+      return (at(xi, yi) * (1 - su) + at(xi + 1, yi) * su) * (1 - sv) + (at(xi, yi + 1) * (1 - su) + at(xi + 1, yi + 1) * su) * sv;
+    };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const grain = r() - 0.5; let d = grain * 14 + (noise(x / 90, y / 90) - 0.5) * 22;
+      if (kind === 'weave') { const cx = Math.floor(x / 14), cy = Math.floor(y / 14); d += ((cx + cy) % 2 ? x % 7 : y % 7) < 2 ? -13 : 7; }
+      if (kind === 'leather') d += Math.abs(noise(x / 7, y / 7) - 0.5) < 0.06 ? -20 : 5;
+      if (kind === 'moss') d += (noise(x / 60, y / 3) - 0.5) * 34;
+      if (kind === 'grid') d += x % 60 < 1 || y % 60 < 1 ? 34 : 0;
+      if (kind === 'topo') { const f = (noise(x / 95, y / 95) * 9) % 1; d += f < 0.055 ? 46 : 0; }
+      if (kind === 'paper') d = grain * 9 + (noise(x / 6, y / 6) > 0.86 ? -7 : 0);
+      const o = (y * w + x) * 4; im.data[o] = base[0] + d; im.data[o + 1] = base[1] + d; im.data[o + 2] = base[2] + d; im.data[o + 3] = 255;
+    }
+    g.putImageData(im, 0, 0);
+    if (kind === 'concrete') for (let k = 0; k < 9; k++) {
+      g.strokeStyle = `rgba(255,255,255,${(0.05 + r() * 0.1).toFixed(2)})`; g.lineWidth = 0.7;
+      const x = r() * w, y = r() * h; g.beginPath(); g.moveTo(x, y); g.lineTo(x + 80 + r() * 160, y - r() * 60); g.stroke();
+    }
+    return cv;
+  }
+  const FIRST_ROOM = [...String(P.topic || '')].reduce((n, ch) => n + ch.charCodeAt(0), 0);  // videos start in different rooms
+
+  const stacks = [];
+  function neonStack(s, a, b) {  // the spoken words as a stack: small line, neon key word, closing line
+    const box = el('div', 'stack');
+    (s.stack || []).forEach((p, k, all) => {
+      const ph = el('div', 'ph'); box.appendChild(ph);
+      const from = k ? p.start : a, to = k + 1 < all.length ? all[k + 1].start : b;
+      tl.set(ph, { autoAlpha: 1 }, from); if (k + 1 < all.length) tl.set(ph, { autoAlpha: 0 }, to);
+      p.lines.forEach((l) => {
+        const row = el('div', `ln2 ${l.style}`, String(l.text).split(/\s+/).map((w) => `<span>${esc(w)}</span>`).join(' ')); ph.appendChild(row); stacks.push(row);
+        const at = Math.max(from, Math.min(l.at - 0.06, to - 0.2));
+        tl.fromTo(row.children, { opacity: 0, x: -14, filter: 'blur(12px)' }, { opacity: 1, x: 0, filter: 'blur(0px)', duration: 0.28, stagger: 0.07, ease: 'power2.out' }, at);
+      });
+    });
+    return box;
+  }
+  function turning(icon, at, b, big) {  // a thick glossy icon tile turning on itself, then caught by four neon corners
+    const box = el('div', 'prop' + (big ? ' big' : '')), tile = el('div', 'tile');
+    for (let k = 0; k < 9; k++) { const p = el('div', 'slab', k === 8 || !k ? `<svg viewBox="0 0 24 24">${icon}</svg>` : ''); p.style.transform = `translateZ(${(k - 4) * 5}px)${k ? '' : ' rotateY(180deg)'}`; tile.appendChild(p); }
+    box.appendChild(tile);
+    ['tl', 'tr', 'bl', 'br'].forEach((c) => { const m = el('i', c); box.appendChild(m); const x = c[1] === 'l' ? -90 : 90, y = c[0] === 't' ? -70 : 70; tl.fromTo(m, { x, y, opacity: 0 }, { x: 0, y: 0, opacity: 1, duration: 0.45, ease: 'back.out(1.6)' }, at + 0.55); });
+    tl.fromTo(tile, { scale: 0.2, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.5, ease: 'back.out(1.8)' }, at);
+    tl.fromTo(tile, { rotationY: -70 }, { rotationY: -70 + Math.max(90, (b - at) * 80), duration: Math.max(0.1, b - at), ease: 'none' }, at);
+    return box;
+  }
+  const marked = (text, hot) => {  // the sentence with its key words ready for the marker pen
+    const keys = hot.flatMap((t) => t.toLowerCase().split(/\s+/)).map((t) => t.replace(/[^\p{L}\p{M}\p{N}]/gu, '')).filter((t) => t.length > 2);
+    return plain(text).split(/\s+/).map((w) => (keys.includes(w.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '')) ? `<mark><i></i><b>${esc(w)}</b></mark>` : esc(w))).join(' ');
+  };
+  function notes(f, rows, c, label) {  // a page of notes: the marker swipes over the key words while the page creeps closer
+    const card = el('div', 'card notes', label ? `<div class="label">${esc(label)}</div>` : '');
+    rows.forEach((html, k) => { const p = el('p', null, html); card.appendChild(p); if (rows.length > 1) pop(p, c.cue(k), { y: 14 }); });
+    f.appendChild(card); pop(card, c.t0 - 0.3, { y: 60, scale: 0.94 });
+    rows.forEach((_, k) => card.querySelectorAll('p')[k].querySelectorAll('mark i').forEach((m, j) => tl.fromTo(m, { scaleX: 0 }, { scaleX: 1, duration: 0.35, ease: 'power2.inOut' }, (rows.length > 1 ? c.cue(k) : c.t0) + 0.35 + j * 0.45)));
+  }
+  const MARKER = {
+    question: (f, d, c, s) => notes(f, [marked(whole(d.text, s), hotWords(s))], c, d.label || P.topic),
+    words: (f, d, c, s) => (d.items.length < 2 ? MARKER.question(f, { text: d.items[0] }, c, s) : notes(f, d.items.map((t) => marked(t, hotWords(s).concat(t.split(/\s+/).sort((x, y) => y.length - x.length)[0]))), c, P.topic)),
+  };
+
+  // Isometric drawings for the tutorial look: [x, y, z] in a flat world, seen from above at 30 degrees.
+  const COL = { orange: '#ff9a2e', blue: '#2f9bff', green: '#35e0a1', yellow: '#ffd23f', pink: '#ff4d8d' };
+  const pt = (x, y, z) => `${((x - y) * 0.866).toFixed(1)},${((x + y) * 0.5 - z).toFixed(1)}`;
+  function cube(x, y, z, w, h, col, k) {  // a square box, base w, height h, lower corner of its middle at z; k = how bright
+    const a = w / 2, mix = (p) => `color-mix(in srgb, ${col} ${Math.round(p * k)}%, #050a18)`, st = `stroke:${col};stroke-width:2.5;stroke-linejoin:round`;
+    return `<polygon points="${pt(x - a, y + a, z)} ${pt(x + a, y + a, z)} ${pt(x + a, y + a, z + h)} ${pt(x - a, y + a, z + h)}" style="fill:${mix(48)};${st}"/>`
+      + `<polygon points="${pt(x + a, y - a, z)} ${pt(x + a, y + a, z)} ${pt(x + a, y + a, z + h)} ${pt(x + a, y - a, z + h)}" style="fill:${mix(32)};${st}"/>`
+      + `<polygon points="${pt(x - a, y - a, z + h)} ${pt(x + a, y - a, z + h)} ${pt(x + a, y + a, z + h)} ${pt(x - a, y + a, z + h)}" style="fill:${mix(85)};${st}"/>`;
+  }
+  function platform(col, icon) {  // three glowing steps with the line's icon standing on a block
+    const node = el('div', 'plat'); node.style.setProperty('--c', col);
+    const top = `<g transform="matrix(.866 .5 -.866 .5 0 -128) scale(4.2) translate(-12 -12)" style="fill:none;stroke:#fff;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round">${icon}</g>`;
+    node.innerHTML = `<svg class="ring" viewBox="-230 -130 460 260"><ellipse rx="215" ry="118"/></svg><svg class="burst" viewBox="-230 -130 460 260"><ellipse rx="215" ry="118"/></svg>`
+      + `<svg class="solid" viewBox="-230 -230 460 400">${cube(0, 0, 0, 230, 22, col, 0.55)}${cube(0, 0, 22, 176, 20, col, 0.7)}${cube(0, 0, 42, 126, 86, col, 1.1)}${top}</svg>`;
+    return node;
+  }
+  function land(node, at) {  // drops in from above and sends out one ring
+    tl.fromTo(node.querySelector('.solid'), { y: -260, opacity: 0, filter: 'blur(8px)' }, { y: 0, opacity: 1, filter: 'blur(0px)', duration: 0.4, ease: 'power3.in' }, at);
+    tl.fromTo(node.querySelector('.ring'), { opacity: 0 }, { opacity: 0.8, duration: 0.2 }, at);
+    tl.fromTo(node.querySelector('.burst'), { scale: 0.6, opacity: 0 }, { scale: 0.7, opacity: 1, duration: 0.05 }, at + 0.38).to(node.querySelector('.burst'), { scale: 1.5, opacity: 0, duration: 0.6, ease: 'power2.out' }, at + 0.43);
+  }
+  const tag = (text, col) => { const t = el('div', 'tag3', esc(text)); t.style.setProperty('--c', col); return t; };
+  function board(f, labels, c, cols, fail) {  // 1 to 4 platforms in a zigzag; small cubes travel from one to the next
+    const n = labels.length, W = 1000, gap = 250, wrap = el('div', 'board'); wrap.style.cssText = `width:${W}px;height:${430 + (n - 1) * gap}px`; f.appendChild(wrap);
+    const X = (k) => (n === 1 ? 500 : k % 2 ? 735 : 265), Y = (k) => 220 + k * gap;
+    const wires = labels.slice(1).map((_, k) => `<line x1="${X(k)}" y1="${Y(k)}" x2="${X(k + 1)}" y2="${Y(k + 1)}"/>`).join('');
+    wrap.innerHTML = `<svg class="wires" viewBox="0 0 ${W} ${430 + (n - 1) * gap}">${wires}</svg>`;
+    labels.forEach((text, k) => {
+      const col = cols[k % cols.length], node = platform(col, iconFor(text)); Object.assign(node.style, { left: X(k) + 'px', top: Y(k) + 'px' }); wrap.appendChild(node);
+      const t = tag(text, col); node.appendChild(t); const at = k ? c.cue(k) : c.t0 - 0.3;
+      land(node, at); tl.fromTo(t, { opacity: 0, scale: 0.6 }, { opacity: 1, scale: 1, duration: 0.3, ease: 'back.out(2)' }, at + 0.42);
+      if (!k) return;
+      const from = at + 0.8, loops = Math.min(8, Math.floor((c.end - from - 0.2) / 0.55));
+      for (let j = 0; j < loops; j++) {
+        const pk = el('div', 'cubelet', `<svg viewBox="-30 -40 60 60">${cube(0, 0, 0, 26, 24, fail && k === n - 1 ? COL.pink : COL.green, 1)}</svg>`); Object.assign(pk.style, { left: X(k - 1) + 'px', top: Y(k - 1) + 'px' }); wrap.appendChild(pk);
+        tl.fromTo(pk, { x: 0, y: 0, opacity: 0 }, { x: (X(k) - X(k - 1)) * 0.5, y: gap * 0.5, opacity: 1, duration: 0.45, ease: 'none' }, from + j * 0.55).to(pk, { x: X(k) - X(k - 1), y: gap, opacity: 0, duration: 0.45, ease: 'none' }, from + j * 0.55 + 0.45);
+      }
+    });
+    if (fail) { const x = tag(fail, COL.pink); x.classList.add('fail'); wrap.appendChild(x); pop(x, c.cue(n - 1) + 0.9, { scale: 0.7 }); }
+  }
+  function tower(f, items, c, bad) {  // one block per point, stacked as each is said, with its label beside it
+    const H = 118, n = items.length, wrap = el('div', 'tower'); wrap.style.cssText = `width:980px;height:${n * H + 250}px`; f.appendChild(wrap);
+    const pal = [COL.blue, COL.green, COL.yellow, COL.orange, COL.pink, COL.blue];
+    items.forEach((text, k) => {
+      const col = bad[k] ? COL.pink : pal[k % 5], y = (n - 1 - k) * H, b = el('div', 'block', `<svg viewBox="-190 -240 380 360">${cube(0, 0, 0, 190, 104, col, 1)}<g transform="matrix(.866 .5 -.866 .5 0 -104) scale(4) translate(-12 -12)" style="fill:none;stroke:#fff;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round">${iconFor(text)}</g></svg>`);
+      b.style.cssText = `top:${y}px;z-index:${k + 1};--c:${col}`; wrap.appendChild(b);
+      const lab = el('div', 'blab', `<i>${bad[k] ? '✕' : '✓'}</i><span>${esc(text)}</span>`); lab.style.cssText = `top:${y + 186}px;--c:${col}`; wrap.appendChild(lab);
+      const at = k ? c.cue(k) : c.t0 - 0.3;
+      tl.fromTo(b, { y: -300, opacity: 0, filter: 'blur(8px)' }, { y: 0, opacity: 1, filter: 'blur(0px)', duration: 0.4, ease: 'bounce.out' }, at);
+      tl.fromTo(lab, { x: 60, opacity: 0 }, { x: 0, opacity: 1, duration: 0.35, ease: 'power3.out' }, at + 0.25);
+    });
+  }
+  function under(draw, icon, col) {  // a panel on top, one platform under it
+    return (f, d, c) => { const box = el('div', 'panel'); f.appendChild(box); draw(box, d, c); const p = platform(col, icon); box.appendChild(p); land(p, c.t0); };
+  }
+  const list = (items, bad) => (f, c) => (items.length > 1 ? tower(f, items.slice(0, 5), c, bad || []) : board(f, items, c, [COL.blue]));
+  const ISO = {
+    checklist: (f, d, c) => list(d.items.map((i) => i.text), d.items.map((i) => i.mark === 'bad'))(f, c),
+    status: (f, d, c) => list(d.items.length ? d.items : [d.text])(f, c),
+    words: (f, d, c) => list(d.items.map(plain))(f, c),
+    menu: (f, d, c) => list(d.items.map((i) => i.title))(f, c),
+    messages: (f, d, c) => list(d.items.map((i) => i.title), d.items.map((i) => i.alert))(f, c),
+    flow: (f, d, c) => board(f, d.nodes, c, [COL.orange, COL.blue, COL.green, COL.yellow], d.fail),
+    compare: (f, d, c) => { const box = el('div', 'panel'); f.appendChild(box); board(box, [d.left, d.right], { ...c, cue: () => c.t0 + 0.4 }, [COL.orange, COL.blue]); if (d.left_items.length || d.right_items.length) C.compare(box, { ...d, left: '', right: '' }, c); },
+    question: (f, d, c, s) => under((b) => { const card = el('div', 'card ask', `<div class="label">${esc(d.label || P.topic)}</div><p>${esc(whole(d.text, s))}</p>`); b.appendChild(card); pop(card, c.t0 - 0.2, { y: 40 }); }, iconFor(said(s)), COL.blue)(f, d, c),
+    comment: (f, d, c) => {
+      const w = el('div', 'saveit', `<svg viewBox="0 0 100 130"><path d="M6 6h88v116L50 90 6 122z"/></svg><h3>Comment <em>“${esc(d.text)}”</em></h3><p>${esc(P.handle ? `+ Follow ${P.handle}` : '+ Follow')}</p>`); f.appendChild(w);
+      tl.fromTo(w.children[0], { y: 260, scale: 0.2, opacity: 0 }, { y: 0, scale: 1, opacity: 1, duration: 0.6, ease: 'back.out(1.7)' }, c.t0 - 0.3);
+      tl.to(w.children[0], { scale: 1.07, duration: 0.5, yoyo: true, repeat: Math.max(1, Math.floor((c.end - c.t0) / 0.5) - 1), ease: 'sine.inOut' }, c.t0 + 0.4);
+      pop(w.children[1], c.t0 + 0.2); pop(w.children[2], c.t0 + 0.6);
+    },
+  };
+  function streaks(sc, a, b, seed) {  // navy night with slow diagonal light and dust
+    const r = rng(seed + 41), box = el('div', 'night'); sc.appendChild(box);
+    let lines = ''; for (let k = 0; k < 16; k++) { const x = r() * 1300 - 200, y = r() * 1000 - 100, l = 120 + r() * 380; lines += `<line x1="${x}" y1="${y}" x2="${x + l}" y2="${y + l * 0.55}" stroke="${r() > 0.5 ? COL.orange : COL.blue}" opacity="${(0.12 + r() * 0.25).toFixed(2)}"/>`; }
+    for (let k = 0; k < 40; k++) lines += `<circle cx="${r() * 1080}" cy="${r() * 1920}" r="${1 + r() * 2}" fill="#9cc8ff" opacity="${(0.15 + r() * 0.4).toFixed(2)}"/>`;
+    box.innerHTML = `<svg viewBox="0 0 1080 1920">${lines}</svg>`;
+    tl.fromTo(box.firstChild, { x: -50, y: -28 }, { x: 40, y: 22, duration: b - a, ease: 'none' }, a);
+  }
+  function neonScene(sc, head, s, i, a, b, last) {  // background, header and picture of one scene; returns [stage, fit]
+    const iso = FX === 'iso' || !!s.step, text = said(s), split = s.layout === 'split';
+    sc.classList.add(iso ? 'iso' : 'mk');
+    const layer = el('div', 'backdrop'); sc.prepend(layer);
+    if (iso) streaks(layer, a, b, i);
+    else {
+      const [kind, base] = ROOMS[(FIRST_ROOM + i) % ROOMS.length]; layer.appendChild(room(kind, base, i + 1)); if (kind === 'paper') sc.classList.add('day');
+      const g = hotWords(s)[0]; if (g && !split) { const gh = el('div', 'ghost', esc(g.toLowerCase())); layer.appendChild(gh); tl.fromTo(gh, { x: 40 }, { x: -60, duration: b - a, ease: 'none' }, a); }
+    }
+    const v = s.visual || { type: 'question', text, label: P.topic };
+    if (iso) {
+      const key = (hotWords(s)[0] || '').toUpperCase(), end = last && v.type === 'comment';
+      const pill = el('div', 'pill3', esc(end ? 'SAVE + FOLLOW' : s.step ? `STEP ${s.step}${key ? ` · ${key}` : ''}` : P.topic));
+      pill.style.setProperty('--c', end ? COL.yellow : [COL.blue, COL.orange, COL.yellow, COL.green][(s.step || i) % 4]);
+      head.appendChild(pill); pop(pill, a + 0.05, { y: -20 });
+    }
+    head.appendChild(neonStack(s, a, b));
+    const stage = el('div', 'stage'), fit = el('div', 'fit'); stage.appendChild(fit); sc.appendChild(stage);
+    const cues = s.cues || [], t0 = a + 0.45;
+    const c = { t0, end: b, cue: (k) => (k < cues.length ? cues[k] : (cues.length ? cues[cues.length - 1] + (k - cues.length + 1) * 0.5 : t0 + k * 0.5)) };
+    if (!iso && split && v.type === 'flow') { v.type = 'question'; v.text = text; }  // three boxes in a row are too small there
+    const own = (iso ? ISO : MARKER)[v.type];
+    if (own) own(fit, v, c, s);
+    else if (iso && C[v.type]) under(C[v.type], iconFor(text), COL.blue)(fit, v, c);
+    else C[v.type](fit, v, c);
+    if (!iso && !split && v.type !== 'comment') sc.appendChild(turning(iconFor(text), a + 0.35, b, v.type === 'question'));
+    tl.fromTo(stage, { scale: 1 }, { scale: 1.05, duration: b - a, ease: 'none' }, a);  // the camera never stands still
+    return [stage, fit];
+  }
+
   // ---------- scenes ----------
   if (POST) {
     const bar = el('div', 'topbar', `<span>${esc(P.topbar || '')}</span><span>${esc(P.handle)}</span>`); root.appendChild(bar);
@@ -402,11 +607,13 @@
         rise: [{ y: 140 }, { y: -140 }],
         slide: [{ x: 260 }, { x: -260 }],
         zoom: [{ scale: 0.8 }, { scale: 1.2 }],
+        punch: [{ filter: 'blur(22px)', scale: 1.12 }, { filter: 'blur(26px)', scale: 1.55 }],
       }[P.motion || 'blur'];
       const rest = { x: 0, y: 0, scale: 1, filter: 'blur(0px)' };
       tl.fromTo(sc, { ...rest, autoAlpha: 0, ...M[0] }, { ...rest, autoAlpha: 1, duration: 0.45, ease: 'power2.out' }, a);
       if (!last) tl.to(sc, { autoAlpha: 0, ...M[1], duration: 0.3, ease: 'power2.in' }, b - 0.3);
     }
+    if (NEON) { head.textContent = ''; fits.push(neonScene(sc, head, s, i, a, b, last)); return; }
     if (dots) { tl.set(dots.children[i], { className: 'on' }, a); if (!last) tl.set(dots.children[i], { className: '' }, b); }
     const kick = head.querySelector('.kicker');
     if (kick && FX === 'tempo') arcify(kick, a + 0.05); else if (kick) pop(kick, a + 0.05, { y: 12 });
@@ -439,6 +646,7 @@
 
   function refit() {  // scale each visual to its stage (cards are designed ~900 px wide)
     layoutFx();
+    stacks.forEach((row) => { row.style.fontSize = ''; const w = row.scrollWidth, max = 960; if (w > max) row.style.fontSize = (parseFloat(getComputedStyle(row).fontSize) * max / w) + 'px'; });
     fits.forEach(([stage, fit]) => {
       const s = Math.min(stage.closest('.split') ? 1.7 : 1.3, stage.clientWidth / Math.max(1, fit.scrollWidth), stage.clientHeight / Math.max(1, fit.scrollHeight));
       fit.style.transform = `translate(-50%, -50%) scale(${s.toFixed(4)})`;

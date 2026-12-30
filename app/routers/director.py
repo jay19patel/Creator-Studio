@@ -1,4 +1,4 @@
-"""Director API: read a script, choose AI video or facecam, change the defaults, make the video."""
+"""Look, voice and music of one video (the optional edit page): read a script, choose AI video or facecam, change the defaults, make the video."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class DefaultsPayload(BaseModel):
 def _owned(db: Session, user: User, asset_id: int, *, change: bool = False) -> ContentAsset:
     asset = db.get(ContentAsset, asset_id)
     if asset is None or asset.owner_id != user.id or asset.kind != "short":
-        raise HTTPException(status_code=404, detail="Script not found. The Director works on Shorts.")
+        raise HTTPException(status_code=404, detail="Script not found, or it is not a Short.")
     if change and asset.status in ("queued", "processing"):
         raise HTTPException(status_code=409, detail="This video is being made right now. Wait for it to finish.")
     if change and asset.youtube_video_id:

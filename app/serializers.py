@@ -77,8 +77,6 @@ def asset_to_dict(asset: ContentAsset) -> dict:
 
 
 TASK_LABELS = {
-    "cut_shorts_from_youtube": "Cutting a Short from a video",
-    "regenerate_video": "Remaking a video",
     "render_script_video": "Rendering AI video",
     "extract_script_from_video": "Writing a script from a video",
     "generate_pdf_report": "Making a PDF pack",

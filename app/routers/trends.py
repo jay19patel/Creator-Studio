@@ -17,7 +17,7 @@ from app.channel_analysis import get_combined_focus_topics
 from app.database import get_db
 from app.models import User, YouTubeChannel
 from app.pagination import paginate_items
-from app.youtube.service import YouTubeService
+from app.youtube.service import YouTubePermissionError, YouTubeService
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,8 @@ def discover_trends(
                 items = sorted(items, key=lambda r: r.get("view_count", 0), reverse=True)
             _TRENDS_CACHE[cache_key] = (now_ts, items)
             is_cached = False
+        except YouTubePermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except Exception as exc:
             logger.warning("youtube_trends_fetch_failed", extra={"mode": active_mode, "q": effective_query}, exc_info=True)
             raise HTTPException(status_code=502, detail=f"YouTube fetch failed: {exc}") from exc

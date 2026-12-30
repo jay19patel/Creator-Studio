@@ -183,8 +183,28 @@ def _fallback_word_timings(text: str, duration_s: float, start_s: float = 0.0) -
     return out
 
 
+def script_words(text: str, spans: list[list[Any]]) -> list[list[Any]]:
+    """The script's own words with the timing of the spoken ones (which may be in another script, or without
+    punctuation): one to one when the counts match, else spread over the real speech by length."""
+    timed = [[tok, a + (b - a) * k / len(toks), a + (b - a) * (k + 1) / len(toks)]
+             for w, a, b in spans for toks in [str(w).split()] for k, tok in enumerate(toks)]
+    shown = text.split()
+    if not timed or not shown:
+        return []
+    if len(timed) == len(shown):
+        return [[w, round(a, 3), round(b, 3)] for w, (_t, a, b) in zip(shown, timed)]
+    return _fallback_word_timings(text, max(0.3, timed[-1][2] - timed[0][1]), timed[0][1])
+
+
 def _synth_edge(voice: str):
-    return lambda text: asyncio.run(_synthesize_edge_with_words(text, voice))
+    def synth(text: str) -> tuple[bytes, list[list[Any]]]:
+        from app.studio_engine.chatterbox import to_devanagari
+
+        said = to_devanagari(text) if voice.startswith("hi-") else text  # the Hindi voices mangle romanised words
+        audio, words = asyncio.run(_synthesize_edge_with_words(said, voice))
+        return audio, script_words(text, words)
+
+    return synth
 
 
 def _synth_elevenlabs(api_key: str, voice_id: str):

@@ -8,9 +8,7 @@ app.jobs.track_job so the Jobs view shows live status.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
-import re
 import tempfile
 import textwrap
 import threading
@@ -35,8 +33,7 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.studio_engine import audio_mux, director, facecam_edit, matte, media_tools, narrator, scene_plan
-from app.studio_engine.images import generate_scene_image
+from app.studio_engine import audio_mux, director, facecam_edit, facecam_neon, matte, media_tools, narrator, scene_plan
 from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
 logger = logging.getLogger(__name__)
@@ -210,135 +207,6 @@ def _scene_media(db, asset: ContentAsset) -> list[dict]:
     return media
 
 
-def _pick_highlight(segments: list[dict]) -> tuple[float, float]:
-    """15-60s highlight window: an LLM pass over the timed transcript, else the speech-density heuristic."""
-    timed = "\n".join(f"[{s['start']:.0f}s] {s['text']}" for s in segments)[:6000]
-    try:
-        raw = complete(
-            "Pick the single most engaging, self-contained 20-50 second moment of this transcript for a YouTube "
-            'Short. Reply with only JSON: {"start": <seconds>, "end": <seconds>}.\n\n' + timed,
-            max_tokens=60, timeout=40,
-        )
-        win = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))
-        start, end = float(win["start"]), float(win["end"])
-        if 10 <= end - start <= 60 and start >= 0 and end <= segments[-1]["end"] + 1:
-            return start, end
-    except Exception:
-        logger.info("highlight_llm_unavailable_using_heuristic", exc_info=True)
-    return media_tools.heuristic_window(segments)
-
-
-def task_cut_shorts_from_youtube(asset_id: int) -> None:
-    """source_type == youtube_url_clip: download with yt-dlp, transcribe with faster-whisper,
-    pick the best 15-60s highlight (LLM, else a speech-density heuristic), cut it to 9:16 with
-    FFmpeg, burn word-group captions, loudness-normalise, save under Shorts/, then run
-    task_check_copyright so the result is never shown as ready unchecked. Only use sources
-    you have the rights to — the check is advisory and a human approves before publishing.
-    """
-
-    def body(db, asset):
-        if not (asset.source_url or "").strip():
-            raise ValueError("Source URL is required.")
-        out_dir = asset_dir(asset.id, asset.title, "Shorts")
-        with tempfile.TemporaryDirectory(prefix="cs-clip-") as tmp:
-            work = Path(tmp)
-            span(2, 30, "Downloading the video")
-            src = media_tools.download_media(asset.source_url, work)
-            span(30, 55, "Transcribing speech")
-            segments = media_tools.transcribe(src)
-            span(55, 60, "Finding the best moment")
-            start, end = _pick_highlight(segments)
-            clip = work / "clip.mp4"
-            span(60, 75, "Cutting to 9:16")
-            media_tools.cut_to_vertical(src, start, end, clip)
-            final = out_dir / "video.mp4"
-            cues = media_tools.caption_cues(segments, offset=start, window_end=end)
-            span(75, 97, "Adding captions")
-            media_tools.finish_vertical(clip, final, work, cues=cues)
-        asset.output_path = str(final)
-        asset.script_text = media_tools.transcript_text(segments, start, end)
-        _attach_thumbnail_and_metadata(db, asset)
-        db.commit()
-        task_check_copyright(asset.id)
-
-    _run_asset_task("cut_shorts_from_youtube", asset_id, body)
-
-
-def _rewrite_script(transcript: str, title: str, voice_notes: str) -> str:
-    """LLM rewrite into an original narration: same facts, new wording. No heuristic fallback —
-    reusing the transcript verbatim would be a copy, so an unavailable model is an error.
-    """
-    target = max(60, min(800, int(len(transcript.split()) * 1.1)))  # never pad a short source into a long video
-    return complete(
-        "Rewrite this video transcript as an ORIGINAL narration script for a new YouTube video"
-        f" titled '{title}'. Keep the facts and the order of ideas, but use completely different wording and"
-        " do not reuse any sentence. Plain spoken text only: no markdown, headings, stage directions or"
-        f" timestamps. About {target} words, and add no facts that are not in the transcript.\n{TEACHING_VOICE}\n{voice_notes}\n\nTranscript:\n{transcript[:12000]}",
-        max_tokens=1800, timeout=240,
-    )
-
-
-def _chunk_script(script: str, per_chunk: int = 2) -> list[str]:
-    sentences = [t for t, _ in narrator.split_sentences([script])]
-    return [" ".join(sentences[i : i + per_chunk]) for i in range(0, len(sentences), per_chunk)]
-
-
-def _chunk_durations(chunks: list[str], units: list[dict], tail_s: float = 0.45) -> list[float]:
-    """Seconds each chunk's image stays on screen: from its first sentence to the next chunk's first sentence."""
-    starts, cursor = [], 0
-    for chunk in chunks:
-        starts.append(units[cursor]["start"])
-        cursor += len(narrator.split_sentences([chunk]))
-    ends = starts[1:] + [units[-1]["end"] + tail_s]
-    return [round(e - s, 3) for s, e in zip(starts, ends)]
-
-
-def task_regenerate_video(asset_id: int) -> None:
-    """source_type == youtube_url_regenerate: download + transcribe the reference, rewrite it as an
-    original script in the channel's voice (LLM required), narrate it through the TTS provider chain,
-    give every 1-2 sentence scene an image from the image provider chain, assemble a 16:9 video with
-    FFmpeg (narration muxed, loudness-normalised), then run task_check_copyright.
-    """
-
-    def body(db, asset):
-        if not (asset.source_url or "").strip():
-            raise ValueError("Source URL is required.")
-        with tempfile.TemporaryDirectory(prefix="cs-regen-") as tmp:
-            work = Path(tmp)
-            span(2, 12, "Downloading the reference")
-            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
-            span(12, 25, "Transcribing speech")
-            segments = media_tools.transcribe(audio)
-            transcript = media_tools.transcript_text(segments)
-            if not transcript:
-                raise ValueError("No speech found in the source video.")
-            span(25, 40, "Writing an original script")
-            asset.script_text = _rewrite_script(transcript, asset.title, _voice_notes(db, asset.owner_id))
-            db.commit()
-
-            chunks = _chunk_script(asset.script_text)
-            voice_wav = work / "voice.wav"
-            span(40, 60, "Recording voice-over")
-            units, _voice = narrator.narrate_beats(chunks, voice_wav, ffmpeg_bin=media_tools.ffmpeg_bin())
-            images = []
-            span(60, 80, "Making scene images")
-            for i, chunk in enumerate(chunks):
-                checkpoint()
-                fraction(i / len(chunks), f"Making scene images {i + 1}/{len(chunks)}")
-                img = work / f"scene{i:02d}.png"
-                generate_scene_image(chunk, img, index=i)
-                images.append(img)
-            final = asset_dir(asset.id, asset.title, "Videos") / "video.mp4"
-            span(80, 97, "Putting the video together")
-            media_tools.assemble_slideshow(images, _chunk_durations(chunks, units), voice_wav, final, work)
-        asset.output_path = str(final)
-        _attach_thumbnail_and_metadata(db, asset)
-        db.commit()
-        task_check_copyright(asset.id)
-
-    _run_asset_task("regenerate_video", asset_id, body)
-
-
 def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
     """Return `(handle, channel_title)` for the owner's primary connected YouTube channel."""
     from sqlalchemy import select
@@ -421,7 +289,7 @@ def task_extract_script_from_video(asset_id: int) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-extract-") as tmp:
             work = Path(tmp)
             span(2, 35, "Downloading the reference")
-            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
+            audio = media_tools.download_audio(asset.source_url, work)
             span(35, 70, "Transcribing speech")
             transcript = media_tools.transcript_text(media_tools.transcribe(audio))
         if not transcript:
@@ -496,7 +364,7 @@ def task_process_facecam_recording(asset_id: int) -> None:
     list (video and audio stay in sync). faster-whisper times the TRIMMED cut and the script's own words
     become the captions. Each sentence gets a layout (face, punched-in face, visual over face, full-screen
     visual); library files attached to script lines sit on top of their line. Library music is ducked under
-    the voice, a whoosh marks each layout change, and the mix is loudness-normalised. Without HyperFrames or
+    the voice, a quiet whoosh marks a few layout changes, and the mix is loudness-normalised. Without HyperFrames or
     a transcript the edit stays on the face (captions need the transcript).
     """
 
@@ -521,26 +389,27 @@ def task_process_facecam_recording(asset_id: int) -> None:
 
             duration = probe_duration_seconds(trimmed) or max((s["end"] for s in segments), default=1.0)
             words = facecam_edit.align_to_script([w for s in segments for w in s["words"]], asset.script_text or "")
-            beats = facecam_edit.split_beats(words, duration)
+            look = director.look_for(db, asset)
+            neon = look.get("fx") in facecam_neon.FX
+            beats = facecam_edit.split_beats(words, duration, **({"max_s": facecam_neon.MAX_BEAT_S} if neon else {}))
             # Library files attached to script lines, shown on top while the matching words are spoken.
             overlays = scene_plan.timed_overlays(_scene_media(db, asset), words)
-            layouts = facecam_edit.plan_layouts(beats, overlays=overlays)
+            layouts = facecam_edit.plan_layouts(beats, overlays=overlays, **({"cycle": facecam_neon.CYCLE} if neon else {}))
             span(40, 55, "Cutting you out of the background", expected_s=max(15.0, duration * 2))  # ~65 ms a frame on CPU
             cutout = matte.make(trimmed, work / "matte.mp4")
             heads = facecam_edit.beat_heads(beats, cutout["heads"], *cutout["size"]) if cutout else None
             span(55, 75, "Animating the visuals", expected_s=max(20.0, duration * 1.1))
             handle, name = _channel_branding(db, asset.owner_id)
-            look = director.look_for(db, asset)
             visuals = facecam_edit.render_visuals(asset, beats, layouts, work, look=look, handle=handle, brand=name)
             if visuals is None:
                 layouts = facecam_edit.plan_layouts(beats, visuals=False)
             span(75, 88, "Cutting layouts & captions")
             edited = work / "edited.mp4"
-            facecam_edit.compose(trimmed, edited, work, beats=beats, layouts=layouts, visuals=visuals,
-                                 matte=work / "matte.mp4" if cutout else None, heads=heads, accent=look["accent"])
+            (facecam_neon if neon else facecam_edit).compose(trimmed, edited, work, beats=beats, layouts=layouts, visuals=visuals,
+                matte=work / "matte.mp4" if cutout else None, heads=heads, accent=look.get("hot", look["accent"]))
             if overlays:
                 span(88, 91, f"Adding {len(overlays)} of your files")
-                box = {} if visuals is None else {"full": False, "box": facecam_edit.TOP_BOX}
+                box = {} if visuals is None else {"full": False, "box": facecam_neon.TOP_BOX if neon else facecam_edit.TOP_BOX}
                 media_tools.overlay_media(edited, [{**o, **box} for o in overlays], work / "cutaways.mp4",
                                           backdrop="0xF6F7FB" if look["theme"] == "light" else "0x111827")
                 edited = work / "cutaways.mp4"

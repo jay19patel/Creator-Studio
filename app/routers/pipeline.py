@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -25,6 +26,8 @@ class StartPayload(BaseModel):
     idea_id: int | None = None
     asset_id: int | None = None
     topic: str = ""
+    format: Literal["", "ai_video", "facecam"] = ""
+    language: Literal["", "hinglish", "hi", "gu", "en"] = ""  # of the script; "" follows the topic
 
 
 def _owned_run(db: Session, user: User, run_id: int) -> PipelineRun:
@@ -53,8 +56,9 @@ _NEEDS_YOU = {"awaiting_choice", "awaiting_approval", "blocked", "failed", "need
 
 @router.get("/items")
 def pipeline_items(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Every video in one list on the six pipeline stages: AI pipeline runs and the ones you write yourself."""
-    assets = db.execute(select(ContentAsset).where(ContentAsset.owner_id == user.id)).scalars().all()
+    """Every video made from a script, in one list on the six pipeline stages. Old videos cut from a link are only in the Content library."""
+    assets = db.execute(select(ContentAsset).where(ContentAsset.owner_id == user.id,
+                                                   ContentAsset.source_type.not_like("youtube_url%"))).scalars().all()
     runs = db.execute(select(PipelineRun).where(PipelineRun.owner_id == user.id).order_by(PipelineRun.id.desc())).scalars().all()
     latest: dict[int, PipelineRun] = {}
     for run in runs:
@@ -101,7 +105,7 @@ def pipeline_items(user: User = Depends(get_current_user), db: Session = Depends
 @router.post("")
 def create_run(payload: StartPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
-        run = start_run(db, user.id, idea_id=payload.idea_id, asset_id=payload.asset_id, topic=payload.topic)
+        run = start_run(db, user.id, idea_id=payload.idea_id, asset_id=payload.asset_id, topic=payload.topic, fmt=payload.format, language=payload.language)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"run": _dict(db, run)}

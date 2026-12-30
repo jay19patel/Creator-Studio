@@ -6,11 +6,11 @@ A minimal **Electron + Python FastAPI Sidecar** desktop application for YouTube 
 
 | | |
 |---|---|
-| **1. Give a script**<br>Type a topic and AI writes it, or paste your own words.<br><br><img src="docs/screens/1-new.webp" alt="1. Give a script"> | **2. AI video or Facecam?**<br>The Director reads the script and suggests one. You choose.<br><br><img src="docs/screens/2-choose.webp" alt="2. AI video or Facecam?"> |
+| **1. Give a script**<br>Type a topic and AI writes it, or paste your own words.<br><br><img src="docs/screens/1-new.webp" alt="1. Give a script"> | **2. AI video or Facecam?**<br>You choose when you start. The app picks the look, music and clips.<br><br><img src="docs/screens/2-choose.webp" alt="2. AI video or Facecam?"> |
 | **3a. AI video: check the plan**<br>The look, style, voice and music are already picked. Press **Make my video**.<br><br><img src="docs/screens/3-plan.webp" alt="3a. AI video: check the plan"> | **Check the files**<br>Matching library files are attached to each line. The yellow box lists what is missing.<br><br><img src="docs/screens/4-files.webp" alt="Check the files"> |
 | **3b. Facecam: read and record**<br>Blue words are next, green words are said, and it stops when you stop. The yellow box shows the pose and voice for each line. You can also upload a video you already have.<br><br><img src="docs/screens/5-prompter.webp" alt="3b. Facecam: read and record"> | **4. Watch and approve**<br>The pipeline stops here after the copyright check. It uploads only after you approve.<br><br><img src="docs/screens/6-approve.webp" alt="4. Watch and approve"> |
 
-Each video gets a look that fits its topic and differs from your last videos. These scenes come from two AI videos:
+By default a video gets the **Neon marker** look (neon captions, highlighted notes, textured rooms) and a tutorial gets the **3D tutorial** look (isometric diagrams); any line that says "Step one" is drawn in 3D too. The other looks can be chosen with **Edit look and music**. These scenes come from two AI videos:
 
 ![Four scenes from two AI videos with different looks](docs/screens/8-result.webp)
 
@@ -27,7 +27,7 @@ If you are stuck, press **Help** at the top right of any page. The screenshots u
   - `app/tasks.py`: one background task per job: channel sync, AI Shorts, clips and remakes from a URL, facecam editing, PDF packs, banner rotation, and copyright checks.
   - `app/agents/`: the Growth agent (video ideas) and the six-stage pipeline (Research, Script, Production, Review, Publish, Learn).
   - `app/agents/planner.py`: turns one description into a week or month of dated videos, and starts each one's pipeline run 1 to 7 days before its publish time. You approve every video.
-  - `app/studio_engine/director.py`: reads a script, suggests AI video or Facecam, and picks the look, music, library files and acting directions.
+  - `app/studio_engine/director.py`: plans a video from its script: picks the look, music, library files and acting directions.
   - `app/studio_engine/voice_track.py`: the teleprompter that follows your voice. It listens offline with [Vosk](https://alphacephei.com/vosk/), matches the script by sound (Hindi, Hinglish, Gujarati, English), and lists the pauses to cut.
   - `app/studio_engine/`: narration, scene planning, HyperFrames rendering, and FFmpeg mixing.
   - `app/scheduler.py`: starts planned videos, and runs due syncs, banner rotations, advisor briefs, idea refreshes, and pipeline stages every 30 seconds.

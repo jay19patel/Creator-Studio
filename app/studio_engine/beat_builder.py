@@ -17,7 +17,10 @@ logger = logging.getLogger(__name__)
 _DARK_STYLES = frozenset({"sci_fi", "trading_breakdown"})
 _NUMBER_RE = re.compile(r"(₹\s?[\d.,]+|\$\s?[\d.,]+|\b\d+(?:\.\d+)?%|\b\d+x\b|\b\d{2,}\b)", re.I)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
-_TRAILING_STOPWORDS = frozenset({"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "by", "with", "at", "from", "your", "this", "that"})
+_COMMAND_RE = re.compile(r"(?:pip3?|npm|npx|python3?|git|docker|brew|curl|cd|uv)\s+(?:install|run|build|init|clone|pull|push|add|commit|-|\S+\.\w)", re.I)
+_STEP_PREFIX_RE = re.compile(r"^\s*step\s+\w+\s*[,:.-]\s*", re.I)
+_TRAILING_STOPWORDS = frozenset({"a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "by", "with", "at", "from", "your", "this", "that",
+                                 "ki", "ka", "ke", "ko", "se", "me", "mein", "ne", "hai", "hain", "aur", "toh", "par", "ek", "naam", "bhi"})
 
 
 def _smart_truncate(text: str, limit: int) -> str:
@@ -50,7 +53,14 @@ def _extract_bullets(text: str, limit: int = 4) -> list[str]:
     return [_smart_truncate(p, 64) for p in parts[:limit] if p]
 
 
+def _comment_word(say: str) -> str:
+    """The word viewers are asked to comment ("Comment CODE to get it" -> "CODE"), "" when nobody asks."""
+    m = re.search(r"\bcomment\s+(?:karo\s+)?['\"“‘]?([A-Za-z0-9_]{2,16})", say, re.I)
+    return m.group(1).upper() if m else ""
+
+
 def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, title: str) -> tuple[dict[str, Any], str]:
+    chunk = _STEP_PREFIX_RE.sub("", chunk) or chunk  # the graphic shows the step, not its number again
     lower = chunk.lower()
     if index == 0:
         num_match = _NUMBER_RE.search(chunk)
@@ -58,31 +68,22 @@ def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, ti
             return {"type": "number", "lines": [num_match.group(1).strip(), _smart_truncate(title, 44) or "Key stat"]}, "dark"
         return {"type": "words", "lines": [_smart_truncate(w, 32) for w in _extract_bullets(chunk, 3)] or [_smart_truncate(title, 36)]}, "base"
 
-    if index == total - 1:
-        keyword = "CODE" if "python" in lower or "code" in lower or "bot" in lower else "GUIDE"
-        if "comment" in lower:
-            after = re.search(r"comment\s+['\"]?([A-Za-z0-9_]{2,16})", chunk, re.I)
-            if after:
-                keyword = after.group(1).upper()
+    if index == total - 1 and (keyword := _comment_word(chunk)):  # only when the script asks for a comment
         return {"type": "comment", "lines": [keyword]}, "sky"
 
-    if "pip " in lower or "npm " in lower or "python " in lower or "error" in lower or "bug" in lower or "fix" in lower:
+    if any(_COMMAND_RE.match(line) for line in _extract_bullets(chunk, 4)):  # a real command, not a sentence about one
         term_lines = ["# terminal"]
         for line in _extract_bullets(chunk, 4):
-            prefix = "$ " if any(tok in line.lower() for tok in ("pip ", "python ", "npm ", "run ", "git ")) else ""
+            prefix = "$ " if _COMMAND_RE.match(line) else ""
             term_lines.append(f"{prefix}{line[:54]}")
         return {"type": "terminal", "lines": term_lines}, "base"
 
     if " vs " in lower or "instead of" in lower or "don't" in lower or "avoid" in lower:
-        bullets = _extract_bullets(chunk, 4)
-        rows = ["Mistake | Fix"]
-        for idx, item in enumerate(bullets[:3]):
-            rows.append(f"{item[:36]} | Better rule #{idx + 1}")
-        return {"type": "compare", "lines": rows}, "base"
+        return {"type": "checklist", "lines": [f"✕ {b}" for b in _extract_bullets(chunk, 4)]}, "base"
 
     num_match = _NUMBER_RE.search(chunk)
     if num_match and style in ("trading_breakdown", "news_breakdown"):
-        return {"type": "number", "lines": [num_match.group(1).strip(), chunk[:48]]}, "dark"
+        return {"type": "number", "lines": [num_match.group(1).strip(), _smart_truncate(chunk, 48)]}, "dark"
 
     bullets = _extract_bullets(chunk, 4)
     if len(bullets) >= 2:
@@ -92,7 +93,8 @@ def _pick_visual_for_chunk(chunk: str, *, style: str, index: int, total: int, ti
     # Plain lines: rotate the graphic from a start that depends on the title, so two videos do not share a layout.
     words = chunk.strip(" .!?।").split()
     size = max(1, -(-len(words) // 3))
-    parts = [_smart_truncate(" ".join(words[i : i + size]), 32) for i in range(0, len(words), size)]
+    clauses = [c.strip() for c in re.split(r"[,;:]\s+", chunk.strip(" .!?।")) if c.strip()]
+    parts = [_smart_truncate(c, 56) for c in clauses] if 2 <= len(clauses) <= 4 else [_smart_truncate(" ".join(words[i : i + size]).strip(" ,;:"), 56) for i in range(0, len(words), size)]
     kinds = ["question", "words", "flow"] if len(parts) > 1 else ["question"]
     kind = kinds[(zlib.crc32(title.encode()) + index) % len(kinds)]
     mood = ("base", "dark", "sky")[(zlib.crc32(title.encode()) // 7 + index) % 3]
@@ -168,8 +170,26 @@ def _visual_line(ln: Any) -> str:
     """Models sometimes send {"title": .., "sub": ..} for a line: join the values the way the visuals expect
     ("title | sub | BADGE") instead of printing the dict on screen."""
     if isinstance(ln, dict):
-        return " | ".join(str(v).strip() for v in ln.values() if str(v).strip())
-    return str(ln).strip()
+        ln = " | ".join(str(v).strip() for v in ln.values() if str(v).strip())
+    # *word* pairs show as literal stars in most graphics; a lone leading "*" (selected row) is kept
+    return re.sub(r"\*([^*]+)\*", r"\1", str(ln)).strip()
+
+
+def _invents_number(beat: dict[str, Any]) -> bool:
+    """A big-number graphic whose number is never spoken: models make them up even when told not to."""
+    if beat["visual"]["type"] != "number":
+        return False
+    shown = re.findall(r"\d+", " ".join(beat["visual"]["lines"][:1]))
+    return not shown or not set(shown) <= set(re.findall(r"\d+", beat["say"]))
+
+
+def _invents_command(beat: dict[str, Any]) -> bool:
+    """A terminal with something the script never says: a made-up command or package name must not be taught."""
+    if beat["visual"]["type"] != "terminal":
+        return False
+    said = set(re.findall(r"\w+", beat["say"].lower()))
+    shown = [ln for ln in beat["visual"]["lines"] if not ln.startswith("#")]
+    return not shown or not set(re.findall(r"\w+", " ".join(shown).lower())) <= said
 
 
 def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
@@ -185,6 +205,9 @@ def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
         vtype = str(raw_vis.get("type") or "none").strip().lower()
         lines = raw_vis.get("lines") if isinstance(raw_vis.get("lines"), list) else []
         mood = str(item.get("mood") or "base").strip().lower()
+        if vtype == "comment":
+            lines = [w] if (w := _comment_word(say)) else []
+            vtype = vtype if lines else "none"
         if say:
             cleaned.append(
                 {
@@ -223,7 +246,7 @@ def _vary_visuals(beats: list[dict[str, Any]], style: str) -> list[dict[str, Any
     out = []
     for beat, choice in zip(beats, picked):
         clean = _sanitize_beats([{**(choice if isinstance(choice, dict) else {}), "say": beat["say"]}])
-        out.append(clean[0] if clean and clean[0]["visual"]["type"] != "none" else beat)
+        out.append(clean[0] if clean and clean[0]["visual"]["type"] != "none" and not _invents_number(clean[0]) and not _invents_command(clean[0]) else beat)
     return out
 
 
@@ -232,36 +255,8 @@ def beats_for_lines(title: str, lines: list[str], *, style: str = "explainer") -
     return _vary_visuals(_beats_from_segments(title, lines, style), style)
 
 
-def build_short_beats(title: str, script_text: str, *, style: str = "explainer", per_line: bool = False) -> tuple[str, list[dict[str, Any]]]:
-    """Build `(topic, beats)` for a 9:16 Short using the configured LLM or deterministic fallback.
-
-    `per_line` (used when script lines have Asset library files attached) keeps the script's own words and
-    makes one beat per sentence, so overlays can be timed to the spoken line and match its headline."""
+def build_short_beats(title: str, script_text: str, *, style: str = "explainer") -> tuple[str, list[dict[str, Any]]]:
+    """Build `(topic, beats)` for a 9:16 Short: one beat per sentence in the script's own words, so the video says
+    what the user wrote and Asset library files can be timed to their line. The AI only picks each graphic."""
     topic = " ".join((title or "Creator Short").split()[:3]).strip() or "short"
-    if per_line:
-        return topic, _vary_visuals(_build_beats_heuristic(title, script_text, style), style)
-    if get_settings().llm_model:
-        visual_guide = "\n".join(f"- {key}: {desc}" for key, (_, desc) in VISUALS.items() if key != "brand")
-        prompt = (
-            "Convert this short-video script into 4-6 punchy animated beats for a 9:16 YouTube Short.\n"
-            "Return ONLY valid JSON: "
-            '{"topic": "1-3 words", "beats": [{"say": "spoken line", "title": "max 6 words with *highlight*", '
-            '"visual": {"type": "...", "lines": ["..."]}, "mood": "base|sky|dark"}]}.\n'
-            "Rules:\n"
-            "- Keep the exact language of the script (English, Hindi, or Hinglish).\n"
-            "- First beat hooks immediately. Last beat uses visual type `comment`.\n"
-            "- Do NOT invent fake numbers.\n"
-            f"Available visual types:\n{visual_guide}\n\n"
-            f"Style: {style or 'explainer'}\nTitle: {title}\nScript:\n{script_text[:2000]}"
-        )
-        try:
-            raw = complete(prompt, max_tokens=900, timeout=45)
-            parsed = _extract_json_object(raw)
-            beats = _sanitize_beats(parsed.get("beats"))
-            if len(beats) >= 2:
-                llm_topic = " ".join(str(parsed.get("topic") or topic).split()[:3])
-                return llm_topic or topic, beats
-        except Exception:
-            logger.warning("llm_beat_plan_failed_using_heuristic", exc_info=True)
-
-    return topic, _build_beats_heuristic(title, script_text, style)
+    return topic, _vary_visuals(_build_beats_heuristic(title, script_text, style), style)

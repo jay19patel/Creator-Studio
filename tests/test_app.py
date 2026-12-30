@@ -77,7 +77,8 @@ def test_classify_video_tag_is_noop_without_llm_model():
     assert classify_video_tag("Some title", "some description") == ""
 
 
-def test_script_studio_branches_by_create_as():
+def test_script_studio_branches_by_create_as(monkeypatch):
+    monkeypatch.setattr("app.routers.script_video.enqueue", lambda *_a, **_k: None)  # no real download behind the other tests
     from app.database import Base, SessionLocal, engine
     from app.models import ContentAsset
 

@@ -30,7 +30,7 @@ from app.models import (  # noqa: E402
     YouTubeVideo,
 )
 from app.providers import ProviderChainError, run_chain  # noqa: E402
-from app.studio_engine import images, media_tools, narrator  # noqa: E402
+from app.studio_engine import media_tools, narrator  # noqa: E402
 
 client = TestClient(app)
 NOW = dt.datetime(2026, 1, 10, 12, 0, tzinfo=dt.timezone.utc)
@@ -120,19 +120,6 @@ def test_narration_uses_the_settings_voice_first_then_free_fallbacks(monkeypatch
     assert label == "Microsoft Edge · v" and units
 
 
-def test_scene_image_falls_back_to_local_card(monkeypatch, tmp_path):
-    from PIL import Image
-
-    monkeypatch.setattr(images, "get_settings", lambda: SimpleNamespace(openai_api_key=""))
-    out = tmp_path / "s.png"
-    assert images.generate_scene_image("Risk management basics", out) == "Local card"
-    assert Image.open(out).size == images.SIZE
-
-    monkeypatch.setattr(images, "get_settings", lambda: SimpleNamespace(openai_api_key="k"))
-    monkeypatch.setattr(images, "_openai_image", lambda *a: (_ for _ in ()).throw(RuntimeError("billing")))
-    assert images.generate_scene_image("x", tmp_path / "t.png") == "Local card"
-
-
 # ---------------------------------------------------------------- media helpers + task helpers
 
 def test_silence_parsing_and_keep_segments():
@@ -143,36 +130,6 @@ def test_silence_parsing_and_keep_segments():
     assert silences == [(0.0, 1.5), (5.0, 6.0), (9.0, None)] and duration == 10.0
     assert media_tools.keep_segments(silences, duration) == [(1.35, 5.15), (5.85, 9.15)]
     assert media_tools.keep_segments([], 4.0) == [(0.0, 4.0)]
-
-
-def test_heuristic_window_prefers_dense_speech():
-    segs = [{"start": float(i * 5), "end": float(i * 5 + 4), "text": "um" if i < 6 else "big " * 12 + "?"} for i in range(14)]
-    start, end = media_tools.heuristic_window(segs)
-    assert start >= 30 and end - start <= 45
-    with pytest.raises(media_tools.MediaToolError):
-        media_tools.heuristic_window([])
-
-
-def test_caption_cues_group_words_and_shift_offset():
-    words = [[f"w{i}", 10 + i * 0.5, 10.4 + i * 0.5] for i in range(6)]
-    cues = media_tools.caption_cues([{"words": words}], offset=10.0, per=4)
-    assert cues[0][2] == "W0 W1 W2 W3" and cues[0][0] == 0.0 and len(cues) == 2
-
-
-def test_caption_png_fits_frame_width(tmp_path):
-    from PIL import Image
-
-    out = tmp_path / "c.png"
-    media_tools._caption_png("THEY HAVE REALLY, REALLY,", out)
-    bbox = Image.open(out).getchannel("A").getbbox()
-    assert bbox and bbox[0] >= 0 and bbox[2] <= media_tools.FRAME_W - 40  # text stays inside the frame
-
-
-def test_chunk_script_and_durations():
-    chunks = tasks._chunk_script("One. Two. Three. Four. Five.")
-    assert chunks == ["One. Two.", "Three. Four.", "Five."]
-    units = [{"start": 0.0, "end": 1.0}, {"start": 1.2, "end": 2.0}, {"start": 2.5, "end": 3.0}, {"start": 3.2, "end": 4.0}, {"start": 4.5, "end": 5.0}]
-    assert tasks._chunk_durations(chunks, units) == [2.5, 2.0, 0.95]
 
 
 def test_extractive_summary_is_short_and_in_order():
@@ -443,12 +400,7 @@ def test_full_pipeline_gates_publish_behind_review_and_approval(env, fakes):
     with pytest.raises(ValueError, match="already active"):
         pipeline.start_run(env.db, env.user.id, idea_id=idea.id)
 
-    run = _drive(env.db, run.id)  # research -> script, then the user picks the format
-    assert (run.stage, run.status) == (PipelineStage.production, "awaiting_choice")
-    assert client.post(f"/api/director/{run.asset_id}/make").status_code == 400  # nothing is made before the choice
-    assert client.post(f"/api/director/{run.asset_id}/choose", json={"format": "ai_video"}).status_code == 200
-    assert client.post(f"/api/director/{run.asset_id}/make").status_code == 200
-    run = _drive(env.db, run.id)  # production -> review
+    run = _drive(env.db, run.id)  # research -> script -> production -> review, without a stop to choose the format
     assert (run.stage, run.status) == (PipelineStage.review, "awaiting_approval")
     asset = env.db.get(ContentAsset, run.asset_id)
     assert asset.copyright_check.status == "clear" and asset.approved_at is None
@@ -539,7 +491,7 @@ def test_failed_stage_is_recorded_and_retry_resumes_from_checkpoint(env, fakes, 
     monkeypatch.setitem(pipeline.HANDLERS, PipelineStage.research, lambda *a: researched.append(1))  # undone after the test
     pipeline.retry_run(env.db, run)
     run = _drive(env.db, run.id)
-    assert researched == [] and run.status == "awaiting_choice"  # did not redo research
+    assert researched == [] and run.status == "awaiting_approval"  # did not redo research
     with pytest.raises(ValueError):
         pipeline.retry_run(env.db, run)
 
@@ -619,3 +571,22 @@ def test_advisor_snapshot_mentions_stage_top_idea_and_lesson(env):
     assert "review stage" in snap["pipeline_run"] and snap["top_idea"] == "T-Best idea (competitor-backed)"
     text = _build_smart_paragraph(snap)
     assert "review stage" in text and "T-Best idea" in text
+
+
+def test_expired_youtube_sign_in_asks_to_reconnect(env, monkeypatch):
+    from google.auth.exceptions import RefreshError
+
+    import app.routers.trends as trends
+
+    env.make_channel()
+
+    class Gone:
+        valid = False
+
+        def refresh(self, _request):
+            raise RefreshError("invalid_grant: Token has been expired or revoked.", {"error": "invalid_grant"})
+
+    monkeypatch.setattr("app.youtube.service._credentials_for", lambda _c: Gone())
+    trends._TRENDS_CACHE.clear()
+    res = client.get("/api/trends?mode=trending")
+    assert res.status_code == 403 and "Reconnect YouTube" in res.json()["detail"] and "invalid_grant" not in res.json()["detail"]

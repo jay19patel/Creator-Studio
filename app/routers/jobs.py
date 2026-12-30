@@ -22,8 +22,6 @@ _ACTIVE = ("running", "paused")
 
 # task_name -> (function, runs in the heavy render pool, what related_id points at)
 _RESTART = {
-    "cut_shorts_from_youtube": (tasks.task_cut_shorts_from_youtube, True, "asset"),
-    "regenerate_video": (tasks.task_regenerate_video, True, "asset"),
     "render_script_video": (tasks.task_render_script_video, True, "asset"),
     "extract_script_from_video": (tasks.task_extract_script_from_video, False, "asset"),
     "generate_pdf_report": (tasks.task_generate_pdf_report, False, "asset"),

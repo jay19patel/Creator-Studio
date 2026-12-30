@@ -1,7 +1,6 @@
 """Ordered provider fallback: try provider 1, on failure provider 2, and log which one ran.
 
-Used for every AI call (text in app/llm.py, narration in app/studio_engine/narrator.py,
-images in app/studio_engine/images.py) so each degrades to a free local option.
+Used for every AI call (text in app/llm.py, narration in app/studio_engine/narrator.py) so each degrades to a free local option.
 """
 
 from __future__ import annotations

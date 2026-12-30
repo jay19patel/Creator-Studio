@@ -214,6 +214,76 @@ def cues(texts: list[str], words: list[list[Any]], t0: float, t1: float) -> list
     return out
 
 
+_STEP_RE = re.compile(r"\b(?:step|kadam)\s+(?:no\.?\s*|number\s+)?(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|ek|do|teen|char|paanch)\b", re.I)
+_STEP_WORDS = {w: n for n, ws in enumerate((("one", "ek"), ("two", "do"), ("three", "teen"), ("four", "char"), ("five", "paanch"),
+                                            ("six",), ("seven",), ("eight",), ("nine",), ("ten",)), start=1) for w in ws}
+# Never the big word of a caption: small words of English and Hinglish.
+_SMALL_WORDS = frozenset(
+    "a an the to of in on for and or by with at from your you this that is are was be it its as if so then than but not we our they can will just have has "
+    "ki ka ke ko se me mein ne hai hain ho hota hoti hote aur toh to par ek yeh ye woh wo jo kya kyun kyunki kaise bhi hi na nahi naam "
+    "ab aap aapka aapke aapki mera meri mere main hum isse usse iska iske uska uske raha rahi rahe karta karti karte kar karo kiya gaya gayi "
+    "gaye tha thi the liye wala wali wale jaise phir sirf bahut step".split())
+
+
+def spoken_step(text: str) -> int | None:
+    """The step number a line says out loud ("Step two, ..."), else None: numbers are never made up."""
+    m = _STEP_RE.search(text or "")
+    if not m:
+        return None
+    return int(m[1]) if m[1].isdigit() else _STEP_WORDS[m[1].lower()]
+
+
+def _phrases(words: list[list[Any]]) -> list[list[list[Any]]]:
+    """The words said in one breath: cut at punctuation, at a pause, or after 7 words. No one-word leftovers."""
+    out: list[list[list[Any]]] = []
+    for k, w in enumerate(words):
+        prev = words[k - 1] if k else None
+        cur = out[-1] if out else None
+        ended = prev is not None and str(prev[0]).rstrip("\"'”’)").endswith((".", "!", "?", "।", ",", ";", ":"))
+        paused = prev is not None and float(w[1]) - float(prev[2]) > 0.6
+        if cur is None or len(cur) >= 7 or (len(cur) >= 3 and (ended or paused)):
+            out.append([w])
+        else:
+            cur.append(w)
+    if len(out) > 1 and len(out[-1]) == 1:
+        last = out.pop()
+        out[-1] += last
+    return out
+
+
+def caption_stack(words: list[list[Any]], end: float) -> list[dict[str, Any]]:
+    """The neon captions: [{"start", "end", "lines": [{"text", "style", "at"}]}], one entry per phrase, each line
+    appearing at `at` when it is spoken. A small "lead" line, the phrase's key word big as "caps" or, when it
+    closes the phrase, every other time "serif", then a "tail" line. Used by runtime.js and the facecam edit."""
+    phrases = _phrases([w for w in words if len(w) >= 3 and _norm_word(str(w[0]))])
+    out = []
+    for n, group in enumerate(phrases):
+        texts = [str(w[0]).strip("\"'“”‘’").rstrip(",.;:।") for w in group]
+        norms = [_norm_word(t) for t in texts]
+
+        def score(k: int) -> float:
+            if norms[k] in _SMALL_WORDS and not any(ch.isdigit() for ch in norms[k]):
+                return -1
+            named = texts[k][:1].isupper() and (k > 0 or n > 0)
+            return min(len(norms[k]), 12) + 8 * any(ch.isdigit() for ch in norms[k]) + 5 * named + 0.1 * k
+
+        a = max(range(len(group)), key=score)
+        b = a + 1
+        joins = b < len(group) and norms[b] not in _SMALL_WORDS and len(texts[a]) + len(texts[b]) <= 15
+        if joins and (norms[a].isdigit() or (texts[a][:1].isupper() and texts[b][:1].isupper())):
+            b += 1  # "90 percent", "Claude Desktop"
+        elif a and texts[a][:1].isupper() and texts[a - 1][:1].isupper() and norms[a - 1] not in _SMALL_WORDS and len(texts[a - 1]) + len(texts[a]) <= 15:
+            a -= 1
+        serif = b == len(group) and n % 2 == 1
+        if serif and a and len(texts[a - 1]) + len(texts[a]) <= 18 and a > 1:
+            a -= 1
+        lines = [{"text": " ".join(texts[i:j]), "style": style, "at": round(float(group[i][1]), 3)}
+                 for i, j, style in ((0, a, "lead"), (a, b, "serif" if serif else "caps"), (b, len(group), "tail")) if j > i]
+        until = float(phrases[n + 1][0][1]) if n + 1 < len(phrases) else end
+        out.append({"start": lines[0]["at"], "end": round(until, 3), "lines": lines})
+    return out
+
+
 def video_scenes(
     beats: list[dict[str, Any]],
     visuals: list[dict[str, Any] | None],
@@ -234,13 +304,15 @@ def video_scenes(
                 "visual": visual,
                 "cues": cues(item_texts(visual), words, start + 0.35, end),
                 "say": [[str(w[0]), round(float(w[1]), 3), round(float(w[2]), 3)] for w in words if len(w) >= 3],  # fx glow types it
+                "stack": caption_stack(words, end),  # fx marker and iso
+                "step": spoken_step(" ".join(str(w[0]) for w in words)),
             }
         )
     return scenes
 
 
 _LOOK_FONTS = {"sans": "var(--sans)", "serif": "var(--serif)", "mono": "var(--mono)", "display": "var(--display)"}
-FX = ("tempo", "glow")  # runtime.js animation layers a look can add (director.LOOKS "fx")
+FX = ("tempo", "glow", "marker", "iso")  # runtime.js animation layers a look can add (director.LOOKS "fx")
 
 
 def look_css(look: dict[str, Any] | None) -> str:

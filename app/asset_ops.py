@@ -78,10 +78,8 @@ def rerun_asset(db: Session, asset: ContentAsset) -> str:
         raise AssetBusy(reason)
     if asset.kind == "pdf":
         task, heavy = tasks.task_generate_pdf_report, False
-    elif asset.source_type == "youtube_url_clip":
-        task, heavy = tasks.task_cut_shorts_from_youtube, True
-    elif asset.source_type == "youtube_url_regenerate":
-        task, heavy = tasks.task_regenerate_video, True
+    elif asset.source_type.startswith("youtube_url"):  # cut from a link by an older version
+        raise AssetBusy("Making videos from a link was removed. The finished file is still yours to use.")
     elif asset.source_type == "facecam_recording":
         if raw_recording(asset.id, asset.output_path) is None:
             raise AssetBusy("There is no recording to start from. Record it in Facecam first.")

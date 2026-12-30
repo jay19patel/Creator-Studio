@@ -166,9 +166,7 @@ def render_short_video(
     gsap_path = _resolve_gsap_path(hf_root)
 
     span(2, 10, "Planning scenes")
-    topic, beats = beat_builder.build_short_beats(
-        asset.title or "Creator Short", script_text, style=asset.style or "explainer", per_line=bool(scene_media)
-    )
+    topic, beats = beat_builder.build_short_beats(asset.title or "Creator Short", script_text, style=asset.style or "explainer")
     beats = [beat for beat in beats if (beat.get("say") or "").strip()]
     if not beats:
         raise StudioRenderError("Could not build any spoken beats from the script.")
@@ -238,7 +236,7 @@ def render_short_video(
         span(90, 99, "Mixing voice, music & sound")
         leveled_music = audio_mux.level_music_track(music_path, work / "music.wav", ffmpeg_bin) if music_path else None
         transition = sfx_path or audio_mux.ensure_whoosh_sfx(settings.data_path / "studio_sounds", ffmpeg_bin)
-        sfx_cues = [(transition, float(scene["start"])) for scene in scenes[1:]]
+        sfx_cues = [(transition, t) for t in audio_mux.sparse_cues([float(scene["start"]) for scene in scenes[1:]])]
 
         tmp_final = out_dir / ".video.tmp.mp4"
         mux_args = audio_mux.build_mux_args(

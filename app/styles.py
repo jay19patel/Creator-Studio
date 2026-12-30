@@ -10,10 +10,20 @@ SCRIPT_VIDEO_STYLES = {
     "news_breakdown": "Headline + key facts overlay, fast-cut, source citation on screen",
 }
 
+LANGUAGES = {
+    "hinglish": "Hinglish: simple everyday Hindi written in English letters",
+    "hi": "Hindi in Devanagari script",
+    "gu": "Gujarati in Gujarati script",
+    "en": "simple English",
+}
+
 # Every script the app writes is a lesson: viewers should be able to do it themselves afterwards.
 TEACHING_VOICE = (
     "Write it as a friendly tutorial, not a demo or a showcase: teach the viewer step by step so they can do it "
     "themselves after watching. Talk to one viewer as 'you' (aap) in a warm, happy, personal voice, like a teacher "
     "who enjoys the topic and is smiling. One idea per sentence, simple everyday words, say why each step matters, "
-    "and end with a one-line recap of what they learned. No hype words and no 'watch this demo'."
+    "and end with a one-line recap of what they learned. No hype words and no 'watch this demo'. "
+    "Keep every sentence under 14 words so it is easy to say in one breath. In Hindi or Hinglish write the way friends "
+    "really talk: simple spoken Hindi with the usual English tech words, correct gender and verb endings, never bookish "
+    "or word-for-word translated Hindi, and spell a word the same way every time (hai, mein, nahi, yeh)."
 )

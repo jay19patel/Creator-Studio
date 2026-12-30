@@ -320,12 +320,16 @@ def test_library_retry_picks_the_task_for_the_item(env, monkeypatch):
     queued = []
     monkeypatch.setattr(worker, "enqueue", lambda fn, aid, heavy=False: queued.append((fn.__name__, heavy)))
     clip = _asset(env, "clip", source_url="https://youtube.com/watch?v=x")
-    clip.source_type, clip.status, clip.error = "youtube_url_clip", "failed", "x"
+    clip.source_type, clip.status, clip.error = "video_to_script", "failed", "x"
     env.db.commit()
-    assert client.post(f"/api/library/{clip.id}/retry").json()["task"] == "task_cut_shorts_from_youtube"
-    assert queued == [("task_cut_shorts_from_youtube", True)]
+    assert client.post(f"/api/library/{clip.id}/retry").json()["task"] == "task_extract_script_from_video"
+    assert queued == [("task_extract_script_from_video", False)]
     env.db.refresh(clip)
     assert clip.status == "queued" and clip.error == ""
+    old = _asset(env, "old", script_text="said in the video")
+    old.source_type = "youtube_url_clip"  # the script it carries must not turn it into an AI video over its file
+    env.db.commit()
+    assert client.post(f"/api/library/{old.id}/retry").status_code == 409
     empty = _asset(env, "empty")
     assert client.post(f"/api/library/{empty.id}/retry").status_code == 409  # no script, nothing to run
     facecam = _asset(env, "cam")

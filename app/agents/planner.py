@@ -24,16 +24,11 @@ from app.job_control import checkpoint, report
 from app.llm import complete, extract_json
 from app.models import ContentAsset, ContentPlan, PipelineRun, PipelineStage, PlanItem
 from app.studio_engine import director
+from app.styles import LANGUAGES
 from app.tasks import _ActiveTaskRegistry
 
 logger = logging.getLogger(__name__)
 
-LANGUAGES = {
-    "hinglish": "Hinglish: simple everyday Hindi written in English letters",
-    "hi": "Hindi in Devanagari script",
-    "gu": "Gujarati in Gujarati script",
-    "en": "simple English",
-}
 MAX_VIDEOS = 62
 _MIN_NOTICE = dt.timedelta(minutes=5)  # an upload needs a little time before YouTube can publish it
 _writing = _ActiveTaskRegistry()

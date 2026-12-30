@@ -61,15 +61,14 @@ def test_ai_answers_are_checked(monkeypatch):
     assert (found["style"], found["recommended"], found["reason"], found["tone"]) == ("trading_breakdown", "ai_video", "Because", "Calm")
 
 
-def test_looks_fit_the_style_and_do_not_repeat(env, make):
-    looks = []
-    for i in range(6):
-        asset = make(f"T-look {i}")
+def test_tutorials_get_the_3d_look_and_everything_else_the_neon_marker(env, make):
+    for style in director.SCRIPT_VIDEO_STYLES:
+        asset = make(f"T-look {style}", style=style)
         director.prepare(env.db, asset)
-        looks.append(director.info(asset)["look"])
-    fits = [k for k, v in director.LOOKS.items() if "trading_breakdown" in v["styles"]]
-    assert set(looks) <= set(fits)
-    assert all(a != b for a, b in zip(looks, looks[1:])) and set(looks[:len(fits)]) == set(fits)
+        look = director.info(asset)["look"]
+        assert look == ("iso_tutorial" if style == "tutorial" else "neon_marker") and style in director.LOOKS[look]["styles"]
+    undirected = make("T-look none")
+    assert director.look_for(env.db, undirected)["fx"] == "marker"
 
 
 def test_every_style_has_several_looks_and_each_look_renders_css():
@@ -87,7 +86,7 @@ def test_a_look_fx_reaches_the_page_and_scenes_carry_the_spoken_words(tmp_path):
         html = (explainer.write_project(spec, tmp_path / key, gsap, look=look) / "index.html").read_text(encoding="utf-8")
         fx = look.get("fx", "")
         assert ('class="t-dark f-short fx-' in html) == bool(fx) and (f'"fx": "{fx}"' in html) == bool(fx), key
-    assert {v.get("fx") for v in director.LOOKS.values()} >= {"tempo", "glow"}
+    assert {v.get("fx") for v in director.LOOKS.values()} == {None, *explainer.FX}
     scene = explainer.video_scenes([{"title": "T"}], [None], [(0.0, 2.0, [["Hello", 0.1, 0.4], ["bad"]])], "t")[0]
     assert scene["say"] == [["Hello", 0.1, 0.4]]
 
@@ -201,7 +200,7 @@ def test_ai_graphics_change_but_spoken_words_do_not(monkeypatch):
     monkeypatch.setattr(beat_builder, "get_settings", lambda: SimpleNamespace(llm_model="ollama/x"))
     reply = {"beats": [{"say": "CHANGED", "title": "New *title*", "visual": {"type": t, "lines": ["a", "b"]}, "mood": "sky"} for t in ("words", "flow")]}
     monkeypatch.setattr(beat_builder, "complete", lambda *_a, **_k: json.dumps(reply))
-    _topic, beats = beat_builder.build_short_beats("Demo", "First line here. Second line here.", per_line=True)
+    _topic, beats = beat_builder.build_short_beats("Demo", "First line here. Second line here.")
     assert [b["say"] for b in beats] == ["First line here.", "Second line here."]
     assert [b["visual"]["type"] for b in beats] == ["words", "flow"]
 
@@ -210,6 +209,18 @@ def test_visual_lines_sent_as_objects_are_not_printed_as_code():
     beats = beat_builder._sanitize_beats([{"say": "Stop losing money.", "visual": {"type": "messages", "lines": [
         {"title": "ALERT", "sub": "STOP LOSING REAL MONEY TODAY", "badge": "WARNING"}]}}])
     assert beats[0]["visual"]["lines"] == ["ALERT | STOP LOSING REAL MONEY TODAY | WARNING"]
+    starred = beat_builder._sanitize_beats([{"say": "x", "visual": {"type": "menu", "lines": ["*Status*: fast", "* Row two"]}}])
+    assert starred[0]["visual"]["lines"] == ["Status: fast", "* Row two"]
+
+
+def test_a_big_number_that_is_never_spoken_is_dropped(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(beat_builder, "get_settings", lambda: SimpleNamespace(llm_model="ollama/x"))
+    reply = {"beats": [{"title": "t", "visual": {"type": "number", "lines": [n, "label"]}} for n in ("1!", "90%")]}
+    monkeypatch.setattr(beat_builder, "complete", lambda *_a, **_k: json.dumps(reply))
+    _topic, beats = beat_builder.build_short_beats("Demo", "Crops can be saved early. AI is 90 percent sure.")
+    assert beats[0]["visual"]["type"] != "number" and beats[1]["visual"]["lines"][0] == "90%"
 
 
 def test_script_form_saves_a_draft_for_the_director(env):
@@ -225,3 +236,19 @@ def test_without_ai_two_videos_do_not_share_a_layout():
     layouts = {tuple(b["visual"]["type"] for b in beat_builder._build_beats_heuristic(t, ". ".join(lines) + ".", "explainer")) for t in ("Alpha", "Bravo", "Charlie", "Delta")}
     assert len(layouts) >= 2
     assert all(len(set(layout)) >= 3 for layout in layouts)
+
+
+def test_facecam_topic_waits_for_the_recording_only(env, monkeypatch):
+    monkeypatch.setattr(pipeline, "enqueue", lambda *_a, **_k: None)
+    monkeypatch.setattr("app.studio_engine.director.complete", lambda *_a, **_k: "")
+    monkeypatch.setattr("app.studio_engine.scene_plan.complete", lambda *_a, **_k: "")
+    body = {"script_text": "Risk one percent. Then stop.", "title": "T-own", "create_as": "director"}
+    asset_id = client.post("/api/scripts", json=body).json()["asset"]["id"]
+    run = pipeline.start_run(env.db, env.user.id, asset_id=asset_id, fmt="facecam")
+    for _ in range(3):
+        pipeline.advance_run(run.id)
+    env.db.expire_all()
+    assert (run.stage, run.status) == (PipelineStage.production, "blocked") and "Record" in json.loads(run.checkpoint)["hold"]
+    assert env.db.get(ContentAsset, asset_id).source_type == "facecam_recording"
+    res = client.post("/api/scripts", json={**body, "title": "T-ai", "format": "ai_video"}).json()
+    assert res["next_view"] == "pipeline"

@@ -19,7 +19,7 @@ class AudioMixConfig:
     lufs: float = -14.0
     true_peak: float = -1.5
     music_db: float = -10.0
-    sfx_db: float = -11.0
+    sfx_db: float = -18.0  # felt more than heard, always under the voice
     duck: bool = True
 
 
@@ -54,6 +54,19 @@ def ensure_whoosh_sfx(cache_dir: Path, ffmpeg_bin: str) -> Path:
     )
     tmp_path.replace(out_path)
     return out_path
+
+
+SFX_GAP_S = 9.0
+
+
+def sparse_cues(times: list[float]) -> list[float]:
+    """The few cuts that get a sound: none in the opening line, then at most one every SFX_GAP_S seconds. A whoosh on
+    every cut is noise over the voice."""
+    out: list[float] = []
+    for t in sorted(times):
+        if t >= 2.0 and (not out or t - out[-1] >= SFX_GAP_S):
+            out.append(t)
+    return out
 
 
 def level_music_track(music_src: Path, out_wav: Path, ffmpeg_bin: str) -> Path:

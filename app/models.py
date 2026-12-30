@@ -64,8 +64,8 @@ class ContentAsset(Base):
     # short | long | pdf
 
     source_type: Mapped[str] = mapped_column(String(32))
-    # youtube_url_clip | youtube_url_regenerate | script | video_to_script |
-    # news_short | facecam_recording
+    # script | video_to_script | news_short | facecam_recording
+    # (youtube_url_clip | youtube_url_regenerate: made by older versions, only kept to watch and upload)
 
     source_url: Mapped[str] = mapped_column(String(1000), default="")
     script_text: Mapped[str] = mapped_column(Text, default="")

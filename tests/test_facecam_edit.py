@@ -4,7 +4,7 @@ import subprocess
 
 from app.studio_engine import facecam_edit as fe
 from app.studio_engine import facecam_fx as fx
-from app.studio_engine import matte
+from app.studio_engine import facecam_neon, matte
 from app.studio_engine.renderer import probe_duration_seconds
 
 
@@ -178,3 +178,21 @@ def test_compose_puts_the_tall_word_behind_the_cut_out_creator(tmp_path):
         assert green(_pixel(out, t, 540, 1700))  # the creator stays on top, in colour
     corner = _pixel(out, 1.0, 20, 1880)
     assert abs(corner[0] - corner[2]) < 40 and corner[2] < 150  # behind the tall word the room is grey and dimmed
+
+
+def test_neon_split_keeps_the_creator_in_front_of_the_visual(tmp_path):
+    take, mask, vis, out = (tmp_path / f"{n}.mp4" for n in ("take", "matte", "vis", "out"))
+    box = "drawbox=x=270:y=60:w=100:h=420:color=white:t=fill"
+    for path, src, extra in ((take, "blue:s=640x480", ["-vf", box.replace("white", "green")]), (mask, "black:s=640x480", ["-vf", box]),
+                             (vis, "red:s=1080x1920", [])):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={src}:d=6:r=30", *extra, "-c:v", "libx264",
+                        "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(path)], check=True)
+    beats = [{"start": s, "end": s + 2.0, "words": _w("Python seekho aaj", s), "text": ""} for s in (0.0, 2.0, 4.0)]
+    heads = fe.beat_heads(beats, [(0.5, 0.125, 0.16)] * 180, 640, 480)
+    facecam_neon.compose(take, out, tmp_path, beats=beats, layouts=["split", "card", "face"], visuals=vis, matte=mask, heads=heads)
+    assert abs(probe_duration_seconds(out) - 6.0) < 0.2
+    red = lambda px: px[0] > 150 and px[1] < 80  # noqa: E731
+    green = lambda px: px[1] > 60 and px[1] > px[0] + 30 and px[1] > px[2] + 30  # noqa: E731
+    assert red(_pixel(out, 1.5, 60, 300)) and green(_pixel(out, 1.5, 540, 760))  # visual above, the head over its lower edge
+    assert red(_pixel(out, 3.0, 60, 1700))  # card
+    assert max(_pixel(out, 5.0, 60, 60)) < 40 and green(_pixel(out, 5.0, 540, 900))  # face: dark top for the caption

@@ -1,7 +1,7 @@
 """The Director: reads a script and decides how to shoot it.
 
-It suggests AI video or facecam (the user always chooses), picks a style and a look that fits the content and
-was not used in the last videos, selects default files from the Asset library, and for facecam writes a short
+It suggests AI video or facecam (the user always chooses), picks a style and the look that fits
+it, selects default files from the Asset library, and for facecam writes a short
 acting cue for every line. Everything is kept in ContentAsset.scene_media under "director" and scene["cue"],
 beside the scene plan, so one saved plan drives the whole video.
 """
@@ -24,7 +24,6 @@ from app.styles import SCRIPT_VIDEO_STYLES
 logger = logging.getLogger(__name__)
 
 FORMATS = {"ai_video": "script", "facecam": "facecam_recording"}  # the user's choice -> ContentAsset.source_type
-_RECENT = 4  # a look is not repeated within this many videos
 
 # Colours, headline font and scene motion of an AI video. `styles` = the content it suits; every style has several.
 LOOKS: dict[str, dict[str, Any]] = {
@@ -37,9 +36,12 @@ LOOKS: dict[str, dict[str, Any]] = {
     "trading_gold": {"label": "Trading gold", "theme": "dark", "accent": "#f2b632", "bg": ["#110d05", "#231a08"], "deep": "#4a3408", "font": "sans", "motion": "slide", "styles": ("trading_breakdown", "news_breakdown")},
     "night_blue": {"label": "Night blue", "theme": "dark", "accent": "#5b9bff", "bg": ["#070a14", "#0e1730"], "deep": "#17306e", "font": "sans", "motion": "blur", "styles": ("trading_breakdown", "sci_fi", "tutorial")},
     "neon_violet": {"label": "Neon violet", "theme": "dark", "accent": "#b98aff", "bg": ["#0d0716", "#1c0f33"], "deep": "#3d1c78", "font": "mono", "motion": "zoom", "styles": ("sci_fi", "trading_breakdown")},
-    # fx = an extra animation layer in runtime.js: tempo = flash cuts, star, arc kicker, bouncing letters; glow = typed narration, dust, HUD
+    # fx = an extra animation layer in runtime.js: tempo = flash cuts, star, arc kicker, bouncing letters; glow = typed narration, dust, HUD;
+    # marker = textured rooms, neon captions, highlighted notes, turning icon; iso = neon 3D diagrams. `hot` = the caption colour.
     "tempo_red": {"label": "Tempo red", "theme": "dark", "accent": "#ff2b3a", "bg": ["#0d0304", "#1c0507"], "deep": "#4a0610", "font": "display", "motion": "zoom", "fx": "tempo", "styles": ("listicle", "news_breakdown", "explainer")},
     "glow_green": {"label": "Glow green", "theme": "dark", "accent": "#33f08a", "bg": ["#010302", "#03120a"], "deep": "#063a20", "font": "sans", "motion": "blur", "fx": "glow", "styles": ("tutorial", "explainer", "sci_fi")},
+    "neon_marker": {"label": "Neon marker", "theme": "dark", "accent": "#e4ff2e", "bg": ["#15171a", "#0a0b0c"], "deep": "#1d2526", "font": "sans", "motion": "punch", "fx": "marker", "styles": tuple(s for s in SCRIPT_VIDEO_STYLES if s != "tutorial")},
+    "iso_tutorial": {"label": "3D tutorial", "theme": "dark", "accent": "#2f9bff", "hot": "#ffd23f", "bg": ["#071a33", "#04050f"], "deep": "#0b2a55", "font": "sans", "motion": "punch", "fx": "iso", "styles": ("tutorial",)},
 }
 
 _STYLE_WORDS = (  # first match wins
@@ -110,17 +112,10 @@ def analyse(title: str, script: str) -> dict[str, str]:
     }
 
 
-def pick_look(db: Session, asset: ContentAsset, style: str) -> str:
-    """A look that suits the style and was used longest ago, so videos in a row do not look the same."""
-    rows = (
-        db.query(ContentAsset)
-        .filter(ContentAsset.owner_id == asset.owner_id, ContentAsset.id != asset.id, ContentAsset.scene_media.like('%"look"%'))
-        .order_by(ContentAsset.id.desc()).limit(_RECENT).all()
-    )
-    recent = [info(a).get("look") for a in rows]  # newest first
-    fits = [k for k, look in LOOKS.items() if style in look["styles"]] or list(LOOKS)
-    fresh = [k for k in fits if k not in recent]
-    return fresh[asset.id % len(fresh)] if fresh else max(fits, key=recent.index)
+def pick_look(style: str) -> str:
+    """The default look: tutorials get the 3D diagrams, everything else the neon marker. The other looks are the
+    user's to choose; videos in a row still differ, because the rooms and graphics follow the script."""
+    return "iso_tutorial" if style == "tutorial" else "neon_marker"
 
 
 # ------------------------------------------------------------------ acting cues for facecam
@@ -186,7 +181,7 @@ def prepare(db: Session, asset: ContentAsset) -> None:
     asset.style = asset.style or found["style"]
     plan.setdefault("scenes", [])
     plan["director"] = {**old, "recommended": found["recommended"], "reason": found["reason"], "tone": found["tone"],
-                        "look": old.get("look") or pick_look(db, asset, asset.style)}
+                        "look": old.get("look") or pick_look(asset.style)}
     _save(db, asset, plan)
     if fmt:
         choose(db, asset, fmt)
@@ -221,7 +216,7 @@ def update(db: Session, asset: ContentAsset, *, look: str | None = None, style: 
     """Change a default. `music_id` 0 means no music."""
     plan = _plan(asset)
     if not plan.get("director"):
-        raise ValueError("Open the Director for this script first.")
+        raise ValueError("Open Edit look and music for this script first.")
     if look is not None:
         if look not in LOOKS:
             raise ValueError("Unknown look.")
@@ -241,10 +236,10 @@ def update(db: Session, asset: ContentAsset, *, look: str | None = None, style: 
 # ------------------------------------------------------------------ read by the renders
 
 def look_for(db: Session, asset: ContentAsset) -> dict[str, Any]:
-    """The look to render with. Videos made without the Director get one too, and it is saved for the next pick."""
+    """The look to render with. Videos made without the Director get one too, and it is saved."""
     key = info(asset).get("look")
     if key not in LOOKS:
-        key = pick_look(db, asset, asset.style or "explainer")
+        key = pick_look(asset.style)
         plan = _plan(asset)
         plan.setdefault("scenes", [])
         plan["director"] = {**(plan.get("director") or {}), "look": key}

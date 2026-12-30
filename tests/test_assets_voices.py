@@ -330,7 +330,7 @@ def test_per_line_beats_keep_one_beat_per_sentence_when_the_llm_fails(monkeypatc
     monkeypatch.setattr(beat_builder, "get_settings", lambda: SimpleNamespace(llm_model="ollama/x"))
     monkeypatch.setattr(beat_builder, "complete", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("model offline")))
     script = "Line one is here. Line two is here. Line three is here. Line four is here. Line five is here. Line six. Line seven. Line eight."
-    _topic, beats = beat_builder.build_short_beats("Demo", script, per_line=True)
+    _topic, beats = beat_builder.build_short_beats("Demo", script)
     assert [b["say"] for b in beats][1:3] == ["Line two is here.", "Line three is here."] and len(beats) == 8
 
 
@@ -342,3 +342,13 @@ def test_devanagari_rewrite_that_changes_a_number_is_rejected(monkeypatch):
     assert chatterbox.to_devanagari(line) == line  # the voice reads the roman line, numbers intact
     monkeypatch.setattr(chatterbox, "complete", lambda *_a, **_k: '{"text": "आरएस ५०,००० का 1% होता है आरएस 500।"}')
     assert chatterbox.to_devanagari(line) == "आरएस ५०,००० का 1% होता है आरएस 500।"
+
+
+def test_devanagari_checks_every_word_by_sound(monkeypatch):
+    from app.studio_engine import chatterbox
+
+    replies = iter(['{"text": "येह पत्ती कितना शोर है, कहाणी"}', '{"patte": "पत्ते"}'])
+    monkeypatch.setattr(chatterbox, "complete", lambda *_a, **_k: next(replies))
+    assert chatterbox.to_devanagari("Yeh patte kitna sure hai, kahani") == "यह पत्ते कितना श्योर है, कहानी"
+    monkeypatch.setattr(chatterbox, "complete", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("offline")))
+    assert chatterbox.to_devanagari("Yeh app kaise kaam karti hai.") == "यह ऐप कैसे काम करती है।"  # no model needed

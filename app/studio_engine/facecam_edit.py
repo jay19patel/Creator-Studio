@@ -11,6 +11,7 @@ When the creator can be cut out of the frame (matte.py), face beats are dressed 
 puts the beat's keyword tall behind the creator on a black-and-white background, and face shots alternate a
 turning star with the keyword arched behind the head, and face shards with the caption curved over the head.
 Cuts to the camera flash for one frame and the camera shots get a soft glow.
+The neon looks (fx marker and iso) keep these beats but are dressed and composed by facecam_neon instead.
 Without HyperFrames every beat is a face shot; without the matte every word stays in front.
 """
 
@@ -24,7 +25,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.models import ContentAsset
-from app.studio_engine import audio_mux, beat_builder, explainer, renderer
+from app.studio_engine import audio_mux, beat_builder, explainer, facecam_neon, renderer
 from app.studio_engine import facecam_fx as fx
 from app.studio_engine.media_tools import FRAME_H, FRAME_W, _run, ffmpeg_bin
 
@@ -101,16 +102,16 @@ def align_to_script(words: list[list[Any]], script: str) -> list[list[Any]]:
     return out
 
 
-def _halve(group: list[list[Any]]) -> list[list[list[Any]]]:
-    if group[-1][2] - group[0][1] <= _MAX_BEAT_S or len(group) < 8:
+def _halve(group: list[list[Any]], max_s: float = _MAX_BEAT_S) -> list[list[list[Any]]]:
+    if group[-1][2] - group[0][1] <= max_s or len(group) < 8:
         return [group]
     mid = len(group) // 2
     commas = [k for k in range(3, len(group) - 2) if str(group[k - 1][0]).endswith((",", ";", ":"))]
     k = min(commas, key=lambda c: abs(c - mid)) if commas else mid
-    return _halve(group[:k]) + _halve(group[k:])
+    return _halve(group[:k], max_s) + _halve(group[k:], max_s)
 
 
-def split_beats(words: list[list[Any]], duration: float) -> list[dict[str, Any]]:
+def split_beats(words: list[list[Any]], duration: float, max_s: float = _MAX_BEAT_S) -> list[dict[str, Any]]:
     """Beats that tile the whole video: one per sentence, long sentences halved so the picture keeps moving."""
     groups, cur = [], []
     for w in words:
@@ -120,7 +121,7 @@ def split_beats(words: list[list[Any]], duration: float) -> list[dict[str, Any]]
             cur = []
     if cur:
         groups.append(cur)
-    groups = [g for grp in groups for g in _halve(grp)]
+    groups = [g for grp in groups for g in _halve(grp, max_s)]
     if not groups:
         return [{"start": 0.0, "end": round(duration, 3), "words": [], "text": ""}]
     starts = [0.0]
@@ -131,7 +132,8 @@ def split_beats(words: list[list[Any]], duration: float) -> list[dict[str, Any]]
             for a, b, g in zip(starts, ends, groups)]
 
 
-def plan_layouts(beats: list[dict[str, Any]], *, visuals: bool = True, overlays: list[dict[str, Any]] = ()) -> list[str]:
+def plan_layouts(beats: list[dict[str, Any]], *, visuals: bool = True, overlays: list[dict[str, Any]] = (),
+                 cycle: tuple[str, ...] = _CYCLE) -> list[str]:
     """Hook on a split, CTA on the face, the middle cycling face / split / card; cards stay short and never
     back to back. A beat with a library file attached is a split (the file sits on top)."""
     kinds = []
@@ -143,7 +145,7 @@ def plan_layouts(beats: list[dict[str, Any]], *, visuals: bool = True, overlays:
         elif i == len(beats) - 1:
             kind = "face"
         else:
-            kind = _CYCLE[(i - 1) % len(_CYCLE)]
+            kind = cycle[(i - 1) % len(cycle)]
             if kind == "card" and (b["end"] - b["start"] > _MAX_CARD_S or (kinds and kinds[-1] == "card")):
                 kind = "split"
         kinds.append(kind)
@@ -154,7 +156,7 @@ def plan_layouts(beats: list[dict[str, Any]], *, visuals: bool = True, overlays:
 
 
 def transitions(beats: list[dict[str, Any]], layouts: list[str]) -> list[float]:
-    """When the picture changes layout: a whoosh goes there."""
+    """When the picture changes layout: a whoosh may go there."""
     return [b["start"] for i, b in enumerate(beats) if i and layouts[i] != layouts[i - 1]]
 
 
@@ -213,7 +215,7 @@ def render_visuals(asset: ContentAsset, beats: list[dict[str, Any]], layouts: li
         planned = beat_builder.beats_for_lines(title, [b["text"] for b in beats], style=asset.style or "explainer")
         visuals = [explainer.parse_visual(p["visual"]["type"], p["visual"]["lines"]) for p in planned]
         scenes = explainer.video_scenes(planned, visuals, [(b["start"], b["end"], b["words"]) for b in beats], topic)
-        keep = [dict(s, layout=k) if k == "card" or (s["visual"] or {}).get("type") in _SPLIT_VISUALS
+        keep = [dict(s, layout=k) if k == "card" or look.get("fx") in facecam_neon.FX or (s["visual"] or {}).get("type") in _SPLIT_VISUALS
                 else dict(s, layout=k, visual=None, cues=[])  # the headline alone, big
                 for s, k in zip(scenes, layouts) if k in ("split", "card")]
         project = explainer.write_project(
@@ -480,14 +482,14 @@ def compose(take: Path, out: Path, work: Path, *, beats: list[dict[str, Any]], l
 
 def mix_audio(video: Path, out: Path, work: Path, *, duration: float, changes: list[float],
               music: Path | None = None, sfx: Path | None = None) -> None:
-    """The take's voice cleaned up, music ducked under it, a whoosh on every layout change, loudness at -14 LUFS."""
+    """The take's voice cleaned up, music ducked under it, a quiet whoosh on a few layout changes, loudness at -14 LUFS."""
     ffmpeg = ffmpeg_bin()
     voice = work / "voice.wav"
     _run([ffmpeg, "-v", "error", "-y", "-i", str(video), "-vn", "-af", _VOICE, "-ar", "48000", str(voice)], timeout=600)
     leveled = audio_mux.level_music_track(music, work / "music.wav", ffmpeg) if music else None
     tmp = out.with_name(".video.tmp.mp4")
     args = audio_mux.build_mux_args(video, voice, tmp, duration, audio_mux.AudioMixConfig(), music=leveled,
-                                    sfx_cues=[(sfx, t) for t in changes] if sfx else None)
+                                    sfx_cues=[(sfx, t) for t in audio_mux.sparse_cues(changes)] if sfx else None)
     try:
         _run([ffmpeg, "-v", "error", "-y", *args], timeout=900)
     except BaseException:

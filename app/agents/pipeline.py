@@ -4,7 +4,7 @@ Each stage handler writes its output into `PipelineRun.checkpoint` and the run r
 next stage in the same commit, so a crash or restart resumes at the unfinished stage
 (`resume_interrupted_runs`). Handlers either finish (return None) or `Hold` the run:
   waiting            a timer (`next_run_at`) — Learn's +24h / +7d checks
-  awaiting_choice    the script is ready and the user picks AI video or facecam (the Director page)
+  awaiting_choice    only on runs from older versions, which stopped here to ask AI video or facecam
   awaiting_approval  Review is clear and needs a human click (`approve_run`)
   blocked            needs the human to fix something, then retry
 Stages run through the same worker pools and `track_job` log as every other task.
@@ -34,15 +34,13 @@ from app.llm import complete_with_provider, extract_json
 from app import job_control
 from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, PlanItem, YouTubeChannel, YouTubeVideo
 from app.studio_engine import director
-from app.styles import TEACHING_VOICE
+from app.styles import LANGUAGES, TEACHING_VOICE
 from app.tasks import (
     _ActiveTaskRegistry,
     task_check_copyright,
-    task_cut_shorts_from_youtube,
     task_extract_script_from_video,
     task_generate_pdf_report,
     task_process_facecam_recording,
-    task_regenerate_video,
     task_render_script_video,
     task_sync_youtube_channel,
 )
@@ -152,6 +150,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
             "Write the spoken script for a 9:16 YouTube Short of 110-150 words. The first sentence is a hook. Plain "
             f"sentences only — no markdown, headings, emoji, stage directions or hashtags.\n{TEACHING_VOICE}\n"
             f"{_plan_text(ck)}"
+            f"{f'Write the script in {LANGUAGES[lang]}.' if (lang := ck.get('language')) else ''}\n"
             f"Topic: {brief['topic']}\nAngle: {brief['angle']}\nSuggested hook: {brief['hook']}\n"
             f"Key points: {'; '.join(brief['key_points'])}\n"
             f"{growth.strategy_context(db, channel) if channel else ''}",
@@ -160,7 +159,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         idea = db.get(ContentIdea, run.idea_id) if run.idea_id else None
         asset = ContentAsset(
             owner_id=run.owner_id, title=brief["topic"][:255], kind="short", source_type="script",
-            script_text=text.strip(), status="draft",  # the Director picks the style
+            script_text=text.strip(), status="draft",  # director.choose picks the style
         )
         if plan := ck.get("plan"):
             asset.scheduled_for, asset.schedule_mode = dt.datetime.fromisoformat(plan["publish_at"]), "youtube"
@@ -190,8 +189,6 @@ def _production_task(asset: ContentAsset):
         "script": task_render_script_video,
         "news_short": task_render_script_video,
         "video_to_script": task_render_script_video,
-        "youtube_url_clip": task_cut_shorts_from_youtube,
-        "youtube_url_regenerate": task_regenerate_video,
         "facecam_recording": task_process_facecam_recording,
     }.get(asset.source_type)
 
@@ -204,13 +201,11 @@ def _production(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     if ck.get("ask_format") and not director.info(asset).get("format"):
         if not director.info(asset):
             director.prepare(db, asset)
-        if not ck.get("plan"):
-            return Hold("awaiting_choice", "The script is ready. Choose how to make it: AI video or Facecam.")
-        director.choose(db, asset, ck["plan"]["format"])
+        director.choose(db, asset, ck.get("plan", ck).get("format") or "ai_video")
     if asset.source_type == "video_to_script" and asset.target_output == "facecam":
         return Hold("blocked", "Script is ready. Record it in Facecam (the pipeline renders AI video only), then retry.")
     if asset.source_type == "facecam_recording" and not asset.output_path:
-        return Hold("blocked", "Waiting for your facecam recording. Record it, then retry.")
+        return Hold("blocked", "The script is ready. Record yourself with the teleprompter; the video is edited after that.")
     task = _production_task(asset)
     if task is None:
         raise ValueError(f"No production step for source type '{asset.source_type}'.")
@@ -425,7 +420,7 @@ def resume_interrupted_runs(db: Session) -> int:
 # ------------------------------------------------------------------ actions used by the API
 
 def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_id: int | None = None, topic: str = "",
-              plan_item: PlanItem | None = None, plan: dict | None = None) -> PipelineRun:
+              plan_item: PlanItem | None = None, plan: dict | None = None, fmt: str = "", language: str = "") -> PipelineRun:
     topic = topic.strip()
     if not (idea_id or asset_id or topic):
         raise ValueError("Pick an idea, an existing asset, or type a topic.")
@@ -446,7 +441,10 @@ def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_i
     ).first()
     if clash:
         raise ValueError(f"Pipeline run #{clash.id} is already active for this item.")
-    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps({"topic": topic, **({"plan": plan} if plan else {})}))
+    ck = {"topic": topic, "format": fmt, "language": language, **({"plan": plan} if plan else {})}
+    if asset_id and fmt and asset.source_type in ("script", "video_to_script"):
+        ck["ask_format"] = True  # look, music and clips are picked just before the video is made
+    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps(ck))
     db.add(run)
     if plan_item is not None:  # same commit, so a crash can never start one planned video twice
         db.flush()

@@ -3,6 +3,7 @@ import json
 import re
 import threading
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
+from app.agents.pipeline import start_run
 from app.asset_ops import AssetBusy, delete_asset
 from app.auth.deps import get_current_user
 from app.database import get_db
@@ -32,7 +34,8 @@ _SCRIPT_SOURCE_TYPES = ("script", "facecam_recording", "news_short", "video_to_s
 class ScriptVideoCreate(BaseModel):
     script_text: str = ""
     video_url: str = ""
-    create_as: str = "ai_video"  # ai_video | facecam | director (only save it; the Director page asks how to make it)
+    create_as: str = "ai_video"  # ai_video | facecam | director (save it, then `format` decides)
+    format: Literal["", "ai_video", "facecam"] = ""  # with create_as director: the pipeline takes it from here
     style: str = ""
     title: str = ""
     length: str = "short"
@@ -499,6 +502,9 @@ def create_script_video(
         db.add(asset)
         db.commit()
         db.refresh(asset)
+        if payload.format:  # the run extracts the script itself, then makes the video
+            start_run(db, user.id, asset_id=asset.id, fmt=payload.format)
+            return {"asset": asset_to_dict(asset), "next_view": "pipeline"}
         enqueue(task_extract_script_from_video, asset.id)
         return {"asset": asset_to_dict(asset), "next_view": "dashboard"}
 
@@ -508,6 +514,9 @@ def create_script_video(
         db.add(asset)
         db.commit()
         db.refresh(asset)
+        if payload.format == "ai_video":
+            start_run(db, user.id, asset_id=asset.id, fmt="ai_video")
+            return {"asset": asset_to_dict(asset), "next_view": "pipeline"}
         return {"asset": asset_to_dict(asset), "next_view": "director"}
 
     if payload.create_as == "facecam":

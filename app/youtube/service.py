@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -52,7 +53,7 @@ CHANNEL_SCOPES = [
 
 
 class YouTubePermissionError(Exception):
-    """Raised when the stored Google OAuth grant lacks edit permission for YouTube."""
+    """The stored Google sign-in has expired or lacks the permission: the user has to reconnect."""
 
 
 YOUTUBE_STUDIO_BASE_URL = "https://studio.youtube.com/"
@@ -212,12 +213,21 @@ logger = logging.getLogger(__name__)
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
+def _signed_out(exc: RefreshError) -> Exception:
+    """Google ended the sign-in (invalid_grant): only the user can fix that. A network problem stays what it is."""
+    if "invalid_grant" not in str(exc):
+        return exc
+    return YouTubePermissionError("Your YouTube sign-in has expired. Press Reconnect YouTube and sign in again.")
+
+
 def _execute_with_retry(request, *, attempts: int = 3):
     """Execute a googleapiclient request with exponential backoff on transient HTTP errors."""
     last_exc: Exception | None = None
     for idx in range(attempts):
         try:
             return request.execute()
+        except RefreshError as exc:
+            raise _signed_out(exc) from exc
         except HttpError as exc:
             status = getattr(exc.resp, "status", None)
             if status not in _RETRYABLE_STATUS_CODES or idx + 1 >= attempts:
@@ -245,7 +255,10 @@ class YouTubeService:
         self.db = db
         creds = _credentials_for(channel)
         if not creds.valid:
-            creds.refresh(GoogleAuthRequest())
+            try:
+                creds.refresh(GoogleAuthRequest())
+            except RefreshError as exc:
+                raise _signed_out(exc) from exc
             channel.access_token_enc = encrypt(creds.token)
             channel.token_expiry = creds.expiry.replace(tzinfo=dt.timezone.utc) if creds.expiry else None
             db.commit()

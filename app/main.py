@@ -22,11 +22,9 @@ from app.routers.pipeline import router as pipeline_router
 from app.routers.director import router as director_router
 from app.routers.planner import router as planner_router
 from app.routers.record import router as record_router
-from app.routers.regenerate import router as regenerate_router
 from app.routers.script_video import router as script_video_router
 from app.routers.settings import router as settings_router
 from app.routers.share_pack import router as share_pack_router
-from app.routers.shorts import router as shorts_router
 from app.routers.strategy import router as strategy_router
 from app.routers.system import router as system_router
 from app.routers.trends import router as trends_router
@@ -77,8 +75,6 @@ def health():
 
 
 app.include_router(dashboard_router)
-app.include_router(shorts_router)
-app.include_router(regenerate_router)
 app.include_router(script_video_router)
 app.include_router(record_router)
 app.include_router(director_router)
