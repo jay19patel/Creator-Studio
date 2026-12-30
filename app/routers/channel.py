@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections import defaultdict
+from itertools import groupby, pairwise
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
@@ -88,12 +89,38 @@ def _compute_trend(
     return [{"date": d, "views": daily_totals[d]} for d in sorted(daily_totals.keys())]
 
 
-def _channel_summary(
-    videos: list[YouTubeVideo],
-    breakdown: list[dict],
-    cutoff: dt.datetime | None = None,
-    db: Session | None = None,
-) -> dict:
+def _new_views(channel_id: int, cutoff: dt.datetime | None, db: Session) -> list[dict]:
+    """Views gained between one synced day and the next, for the whole channel.
+
+    `days` is how many days the gain covers: more than 1 when the app was closed and no sync ran in between.
+    """
+    rows = db.execute(
+        select(VideoStatsSnapshot.snapshot_date, VideoStatsSnapshot.video_id, VideoStatsSnapshot.view_count, YouTubeVideo.published_at)
+        .join(YouTubeVideo, YouTubeVideo.id == VideoStatsSnapshot.video_id)
+        .where(YouTubeVideo.channel_id == channel_id)
+        .order_by(VideoStatsSnapshot.snapshot_date)
+    ).all()
+    gained: dict[dt.date, int] = {}
+    seen: dict[int, int] = {}
+    previous_day: dt.date | None = None
+    for day, group in groupby(rows, key=lambda r: r.snapshot_date):
+        gained[day] = 0
+        for _day, video_id, views, published_at in group:
+            # An old video seen for the first time brings its whole past with it: that is not today's gain.
+            is_new = previous_day and published_at and as_utc(published_at).date() >= previous_day
+            before = seen.get(video_id, 0 if is_new else views)
+            gained[day] += max(0, views - before)  # YouTube sometimes takes views back
+            seen[video_id] = views
+        previous_day = day
+    days = list(gained)
+    return [
+        {"date": day.isoformat(), "views": gained[day], "days": (day - before).days}
+        for before, day in pairwise(days)
+        if cutoff is None or day >= cutoff.date()
+    ]
+
+
+def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict]) -> dict:
     total_views = sum(v.view_count for v in videos)
     total_likes = sum(v.like_count for v in videos)
     total_comments = sum(v.comment_count for v in videos)
@@ -102,7 +129,6 @@ def _channel_summary(
     avg_views = total_views // count if count else 0
     max_tag_views = max((r["avg_views"] for r in breakdown), default=0)
 
-    trend = _compute_trend(videos, cutoff, db=db)
     top_video = max(videos, key=lambda v: v.view_count, default=None)
 
     return {
@@ -116,7 +142,6 @@ def _channel_summary(
         "shorts_count": sum(1 for v in videos if 0 < v.duration_seconds <= 60),
         "long_count": sum(1 for v in videos if v.duration_seconds > 60),
         "top_video": video_to_dict(top_video) if top_video else None,
-        "trend": trend,
     }
 
 
@@ -146,7 +171,8 @@ def channel_home(
         in_range_videos = [v for v in c.videos if is_in_range(v.published_at, cutoff)]
         breakdown = _tag_breakdown(in_range_videos)
         breakdown_page = paginate_items(breakdown, page=tags_page, page_size=tags_page_size)
-        summary = _channel_summary(in_range_videos, breakdown, cutoff=cutoff, db=db)
+        summary = _channel_summary(in_range_videos, breakdown)
+        summary["new_views"] = _new_views(c.id, cutoff, db)
 
         filtered_videos = in_range_videos
         if tag_filter and tag_filter != "all":
@@ -262,6 +288,7 @@ def channel_callback(
         if new_refresh_enc:
             existing.refresh_token_enc = new_refresh_enc
         existing.token_expiry = new_expiry
+        existing.signin_expired = False
         apply_channel_profile_info(existing, info, sections=sections)
         channel = existing
         reconnected = True

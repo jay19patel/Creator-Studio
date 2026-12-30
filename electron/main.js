@@ -87,7 +87,8 @@ function startSidecar(port) {
     const pyBin = resolveDevPython(projectRoot);
     sidecarProc = spawn(
       pyBin,
-      ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port), "--reload"],
+      // Reloading restarts the backend on every code edit, which kills a running render. So it is opt-in.
+      ["-m", "app.sidecar", "--host", "127.0.0.1", "--port", String(port), ...(process.env.CREATOR_STUDIO_RELOAD ? ["--reload"] : [])],
       { ...spawnOpts, cwd: projectRoot }
     );
   }

@@ -27,3 +27,13 @@ TEACHING_VOICE = (
     "really talk: simple spoken Hindi with the usual English tech words, correct gender and verb endings, never bookish "
     "or word-for-word translated Hindi, and spell a word the same way every time (hai, mein, nahi, yeh)."
 )
+
+# Second pass over a Hindi / Hinglish script: small local models get verb endings and word order wrong.
+HINDI_EDIT = (
+    "You are a native Hindi speaker who edits scripts for a popular Indian tech teacher. Rewrite the script below so it "
+    "sounds like a friend talking, in the same language and the same letters. Fix every wrong verb ending, gender and word "
+    "order, and every phrase nobody says aloud (\"terminal khulo\" becomes \"terminal kholiye\", \"job success ho gayi\" "
+    "becomes \"kaam ho gaya\"). Use aap and the -iye form all the way through. Keep common tech words in English. Do not add "
+    "steps or facts. Keep the hook first, the recap last, one sentence per line and about the same length. "
+    "Reply with only the script, no markdown.\n\n"
+)

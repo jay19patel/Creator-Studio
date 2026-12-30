@@ -150,6 +150,7 @@ class YouTubeChannel(Base):
     refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
     token_expiry: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     last_synced_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    signin_expired: Mapped[bool] = mapped_column(default=False)  # Google ended the sign-in; only a reconnect fixes it
 
     connected_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow)
 

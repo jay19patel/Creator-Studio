@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from google.auth.exceptions import RefreshError
 from starlette.exceptions import HTTPException
 
 import app.config as cfg
@@ -18,9 +19,11 @@ from app import asset_ops, job_control
 from app.database import engine
 from app.date_filters import local_date
 from app.media_store import raw_recording
-from app.models import BackgroundJob, ContentAsset, YouTubeVideo
+from app.models import BackgroundJob, ContentAsset, PipelineRun, PipelineStage, VideoStatsSnapshot, YouTubeVideo
 from app.routers import script_video
+from app.routers.channel import _new_views
 from app.serializers import asset_to_dict
+from app.youtube import service as youtube_service
 from app.youtube.service import YouTubeService
 
 
@@ -236,3 +239,78 @@ def test_installed_audio_library_works_with_faster_whisper(tmp_path):
         w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
         w.writeframes(b"\0\0" * 16000)
     assert len(decode_audio(str(tmp_path / "a.wav"))) == 16000
+
+
+def test_a_second_render_is_refused_while_the_first_one_runs(env):
+    asset = ContentAsset(owner_id=env.user.id, title="T-double", kind="short", source_type="script", script_text="Hello there.", status="done")
+    env.db.add(asset)
+    env.db.commit()
+    assert asset_ops.rendering_reason(env.db, asset) == ""
+    run = PipelineRun(owner_id=env.user.id, asset_id=asset.id, stage=PipelineStage.review, status="awaiting_approval")
+    env.db.add(run)
+    env.db.commit()
+    assert asset_ops.rendering_reason(env.db, asset) == ""  # making it again while reviewing is allowed
+    run.status = "running"
+    env.db.commit()
+    with pytest.raises(HTTPException) as refused:
+        script_video.queue_script_ai_render(asset.id, env.user, env.db)
+    assert refused.value.status_code == 409
+    run.status, asset.status = "done", "queued"
+    env.db.commit()
+    assert "already being made" in asset_ops.rendering_reason(env.db, asset)
+
+
+def test_expired_sign_in_is_remembered_and_stops_the_automatic_syncs(env, monkeypatch):
+    cfg.update_user_settings({"google_client_id": "c", "google_client_secret": "s", "sync_interval_minutes": 60})
+    monkeypatch.setattr(scheduler, "_last_attempt", {})
+    monkeypatch.setattr(scheduler, "enqueue", lambda *_a, **_k: None)
+
+    class Creds:
+        valid, token, expiry, error = False, "new", None, RefreshError("invalid_grant: Token has been expired or revoked.")
+
+        def refresh(self, _request):
+            if self.error:
+                raise self.error
+
+    creds = Creds()
+    monkeypatch.setattr(youtube_service, "_credentials_for", lambda _channel: creds)
+    monkeypatch.setattr(youtube_service, "build", lambda *_a, **_k: None)
+    ch = env.make_channel()
+    with pytest.raises(youtube_service.YouTubePermissionError):
+        YouTubeService(ch, env.db)
+    assert ch.signin_expired and ch.id not in scheduler.run_due_channel_syncs()
+    creds.error = None
+    YouTubeService(ch, env.db)
+    assert not ch.signin_expired and ch.id in scheduler.run_due_channel_syncs()
+
+
+def test_a_full_disk_stops_a_render_before_it_starts(monkeypatch):
+    monkeypatch.setattr(tasks.shutil, "disk_usage", lambda _p: SimpleNamespace(free=1e9))
+    with pytest.raises(RuntimeError, match="1.0 GB free"):
+        tasks._need_disk_space()
+
+
+def test_new_views_count_only_what_was_gained_since_the_last_sync(env):
+    ch = env.make_channel()
+    day = lambda n: dt.date(2026, 12, n)  # noqa: E731
+    at = lambda n: dt.datetime(2026, 12, n, tzinfo=dt.timezone.utc)  # noqa: E731
+    old, late, fresh = (
+        YouTubeVideo(channel_id=ch.id, video_id=f"nv{i}", title="t", published_at=published)
+        for i, published in enumerate([at(1), at(1), at(3)])
+    )
+    env.db.add_all([old, late, fresh])
+    env.db.flush()
+    for video, n, views in [
+        (old, 1, 1000), (old, 2, 1010), (old, 5, 1040), (old, 6, 1035),  # no sync on 3 and 4; views taken back on 6
+        (late, 5, 900),  # an old video first seen on 5: its past views are not a gain
+        (fresh, 5, 7), (fresh, 6, 9),  # published after the previous sync: all its views are new
+    ]:
+        env.db.add(VideoStatsSnapshot(video_id=video.id, snapshot_date=day(n), view_count=views))
+    env.db.commit()
+    expected = [
+        {"date": "2026-12-02", "views": 10, "days": 1},
+        {"date": "2026-12-05", "views": 37, "days": 3},
+        {"date": "2026-12-06", "views": 2, "days": 1},
+    ]
+    assert _new_views(ch.id, None, env.db) == expected
+    assert _new_views(ch.id, at(5), env.db) == expected[1:]  # the day before the range is still the starting point

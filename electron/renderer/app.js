@@ -14,10 +14,6 @@ if (desktop.platform === "darwin") {
 
 const state = {
   view: "dashboard",
-  kindFilter: "all",
-  search: "",
-  searchTimer: null,
-  dashboardAssetsPage: 1,
   dashboardTagsPage: 1,
   channelRange: "all",
   channelVideosPage: 1,
@@ -27,12 +23,18 @@ const state = {
   commentsPage: 1,
   calendarMonth: "",
   calendarSelectedDate: "",
+  calendarListPage: 1,
   jobsPage: 1,
   jobsFilter: "all",
   pipelineFilter: "all",
   pipelineQuery: "",
   pipelineData: null,
-  newVideoStart: "topic",
+  kindFilter: "all",
+  dashboardAssetsPage: 1,
+  pipelinePage: 1,
+  trail: [],
+  crumb: {},
+  create: {},
   trendsMode: "niche",
   trendsQuery: "",
   trendsKind: "all",
@@ -42,9 +44,6 @@ const state = {
   trendsForceRefresh: false,
   trendsSignedOut: false,
   trendsShowAllTopics: false,
-  prefillUrl: "",
-  prefillTitle: "",
-  defaultScriptCreateAs: "ai_video",
   activeProfileChannelId: null,
   bootstrap: null,
   tabs: {},
@@ -186,9 +185,11 @@ function tabPanelHtml(scope, key, active, intro, body) {
   return `<section data-tab-panel="${scope}:${key}" ${key === active ? "" : "hidden"}>${intro ? `<p class="tab-intro">${intro}</p>` : ""}${body}</section>`;
 }
 
-function bindTabs(root, scope) {
+function bindTabs(root, scope, onShow) {
+  if (onShow) root.onStep = onShow; // cards inside the page bind the tabs again without it
   const show = (key) => {
     state.tabs[scope] = key;
+    root.onStep?.(key);
     root.querySelectorAll(`[data-tabs="${scope}"] [data-tab]`).forEach((b) => {
       const on = b.dataset.tab === key;
       b.classList.toggle("active", on);
@@ -329,6 +330,62 @@ function initCollapsibleSidebar() {
   });
 }
 
+// Every page: its name, and the page it sits under (none = it is in the menu).
+const PAGES = {
+  dashboard: ["Dashboard"], calendar: ["Calendar"], planner: ["Planner"], library: ["Content library"],
+  channel: ["Channel analytics"], comments: ["Comments", "channel"], "channel-profile": ["Channel profile"],
+  trends: ["Trending & search"], strategy: ["Strategy"], pipeline: ["Pipeline"], create: ["New video", "pipeline"],
+  "script-detail": ["Video", "pipeline"], director: ["Voice, look and music", "script-detail"], "record-session": ["Teleprompter", "script-detail"],
+  assets: ["Asset library"], files: ["My files"], jobs: ["Background jobs"], settings: ["Settings"],
+};
+
+function pageChain(view) {
+  const chain = [];
+  for (let v = view; v; v = PAGES[v][1]) chain.unshift(v);
+  return chain;
+}
+
+// What Back needs to show a page again exactly as it was.
+function currentPlace() {
+  const { view, activeScriptId, activeRecordId, activeDirectorId, activePlanId, activeCommentsVideoId, create } = state;
+  return { view, activeScriptId, activeRecordId, activeDirectorId, activePlanId, activeCommentsVideoId, create };
+}
+
+function goBack() {
+  const place = state.trail.at(-1);
+  if (place) navigate(place.view, { back: place });
+}
+
+// Something was deleted: Back must not lead to it.
+function forget(field, id) {
+  const pages = { activeScriptId: ["script-detail", "director", "record-session"], activePlanId: ["planner"] }[field];
+  const own = { director: "activeDirectorId", "record-session": "activeRecordId" };
+  state.trail = state.trail.filter((p) => !pages.includes(p.view) || p[own[p.view] || field] !== id);
+  setCrumb({});
+}
+
+// The Back button and "Videos > title > Script". Pages pass the title of what they show, and the open step.
+function setCrumb(crumb) {
+  Object.assign(state.crumb, crumb);
+  const { view, crumb: { title, step } } = state;
+  const scriptId = { director: state.activeDirectorId, "record-session": state.activeRecordId }[view] ?? state.activeScriptId;
+  const parts = pageChain(view).map((v) => (v === "script-detail" ? [title || PAGES[v][0], v, { scriptId }] : [PAGES[v][0], v, {}]));
+  if (title && ["planner", "comments"].includes(view)) parts.push([title]);
+  if (step) parts.push([step]);
+  const last = parts.length - 1;
+  document.getElementById("page-nav").innerHTML = `
+    ${state.trail.length ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-back">&larr; Back</button>` : ""}
+    ${last > 0 ? `<nav aria-label="Breadcrumb"><ol class="crumbs">${parts.map(([label, v, opts], i) => `<li>${i === last || !v
+      ? `<span ${i === last ? `aria-current="page"` : ""}>${esc(label)}</span>`
+      : `<button type="button" class="link-btn" data-go="${v}" data-go-opts="${esc(JSON.stringify(opts))}">${esc(label)}</button>`}</li>`).join("")}</ol></nav>` : ""}`;
+  document.getElementById("btn-back")?.addEventListener("click", goBack);
+}
+
+const signedOut = () => (state.bootstrap?.channels || []).some((c) => c.signin_expired);
+const reconnectHtml = () => signedOut() ? `<div class="notice notice-row" data-reconnect-notice>
+  <span>Your YouTube sign-in has expired, so views and uploads have stopped. Sign in again to continue.</span>
+  <button type="button" class="btn btn-sm" data-reconnect>Reconnect YouTube</button></div>` : "";
+
 function setActiveNav(view) {
   document.querySelectorAll(".nav-link[data-nav]").forEach((btn) => {
     const isActive = btn.getAttribute("data-nav") === view;
@@ -432,6 +489,7 @@ async function refreshBootstrap() {
   const model = state.bootstrap.llm_model || "";
   document.getElementById("ai-name").textContent = model ? model.replace(/^ollama\//, "") : "Off";
   document.getElementById("ai-dot").className = `dot${model ? " on" : ""}`;
+  if (!signedOut()) document.querySelectorAll("[data-reconnect-notice]").forEach((el) => el.remove());
   renderSidebarAccounts(state.bootstrap.channels);
   scheduleProfilePollIfNeeded(state.bootstrap.channels);
 }
@@ -467,6 +525,42 @@ function lineChart(points) {
   </svg>`;
 }
 
+// One bar per sync. A bar is as wide as the days it covers and as high as the average for one day.
+function newViewsChart(points) {
+  if (!points.length) {
+    return `<div class="empty-state">No data for this period yet. New views show after the channel has synced on at least two different days.</div>`;
+  }
+  const DAY = 86400000;
+  const label = (ms) => new Date(ms).toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
+  const bars = points.map((p) => {
+    const last = Date.parse(p.date);
+    return { ...p, last, first: last - (p.days - 1) * DAY, perDay: p.views / p.days };
+  });
+  const from = bars[0].first, to = bars[bars.length - 1].last;
+  const total = bars.reduce((sum, b) => sum + b.views, 0);
+  const period = from === to ? `on ${label(to)}` : `from ${label(from)} to ${label(to)}`;
+  if (!total) return `<div class="empty-state">No new views ${period}.</div>`;
+  const W = 640, H = 220, L = 44, R = 10, T = 12, B = 26;
+  const top = Math.max(...bars.map((b) => b.perDay));
+  const max = top <= 2 ? 2 : Math.ceil(top / 2) * 2; // even, so the middle grid line is a whole number
+  const slot = (W - L - R) / ((to - from) / DAY + 1);
+  const y = (v) => T + (H - T - B) * (1 - v / max);
+  const grid = [0, max / 2, max].map((v) => `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${compact.format(v)}</text>`).join("");
+  const marks = bars.map((b) => {
+    const x = L + ((b.first - from) / DAY) * slot, full = slot * b.days;
+    const width = b.days === 1 ? Math.min(full * 0.8, 36) : full - Math.min(2, full * 0.2);
+    const tip = b.days === 1
+      ? `${label(b.last)}: ${fmtNum(b.views)} new views`
+      : `${label(b.first)} to ${label(b.last)}: ${fmtNum(b.views)} new views, about ${fmtNum(Math.round(b.perDay))} a day`;
+    return `<g class="bar"><title>${tip}</title><rect class="bar-hit" x="${x}" y="${T}" width="${full}" height="${H - T - B}"/><rect class="bar-mark" x="${x + (full - width) / 2}" y="${y(b.perDay)}" width="${width}" height="${H - B - y(b.perDay)}" rx="${Math.min(3, width / 4)}"/></g>`;
+  }).join("");
+  const ends = from === to
+    ? `<text x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle">${label(to)}</text>`
+    : `<text x="${L}" y="${H - 6}">${label(from)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${label(to)}</text>`;
+  return `<p class="hint" style="margin:0 0 10px;"><strong>${fmtNum(total)}</strong> new views ${period}.${bars.some((b) => b.days > 1) ? " A wide bar covers days without a sync and shows their daily average." : ""}</p>
+  <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="New views per day: ${fmtNum(total)} ${period}">${grid}${marks}${ends}</svg>`;
+}
+
 function bindOpenButtons(root) {
   root.querySelectorAll("[data-open]").forEach((b) => {
     b.onclick = () => desktop.openPath(b.getAttribute("data-open"));
@@ -494,23 +588,25 @@ async function navigate(view, opts = {}) {
   state.refreshAi = null;
   state.refreshStatus = null;
   if (state.stopCamera) { state.stopCamera(); state.stopCamera = null; }
-  // Scripts live in the Pipeline now: "scripts" opens New video on the own-script form, "my-scripts" the list.
-  if (view === "scripts" || view === "my-scripts") {
-    opts = { ...opts, pipelineTab: view === "scripts" ? "new" : "all" };
-    if (view === "scripts") state.newVideoStart = "own";
-    view = "pipeline";
-  }
-  if (opts.pipelineTab !== undefined) state.tabs.pipeline = opts.pipelineTab;
-  const sameView = state.view === view;
+  const before = currentPlace();
   state.view = view;
+  if (opts.back) {
+    Object.assign(state, opts.back);
+    state.trail.pop();
+  }
   if (opts.recordId !== undefined) state.activeRecordId = opts.recordId;
   if (opts.scriptId !== undefined) state.activeScriptId = opts.scriptId;
-  if (view === "planner") state.activePlanId = opts.planId ?? null; // the menu always opens the list
+  if (view === "planner" && !opts.back) state.activePlanId = opts.planId ?? null; // the menu always opens the list
+  if (view === "create" && !opts.back) {
+    state.create = { format: opts.createAs || "", start: opts.url ? "own" : "topic", topic: opts.topic || "", ideaId: opts.ideaId || null, url: opts.url || "", title: opts.title || "" };
+  }
   if (opts.directorId !== undefined) state.activeDirectorId = opts.directorId;
   if (opts.videoId !== undefined) {
     state.activeCommentsVideoId = opts.videoId;
     state.commentsPage = 1;
   }
+  const samePlace = JSON.stringify(before) === JSON.stringify(currentPlace());
+  if (!opts.back && !samePlace) state.trail = [...state.trail, before].slice(-50);
   if (opts.channelTag !== undefined) {
     state.channelTagFilter = opts.channelTag;
     state.channelVideosPage = 1;
@@ -520,21 +616,15 @@ async function navigate(view, opts = {}) {
     state.channelVideosPage = 1;
     state.channelTagsPage = 1;
   }
-  if (opts.prefillUrl !== undefined) state.prefillUrl = opts.prefillUrl;
-  if (opts.prefillTitle !== undefined) state.prefillTitle = opts.prefillTitle;
-  if (opts.createAs !== undefined) state.defaultScriptCreateAs = opts.createAs;
-  setActiveNav(
-    view === "comments"
-      ? "channel"
-      : ["script-detail", "record-session", "director"].includes(view)
-        ? "pipeline"
-        : view
-  );
+  setActiveNav(pageChain(view)[0]);
+  state.crumb = {};
+  setCrumb({});
 
-  const main = pageRoot(sameView);
+  const main = pageRoot(samePlace);
   try {
     if (view === "dashboard") await renderDashboard(main);
     else if (view === "library") await renderLibrary(main);
+    else if (view === "create") await renderCreate(main);
     else if (view === "calendar") await renderCalendar(main);
     else if (view === "files") await renderFiles(main);
     else if (view === "assets") await renderAssets(main);
@@ -575,10 +665,10 @@ async function navigate(view, opts = {}) {
 
 async function renderDashboard(root) {
   const params = new URLSearchParams({
-    kind: state.kindFilter,
+    kind: "all",
     range: "all",
-    q: state.search,
-    assets_page: String(state.dashboardAssetsPage),
+    q: "",
+    assets_page: "1",
     assets_page_size: "8",
     tags_page: String(state.dashboardTagsPage),
     tags_page_size: "5",
@@ -587,7 +677,9 @@ async function renderDashboard(root) {
   const [data, sys] = await Promise.all([
     api(`/api/dashboard?${params.toString()}`),
     api("/api/system").catch(() => null),
+    refreshBootstrap().catch(() => {}), // a sync may have found out just now that the sign-in expired
   ]);
+  const attention = (sys?.checks || []).filter((c) => ["warn", "bad"].includes(c.status) && !(c.id === "google" && signedOut()));
   const cs = data.channel_summary;
   const ac = data.asset_counts;
   const assetsPage = data.assets_page;
@@ -614,31 +706,16 @@ async function renderDashboard(root) {
           </span>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-dash-sync" ${cs.is_syncing ? "disabled" : ""}>Sync now</button>
         ` : `<button type="button" class="btn btn-secondary btn-sm" data-go="settings">Connect YouTube</button>`}
-        <button class="btn btn-secondary" data-go="scripts" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
-        <button class="btn" data-go="scripts" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
+        <button class="btn btn-secondary" data-go="create" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
+        <button class="btn" data-go="create" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
       </div>
     </div>
 
-    ${sys && sys.needs_attention ? `<div class="notice" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-      <span>${sys.needs_attention} thing${sys.needs_attention === 1 ? "" : "s"} need${sys.needs_attention === 1 ? "s" : ""} attention (${esc(sys.checks.filter((c) => ["warn", "bad"].includes(c.status)).map((c) => c.label).join(", "))}).</span>
+    ${reconnectHtml()}
+    ${attention.length ? `<div class="notice notice-row">
+      <span>${attention.length} thing${attention.length === 1 ? " needs" : "s need"} attention (${esc(attention.map((c) => c.label).join(", "))}).</span>
       <button class="btn btn-secondary btn-sm" data-go="settings">View status</button>
     </div>` : ""}
-
-    ${data.advisor_brief ? `
-      <div class="advisor-card">
-        <div class="advisor-head">
-          <span class="advisor-title">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2H22l-6.2 4.5 2.4 7.3L12 16.5 5.8 21l2.4-7.3L2 9.2h7.6z"/></svg>
-            Studio Advisor Brief
-          </span>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="hint">${data.advisor_brief.source === "ai" ? "AI review" : "Smart review"} · ${esc(fmtRelative(data.advisor_brief.generated_at))} · ${Number(data.advisor_interval_minutes || 0) > 0 ? `Every ${Number(data.advisor_interval_minutes) >= 60 ? `${Number(data.advisor_interval_minutes) / 60}h` : `${data.advisor_interval_minutes}m`}` : "Manual"}</span>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-advisor-refresh" style="height:26px;padding:0 10px;font-size:11.5px;">↻ Refresh brief</button>
-          </div>
-        </div>
-        <p class="advisor-text">${esc(data.advisor_brief.summary_text)}</p>
-      </div>
-    ` : ""}
 
     <div id="dash-review"></div>
 
@@ -782,22 +859,6 @@ async function renderDashboard(root) {
     </div>
   `;
 
-  const advisorBtn = document.getElementById("btn-advisor-refresh");
-  if (advisorBtn) {
-    advisorBtn.onclick = async () => {
-      advisorBtn.disabled = true;
-      advisorBtn.textContent = "Reviewing...";
-      try {
-        await api("/api/dashboard/advisor/run", { method: "POST" });
-        showToast("Studio Advisor brief updated!");
-        renderDashboard(root);
-      } catch (err) {
-        showToast(err.message, true);
-        advisorBtn.disabled = false;
-        advisorBtn.textContent = "↻ Refresh brief";
-      }
-    };
-  }
   root.querySelectorAll("[data-open-tag]").forEach((btn) => {
     btn.onclick = () => {
       navigate("channel", { channelTag: btn.getAttribute("data-open-tag") });
@@ -857,11 +918,33 @@ async function renderReviewQueue(el, assets) {
   el.querySelectorAll("[data-review]").forEach((b) => { b.onclick = items[Number(b.dataset.review)].go; });
 }
 
+// "More" menus. The list may scroll or clip, so the open menu is placed with fixed positioning.
+function bindRowMenus(root) {
+  root.querySelectorAll(".row-menu").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      if (!d.open) return;
+      root.querySelectorAll(".row-menu[open]").forEach((o) => { if (o !== d) o.removeAttribute("open"); });
+      const btn = d.querySelector("summary").getBoundingClientRect();
+      const list = d.querySelector(".row-menu-list");
+      const below = window.innerHeight - btn.bottom > list.offsetHeight + 12;
+      list.style.top = `${below ? btn.bottom + 4 : btn.top - list.offsetHeight - 4}px`;
+      list.style.left = `${Math.max(8, btn.right - list.offsetWidth)}px`;
+    });
+  });
+}
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".row-menu")) document.querySelectorAll(".row-menu[open]").forEach((d) => d.removeAttribute("open"));
+});
+
+const confirmDelete = (withFiles, label) => confirm(withFiles
+  ? `Delete ${label} AND their video files from your Mac?\n\nThe files cannot be recovered. Anything already uploaded stays on YouTube.`
+  : `Delete ${label} from your library?\n\nThe video files stay on your Mac. Anything already uploaded stays on YouTube.`);
+
 async function renderLibrary(root) {
   const params = new URLSearchParams({
     kind: state.kindFilter,
     range: "all",
-    q: state.search,
+    q: state.pipelineQuery,
     assets_page: String(state.dashboardAssetsPage),
     assets_page_size: "12",
     tags_page: "1",
@@ -879,8 +962,8 @@ async function renderLibrary(root) {
         <p class="page-subtitle">All your Shorts, long videos, scripts, and PDF packs in one clean list.</p>
       </div>
       <div class="page-actions">
-        <button type="button" class="btn btn-secondary" data-go="scripts" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
-        <button type="button" class="btn" data-go="scripts" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
+        <button type="button" class="btn btn-secondary" data-go="create" data-go-opts='{"createAs":"facecam"}'>${icon("mic")}Record facecam</button>
+        <button type="button" class="btn" data-go="create" data-go-opts='{"createAs":"ai_video"}'>${icon("plus")}New video</button>
       </div>
     </div>
 
@@ -928,7 +1011,7 @@ async function renderLibrary(root) {
                           <div class="row-menu-list">
                             ${["failed", "needs_implementation"].includes(a.status) ? `<button type="button" data-lib-act="retry" data-id="${a.id}">${icon("refresh", 15)}Retry</button>` : ""}
                             <button type="button" data-lib-act="check" data-id="${a.id}">${icon("shield", 15)}Run copyright check</button>
-                            <button type="button" data-lib-act="pipeline" data-id="${a.id}">${icon("send", 15)}Send to Pipeline</button>
+                            ${a.source_type.startsWith("youtube_url") ? "" : `<button type="button" data-lib-act="pipeline" data-id="${a.id}">${icon("send", 15)}Send to Pipeline</button>`}
                             <hr />
                             <button type="button" class="danger" data-lib-act="delete" data-id="${a.id}" data-title="${esc(a.title)}">${icon("trash", 15)}Delete</button>
                             ${a.output_path ? `<button type="button" class="danger" data-lib-act="delete-files" data-id="${a.id}" data-title="${esc(a.title)}">${icon("trash", 15)}Delete + files</button>` : ""}
@@ -942,7 +1025,7 @@ async function renderLibrary(root) {
           </table>
         </div>
         ${renderPagination(assetsPage, "lib-assets")}
-      ` : `<div class="empty-state">${emptyIcon("film")}<h3>Nothing here yet</h3>Create a script video, record with the facecam, or clip a Short.<br /><br /><button type="button" class="btn btn-sm" data-go="scripts">${icon("plus", 14)}New video</button></div>`}
+      ` : `<div class="empty-state">${emptyIcon("film")}<h3>Nothing here yet</h3>Create a script video, record with the facecam, or clip a Short.<br /><br /><button type="button" class="btn btn-sm" data-go="create">${icon("plus", 14)}New video</button></div>`}
     </div>
   `;
 
@@ -960,10 +1043,7 @@ async function renderLibrary(root) {
   bindOpenButtons(root);
 
   const deleteItems = async (ids, withFiles, label) => {
-    const ask = withFiles
-      ? `Delete ${label} AND their video files from your Mac?\n\nThe files cannot be recovered. Anything already uploaded stays on YouTube.`
-      : `Delete ${label} from your library?\n\nThe video files stay on your Mac. Anything already uploaded stays on YouTube.`;
-    if (!confirm(ask)) return;
+    if (!confirmDelete(withFiles, label)) return;
     try {
       reportDeletes(await api("/api/library/delete", { method: "POST", body: JSON.stringify({ ids, delete_files: withFiles }) }));
     } catch (err) { showToast(err.message, true); }
@@ -975,7 +1055,7 @@ async function renderLibrary(root) {
       const res = await api(`/api/calendar/check/${id}`, { method: "POST" });
       showToast(res.asset?.copyright_check?.status === "clear" ? "Greenflag: ready to schedule." : "Copyright check flagged this item.");
     },
-    pipeline: async (id) => { await api("/api/pipeline", { method: "POST", body: JSON.stringify({ asset_id: id }) }); navigate("pipeline", { pipelineTab: "all" }); },
+    pipeline: async (id) => { await api("/api/pipeline", { method: "POST", body: JSON.stringify({ asset_id: id }) }); navigate("pipeline"); },
   };
   root.querySelectorAll("[data-lib-act]").forEach((b) => {
     b.onclick = async () => {
@@ -987,23 +1067,7 @@ async function renderLibrary(root) {
       if (act !== "pipeline") renderLibrary(root);
     };
   });
-  // The table scrolls sideways, which would clip a normal dropdown, so the open menu is placed with fixed positioning.
-  root.querySelectorAll(".row-menu").forEach((d) => {
-    d.addEventListener("toggle", () => {
-      if (!d.open) return;
-      root.querySelectorAll(".row-menu[open]").forEach((o) => { if (o !== d) o.removeAttribute("open"); });
-      const btn = d.querySelector("summary").getBoundingClientRect();
-      const list = d.querySelector(".row-menu-list");
-      const below = window.innerHeight - btn.bottom > list.offsetHeight + 12;
-      list.style.top = `${below ? btn.bottom + 4 : btn.top - list.offsetHeight - 4}px`;
-      list.style.left = `${Math.max(8, btn.right - list.offsetWidth)}px`;
-    });
-  });
-  if (state.closeRowMenus) document.removeEventListener("click", state.closeRowMenus);
-  state.closeRowMenus = (e) => {
-    if (!e.target.closest(".row-menu")) document.querySelectorAll(".row-menu[open]").forEach((d) => d.removeAttribute("open"));
-  };
-  document.addEventListener("click", state.closeRowMenus);
+  bindRowMenus(root);
   if (data.assets.length) {
     const chosen = bindBulk(root, { pick: ".lib-pick", all: "#lib-all", bar: "#lib-bulk", count: "#lib-bulk-count" });
     const bulk = (withFiles) => () => {
@@ -1100,6 +1164,9 @@ async function renderCalendar(root) {
       </button>`;
   }).join("");
 
+  const listSize = 5;
+  const listPages = Math.max(1, Math.ceil(data.unscheduled.length / listSize));
+  const listPage = state.calendarListPage = Math.min(state.calendarListPage, listPages);
   root.innerHTML = `
     <div class="page-header">
       <div>
@@ -1108,7 +1175,7 @@ async function renderCalendar(root) {
       </div>
       <div class="page-actions">
         <button type="button" class="btn btn-secondary btn-sm" data-go="library">Content library</button>
-        <button type="button" class="btn btn-sm" data-go="scripts">+ New video</button>
+        <button type="button" class="btn btn-sm" data-go="create">+ New video</button>
       </div>
     </div>
 
@@ -1148,7 +1215,7 @@ async function renderCalendar(root) {
       <div class="card card-pad">
         <h2 class="card-title" style="margin-bottom:4px;">Content pipeline &amp; Ready to upload</h2>
         <p class="hint" style="margin-bottom:12px;">Items move through <strong>Processing &rarr; Copyright check &rarr; Ready to upload &rarr; Scheduled &rarr; Uploaded</strong>. Scheduled items stay locked until removed.</p>
-        ${data.unscheduled.length ? data.unscheduled.map((a, idx) => `
+        ${data.unscheduled.length ? data.unscheduled.map((a, idx) => [a, idx]).slice((listPage - 1) * listSize, listPage * listSize).map(([a, idx]) => `
           <div class="row-item" style="align-items:flex-start;">
             <div class="meta" style="flex:1;cursor:pointer;" data-go="script-detail" data-go-opts='{"scriptId":${a.id}}' tabindex="0" role="link" title="Open full content page">
               <strong style="color:var(--accent);">${esc(a.title)}</strong>
@@ -1163,11 +1230,12 @@ async function renderCalendar(root) {
               ${a.pipeline_stage === "ready_to_upload" ? `<button type="button" class="btn btn-sm" data-sched-item="${idx}">Schedule</button>` : ""}
             </div>
           </div>
-        `).join("") : `<div class="empty-state">All items are scheduled or uploaded.</div>`}
+        `).join("") + renderPagination({ total: data.unscheduled.length, total_pages: listPages, page: listPage, page_size: listSize, has_prev: listPage > 1, has_next: listPage < listPages }, "cal-list", "inset") : `<div class="empty-state">All items are scheduled or uploaded.</div>`}
       </div>
     </div>
   `;
 
+  bindPagination(root, "cal-list", (n) => { state.calendarListPage = n; renderCalendar(root); });
   document.getElementById("cal-prev").onclick = () => {
     state.calendarMonth = _shiftMonth(state.calendarMonth, -1);
     renderCalendar(root);
@@ -1399,7 +1467,7 @@ function openAddContentScheduleModal(readyItems, unscheduledItems, dateKey, calR
 
   document.getElementById("sch-new-script")?.addEventListener("click", () => {
     close();
-    navigate("scripts", { createAs: "ai_video" });
+    navigate("create");
   });
   backdrop.querySelectorAll("[data-modal-check]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1894,8 +1962,8 @@ async function renderChannel(root) {
             <div class="kpi-card" style="background:var(--bg-recessed);"><div class="kpi-label">Engagement</div><div class="kpi-value tabular-nums">${c.summary.engagement_rate}%</div></div>
           </div>
           <div class="card card-pad" style="box-shadow:none;margin-bottom:18px;">
-            <h3 class="card-title" style="margin-bottom:12px;">Views trend · ${esc(data.range_label)}</h3>
-            ${lineChart(c.summary.trend)}
+            <h3 class="card-title" style="margin-bottom:12px;">New views per day · ${esc(data.range_label)}</h3>
+            ${newViewsChart(c.summary.new_views)}
           </div>
           ${tagPage.total ? `
             <div class="card" style="background:var(--bg-recessed);box-shadow:none;margin-bottom:18px;">
@@ -2063,8 +2131,8 @@ async function updateVideoTag(videoId, tag) {
 async function renderComments(root) {
   const data = await api(`/api/channel/videos/${state.activeCommentsVideoId}/comments?page=${state.commentsPage}&page_size=15`);
   const v = data.video;
+  if (root.isConnected) setCrumb({ title: v.title });
   root.innerHTML = `
-    <div style="margin-bottom:14px;"><button class="btn btn-secondary btn-sm" data-go="channel">&larr; Back to channel</button></div>
     <div class="card card-pad" style="margin-bottom:18px;">
       <h1 class="page-title">${esc(v.title)}</h1>
       <p class="page-subtitle tabular-nums">${fmtNum(v.view_count)} views · ${fmtNum(v.like_count)} likes · ${fmtNum(v.comment_count)} comments</p>
@@ -2122,15 +2190,11 @@ async function renderTrends(root) {
     root.innerHTML = `
       <div class="page-header"><div><h1 class="page-title">Trending &amp; search</h1></div></div>
       <div class="card card-pad"><div class="empty-state"><h3>${signedOut ? "Sign in to YouTube again" : "Could not load trends"}</h3><p class="hint" style="margin-bottom:12px;">${esc(err.message)}</p>
-        ${signedOut ? `<button type="button" class="btn btn-sm" id="trends-reconnect">Reconnect YouTube</button>` : ""}
+        ${signedOut ? `<button type="button" class="btn btn-sm" data-reconnect>Reconnect YouTube</button>` : ""}
         <button type="button" class="btn btn-secondary btn-sm" id="trends-again">Try again</button>
         ${signedOut ? `<p class="hint" style="margin-top:14px;">Happens every week? In Google Cloud Console open your project's OAuth consent screen and press "Publish app". Google ends the sign-in of a project in Testing after 7 days.</p>` : ""}</div></div>`;
     state.trendsSignedOut = signedOut;
     root.querySelector("#trends-again").onclick = () => renderTrends(root);
-    root.querySelector("#trends-reconnect")?.addEventListener("click", () => {
-      desktop.openExternal(`${desktop.apiBase}/channel/connect`);
-      showToast("Sign in in the browser, then come back here.");
-    });
     return;
   }
 
@@ -2225,7 +2289,8 @@ async function renderTrends(root) {
               <div class="hint">${esc(v.channel_title)} · ${v.published_at ? new Date(v.published_at).toLocaleDateString() : ""}</div>
               <div class="hint tabular-nums"><strong>${fmtNum(v.view_count)}</strong> views · ${fmtNum(v.like_count)} likes · ${fmtNum(v.comment_count)} comments</div>
               <div class="trend-actions">
-                <button type="button" class="btn btn-secondary btn-sm" data-trend-script="${idx}">Script</button>
+                <button type="button" class="btn btn-sm" data-go="create" data-go-opts="${esc(JSON.stringify({ topic: v.title }))}">Is par video banao</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-trend-script="${idx}">Use its script</button>
               </div>
             </div>
           </div>
@@ -2271,7 +2336,7 @@ async function renderTrends(root) {
   root.querySelectorAll("[data-trend-script]").forEach((btn) => {
     btn.onclick = () => {
       const item = items[Number(btn.getAttribute("data-trend-script"))];
-      navigate("scripts", { prefillUrl: item.watch_url, prefillTitle: item.title });
+      navigate("create", { url: item.watch_url, title: item.title });
     };
   });
   bindPagination(root, "trends", (page) => {
@@ -3614,10 +3679,11 @@ async function renderScriptDetail(root) {
     scheduling: ["uploaded", "scheduled"].includes(script.upload_status),
     learn: run?.stage === "done",
   };
-  const tabs = [["research", "Research"], ["scripting", "Script"], ["creating", "Create"], ["reviewing", "Review"], ["scheduling", "Publish"], ["learn", "Learn"]]
-    .map(([key, label]) => ({ key, label, done: done[key] }));
+  const hasLesson = !!(run?.lesson || (run?.learn?.due || []).length);
+  const tabs = [brief && ["research", "Research"], ["scripting", "Script"], ["creating", "Video"], ["reviewing", "Review"], ["scheduling", "Publish"], hasLesson && ["learn", "Results"]]
+    .filter(Boolean).map(([key, label]) => ({ key, label, done: done[key] }));
   // Reopen on the tab the user was last on; the first time, on the first unfinished step.
-  const activeTab = state.tabs[scope] || (tabs.find((t) => !t.done) || tabs[tabs.length - 1]).key;
+  const activeTab = tabs.find((t) => t.key === state.tabs[scope])?.key || (tabs.find((t) => !t.done) || tabs[tabs.length - 1]).key;
   const checklist = [
     ["Script written", done.scripting, "scripting"],
     ["Video made", done.creating, "creating"],
@@ -3627,11 +3693,6 @@ async function renderScriptDetail(root) {
   ];
 
   root.innerHTML = `
-    <div style="margin-bottom:14px;">
-      ${fromUrl ? `<button type="button" class="btn btn-secondary btn-sm" data-go="library">&larr; Back to Content library</button>`
-        : `<button type="button" class="btn btn-secondary btn-sm" data-go="pipeline" data-go-opts='{"pipelineTab":"all"}'>&larr; Back to Pipeline</button>`}
-    </div>
-
     <div class="page-header">
       <div style="min-width:0;flex:1;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
@@ -3643,7 +3704,7 @@ async function renderScriptDetail(root) {
         <p class="page-subtitle tabular-nums" id="sd-subtitle">${words} words · ~${estSec(150)}s read · Updated ${fmtDate(script.updated_at)}</p>
       </div>
       <div class="page-actions" style="align-items:center;">
-        ${!fromUrl && script.kind === "short" && words && !script.youtube_video_id && !(runActive && ["running", "ready"].includes(run.status)) ? directorButton(script.id, "Edit look and music") : ""}
+        ${!fromUrl && script.kind === "short" && words && !script.youtube_video_id && !(runActive && ["running", "ready"].includes(run.status)) ? directorButton(script.id, "Edit voice, look and music") : ""}
         <button type="button" class="btn btn-secondary btn-sm" id="sd-copy">Copy script</button>
         <button type="button" class="btn btn-ghost-danger btn-sm" id="sd-delete">Delete</button>
         <button type="button" class="btn btn-sm" id="sd-save-top">Save changes</button>
@@ -3665,7 +3726,7 @@ async function renderScriptDetail(root) {
 
     ${tabBarHtml(scope, tabs, activeTab)}
 
-    ${tabPanelHtml(scope, "research", activeTab, "Step 1. What the video is about: the angle, the hook and the key points the script is built on.", `
+    ${tabPanelHtml(scope, "research", activeTab, "What the video is about: the angle, the hook and the key points the script is built on.", `
       <div class="card card-pad">
         ${brief ? `
           <h2 class="card-title" style="margin-bottom:10px;">Research brief</h2>
@@ -3682,7 +3743,7 @@ async function renderScriptDetail(root) {
       </div>
       ${nextTabButton("scripting", "Next: Script")}`)}
 
-    ${tabPanelHtml(scope, "scripting", activeTab, "Step 2. Write or paste what will be said. For a Short aim for about 110-150 words (45-60 seconds). Save when you are happy.", `
+    ${tabPanelHtml(scope, "scripting", activeTab, "Write or paste what will be said. For a Short aim for about 110-150 words (45-60 seconds). Save when you are happy.", `
       <div class="profile-grid">
         <div class="stack-col">
         <div class="card card-pad" style="margin-bottom:0;">
@@ -3704,7 +3765,7 @@ async function renderScriptDetail(root) {
           </div>
         </form>
         </div>
-          ${nextTabButton("creating", "Next: Create")}
+          ${nextTabButton("creating", "Next: Video")}
         </div>
         <div class="stack-col">
         <div class="card card-pad">
@@ -3733,7 +3794,7 @@ async function renderScriptDetail(root) {
         </div>
       </div>`)}
 
-    ${tabPanelHtml(scope, "creating", activeTab, "Step 3. Make the video, then the thumbnail and the YouTube title text.", `
+    ${tabPanelHtml(scope, "creating", activeTab, "Make the video, then the thumbnail and the YouTube title text.", `
       <div class="card card-pad">
         <h2 class="card-title" style="margin-bottom:4px;display:flex;align-items:center;gap:8px;">${icon(isFacecam ? "mic" : "sparkles")}${isFacecam ? "Made with your facecam" : "Made as an AI video"}</h2>
         <p class="hint" style="margin-bottom:12px;">${isFacecam
@@ -3819,7 +3880,7 @@ async function renderScriptDetail(root) {
         </div>
       </div>`)}
 
-    ${tabPanelHtml(scope, "reviewing", activeTab, "Step 4. Check everything before it goes out: watch the video, tick the checklist, run the copyright check.", `
+    ${tabPanelHtml(scope, "reviewing", activeTab, "Check everything before it goes out: watch the video, tick the checklist, run the copyright check.", `
       <div class="profile-grid">
         <div class="stack-col">
           ${script.output_path ? `
@@ -3833,7 +3894,7 @@ async function renderScriptDetail(root) {
             <video controls src="file://${encodeURI(script.output_path)}" style="width:100%;max-height:360px;border-radius:10px;background:#000;"></video>
             <div class="hint" style="margin-top:8px;word-break:break-all;"><code>${esc(script.output_path)}</code></div>
           </div>
-        ` : `<div class="card card-pad"><div class="empty-state">${emptyIcon("film")}<h3>No video yet</h3><p class="hint">Make it in the Create tab first.</p><button type="button" class="btn btn-sm" data-tab-go="creating">Go to Create</button></div></div>`}
+        ` : `<div class="card card-pad"><div class="empty-state">${emptyIcon("film")}<h3>No video yet</h3><p class="hint">Make it in the Video tab first.</p><button type="button" class="btn btn-sm" data-tab-go="creating">Go to Video</button></div></div>`}
           ${nextTabButton("scheduling", "Next: Publish")}
         </div>
         <div class="stack-col">
@@ -3857,7 +3918,7 @@ async function renderScriptDetail(root) {
         </div>
       </div>`)}
 
-    ${tabPanelHtml(scope, "scheduling", activeTab, "Step 5. Pick who can see it, then upload now or schedule it. Nothing is sent to YouTube until you press a button here.", `
+    ${tabPanelHtml(scope, "scheduling", activeTab, "Pick who can see it, then upload now or schedule it. Nothing is sent to YouTube until you press a button here.", `
       <div class="profile-grid">
         <div class="stack-col">
           <div class="card card-pad">
@@ -3899,7 +3960,7 @@ async function renderScriptDetail(root) {
                   <button type="button" class="btn btn-secondary btn-sm" data-go="calendar">Calendar</button>
                 </div>
                 <span class="hint" style="font-size:11.5px;">Uploads as Private and auto-publishes at this time${script.youtube_video_id ? " (updates existing YouTube video)" : ""}.</span>
-              </div>` : `<div class="empty-state" style="padding:18px;">Make the video first (Create tab). <button type="button" class="btn btn-sm" data-tab-go="creating" style="margin-left:8px;">Go to Create</button></div>`}
+              </div>` : `<div class="empty-state" style="padding:18px;">Make the video first. <button type="button" class="btn btn-sm" data-tab-go="creating" style="margin-left:8px;">Go to Video</button></div>`}
           </div>
         </div>
         ${adoptBtn && !done.scheduling ? `<div class="stack-col">
@@ -3910,9 +3971,9 @@ async function renderScriptDetail(root) {
           </div>
         </div>` : ""}
       </div>
-      ${nextTabButton("learn", "Next: Learn")}`)}
+      ${hasLesson ? nextTabButton("learn", "Next: Results") : ""}`)}
 
-    ${tabPanelHtml(scope, "learn", activeTab, "Step 6. How the video did, and what to try next time.", `
+    ${tabPanelHtml(scope, "learn", activeTab, "How the video did, and what to try next time.", `
       <div class="card card-pad">
         ${run?.lesson ? lessonHtml(run.lesson, run.performance) : `<p class="hint">After the video is published, the pipeline reads its views at 24 hours and 7 days and writes what worked here.</p>`}
         ${(run?.learn?.due || []).length ? `<div style="margin-top:12px;">${run.learn.due.map((d) => `
@@ -3925,7 +3986,9 @@ async function renderScriptDetail(root) {
       </div>`)}
     `;
 
-  bindTabs(root, scope);
+  const showStep = (key) => { if (root.isConnected) setCrumb({ title: script.title, step: tabs.find((t) => t.key === key)?.label }); };
+  bindTabs(root, scope, showStep);
+  showStep(activeTab);
   bindPipelineActions(root, () => renderScriptDetail(root));
   const titleEl = document.getElementById("sd-title");
   const textEl = document.getElementById("sd-text");
@@ -4101,7 +4164,8 @@ async function renderScriptDetail(root) {
     if (!window.confirm("Delete this script permanently?")) return;
     await api(`/api/scripts/${script.id}`, { method: "DELETE" });
     showToast("Script deleted");
-    navigate("pipeline", { pipelineTab: "all" });
+    await navigate("pipeline");
+    forget("activeScriptId", script.id);
   };
 }
 
@@ -4140,7 +4204,7 @@ async function uploadTake(id, blob, name, cuts = null) {
   await api(`/api/record/${id}/upload`, { method: "POST", body: form });
   state.unsavedRecording = false;
   showToast("Got it. Editing your video now");
-  navigate("pipeline", { pipelineTab: "all" });
+  navigate("pipeline");
 }
 
 // ---------- Optional edit page ("director" in code): format, look, voice, music and files of one video ----------
@@ -4163,6 +4227,7 @@ async function renderDirector(root) {
 
 function drawDirector(root, base, { script, brief: b }, busy) {
   const id = script.id;
+  setCrumb({ title: script.title });
   const option = (key, ic, title, points) => `
     <button type="button" class="start-card director-option ${b.format === key ? "active" : ""}" data-format="${key}" aria-pressed="${b.format === key}">
       <span class="start-icon">${icon(ic, 22)}</span>
@@ -4174,7 +4239,6 @@ function drawDirector(root, base, { script, brief: b }, busy) {
   root.innerHTML = `
     <div class="page-header">
       <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(script.title)}</h1><p class="page-subtitle tabular-nums">${script.word_count} words · about ${script.estimated_seconds}s · Tone: ${esc(b.tone)}</p></div>
-      <button type="button" class="btn btn-secondary btn-sm" data-go="script-detail" data-go-opts='{"scriptId":${id}}'>Script details</button>
     </div>
     <details class="card director-script" ${b.format ? "" : "open"}>
       <summary>Script</summary>
@@ -4282,7 +4346,7 @@ function drawDirector(root, base, { script, brief: b }, busy) {
       try {
         await api(`${base}/make`, { method: "POST" });
         showToast("Making your video");
-        navigate("pipeline", { pipelineTab: "all" });
+        navigate("pipeline");
       } catch (err) { showToast(err.message, true); make.disabled = false; }
     };
     return;
@@ -4305,10 +4369,10 @@ function drawDirector(root, base, { script, brief: b }, busy) {
 
 async function renderRecordSession(root) {
   const { asset, lines, voice_language } = await api(`/api/record/${state.activeRecordId}`);
+  if (root.isConnected) setCrumb({ title: asset.title });
   root.innerHTML = `
     <div class="page-header">
       <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(asset.title)}</h1><p class="page-subtitle">Say the blue words. They turn green when the app hears them.</p></div>
-      <button class="btn btn-secondary btn-sm" data-go="director" data-go-opts='{"directorId":${asset.id}}'>&larr; Back</button>
     </div>
     <div class="split">
       <div class="card card-pad" style="text-align:center;">
@@ -4657,6 +4721,7 @@ async function renderSettings(root) {
     <div class="card" id="sys-card"></div>
     <div class="card" id="ai-card"></div>
     <div class="card card-pad" id="voice-card"></div>
+    ${reconnectHtml()}
     <div class="card card-pad" id="yt-card"></div>
 
     <div class="card card-pad">
@@ -4769,7 +4834,7 @@ function ideaRowsHtml(ideas) {
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         ${i.status !== "approved" ? `<button type="button" class="btn btn-secondary btn-sm" data-idea-decide="${esc(i.id)}" data-status="approved">Approve</button>` : ""}
         <button type="button" class="btn btn-secondary btn-sm" data-idea-decide="${esc(i.id)}" data-status="rejected">Reject</button>
-        <button type="button" class="btn btn-sm" data-idea-make="${esc(i.id)}">Make this video</button>
+        <button type="button" class="btn btn-sm" data-idea-make="${esc(i.id)}">Is par video banao</button>
       </div>
     </div>`).join("");
 }
@@ -4855,7 +4920,7 @@ async function renderStrategy(root) {
       </div>
       <div id="competitor-out"><p class="hint">Scan your competitors to see what titles and hooks work for them.</p></div>
     </div>`) + tabPanelHtml("strategy", "ideas", stActive,
-    "Step 3. Ranked video ideas. The coloured label shows what backs each idea. Approve or reject; Make this video sends it to the Pipeline.", `
+    "Step 3. Ranked video ideas. The coloured label shows what backs each idea. Press Is par video banao to make one.", `
     <div class="card card-pad">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <h2 class="card-title">Video ideas</h2>
@@ -4925,13 +4990,8 @@ async function renderStrategy(root) {
       };
     });
     listEl.querySelectorAll("[data-idea-make]").forEach((b) => {
-      b.onclick = async () => {
-        b.disabled = true;
-        try {
-          await api("/api/pipeline", { method: "POST", body: JSON.stringify({ idea_id: Number(b.getAttribute("data-idea-make")) }) });
-          navigate("pipeline", { pipelineTab: "all" });
-        } catch (err) { showToast(err.message, true); b.disabled = false; }
-      };
+      const idea = ideas.find((i) => String(i.id) === b.dataset.ideaMake);
+      b.onclick = () => navigate("create", { topic: idea.title, ideaId: idea.id });
     });
   };
   const loadIdeas = async () => {
@@ -4958,12 +5018,13 @@ async function renderStrategy(root) {
   };
 }
 
-// ---------- Pipeline: every video, AI-made or your own, on the same six steps ----------
+// ---------- Videos: every video, AI-made or your own, on the same six steps ----------
 const PIPELINE_STEPS = ["research", "script", "production", "review", "publish", "learn"];
+const STEP_NAMES = { research: "Research", script: "Script", production: "Video", review: "Review", publish: "Publish", learn: "Results" };
 const PIPE_STATUS_CLS = {
   done: "status-done", published: "status-done", scheduled: "status-done",
   failed: "status-failed", blocked: "status-failed", running: "status-running", paused: "status-paused",
-  ready: "status-queued", waiting: "status-queued", awaiting_choice: "status-queued", awaiting_approval: "status-queued", needs_review: "status-queued",
+  ready: "status-queued", waiting: "status-queued", awaiting_choice: "status-queued", awaiting_approval: "status-queued", needs_review: "status-queued", ready_to_upload: "status-done",
 };
 const PIPE_CONFIRM = {
   approve: "Approve this video for publishing?\n\nThis lets the pipeline upload it to YouTube (visibility per the asset's setting, private by default).",
@@ -4972,7 +5033,7 @@ const PIPE_CONFIRM = {
 };
 const PIPE_FILTERS = {
   all: ["All", () => true],
-  needs_you: ["Needs you", (i) => i.needs_you],
+  needs_you: ["Aapka kaam baaki", (i) => i.needs_you],
   drafts: ["Drafts", (i) => i.status === "draft"],
   in_progress: ["In progress", (i) => ["ready", "running", "waiting", "paused"].includes(i.status) && !["learn", "done"].includes(i.stage)],
   published: ["Published", (i) => ["learn", "done"].includes(i.stage)],
@@ -4991,7 +5052,7 @@ function pipelineStepperHtml(stage, status) {
   const cur = PIPELINE_STEPS.indexOf(stage);
   return `<div class="stepper">${PIPELINE_STEPS.map((name, idx) => {
     const cls = stage === "done" || idx < cur ? "done" : idx === cur ? `current ${esc(status)}` : "";
-    return `<span class="step-pill ${cls}">${name}</span>`;
+    return `<span class="step-pill ${cls}">${STEP_NAMES[name]}</span>`;
   }).join("")}</div>`;
 }
 
@@ -5045,6 +5106,7 @@ function directorButton(id, label) {
 }
 
 function pipelineItemHtml(i) {
+  const act = (name, ic, label, cls = "", size = 15) => `<button type="button" class="${cls}" data-row-act="${name}" data-id="${esc(i.asset_id)}">${icon(ic, size)}${label}</button>`;
   return `
     <div class="pipe-item ${i.needs_you ? "needs-you" : ""}">
       ${i.thumbnail_path
@@ -5056,22 +5118,35 @@ function pipelineItemHtml(i) {
             ? `<button type="button" class="pipe-title link-btn" data-pipe-open="${esc(i.asset_id)}" title="${esc(i.title)}">${esc(i.title)}</button>`
             : `<strong class="pipe-title" title="${esc(i.title)}">${esc(i.title)}</strong>`}
           ${pipelineStatusHtml(i.status)}
-          <span class="badge ${i.mode === "auto" ? "badge-blue" : ""}">${i.mode === "auto" ? "Started by AI" : "Made by you"}</span>
         </div>
         ${pipelineStepperHtml(i.stage, i.status)}
         ${i.hold ? `<p class="hint">${esc(i.hold)}</p>` : ""}
-        ${i.error ? `<p class="hint" style="color:var(--red);">${esc(i.error)}</p>` : ""}
+        ${i.error && i.status !== "ready_to_upload" ? `<p class="hint" style="color:var(--red);">${esc(i.error)}</p>` : ""}
         ${i.lesson ? lessonHtml(i.lesson, i.performance) : ""}
         <div class="idea-actions" style="justify-content:flex-start;margin-top:10px;">
-          ${directable(i) ? directorButton(i.asset_id, i.status === "awaiting_choice" ? "Choose AI or Facecam" : i.source_type === "facecam_recording" && i.status === "blocked" ? "Record or upload" : "Edit look and music") : ""}
+          ${directable(i) ? directorButton(i.asset_id, i.status === "awaiting_choice" ? "Choose AI or Facecam" : i.source_type === "facecam_recording" && i.status === "blocked" ? "Record or upload" : "Edit voice, look and music") : ""}
           ${i.asset_id ? `<button type="button" class="btn btn-secondary btn-sm" data-pipe-open="${esc(i.asset_id)}">${icon("eye", 14)}Open</button>` : ""}
-          ${i.mode === "auto" && i.run_id ? pipelineActionsHtml(i.run_id, i.stage, i.status) : ""}
+          ${i.mode === "auto" && i.run_id ? pipelineActionsHtml(i.run_id, i.stage, i.status, !i.asset_id) : ""}
+          ${i.asset_id && i.status !== "running" ? act("delete", "trash", "Delete", "btn btn-ghost-danger btn-sm", 14) : ""}
+          ${i.asset_id ? `<details class="row-menu">
+            <summary class="btn btn-secondary btn-sm">More</summary>
+            <div class="row-menu-list">
+              ${i.output_path ? act("publish", "send", "Upload or schedule") : ""}
+              ${i.output_path ? act("check", "shield", "Run copyright check") : ""}
+              ${i.output_path ? `<button type="button" data-open="${esc(i.output_path.replace(/\/[^/]*$/, ""))}">${icon("folder", 15)}Open folder</button>` : ""}
+              ${i.run_id ? "" : `<button type="button" data-pipe-act="adopt" data-id="${esc(i.asset_id)}">${icon("sparkles", 15)}Let the pipeline finish it</button>`}
+              ${i.status === "running" ? "" : `<hr />
+              ${i.run_id ? `<button type="button" class="danger" data-pipe-act="delete" data-id="${esc(i.run_id)}">${icon("trash", 15)}Remove from Pipeline steps, keep video</button>` : ""}
+              ${i.output_path ? act("delete-files", "trash", "Delete + files", "danger") : ""}`}
+            </div>
+          </details>` : ""}
         </div>
       </div>
     </div>`;
 }
 
-// Filter chips + list from state.pipelineData; the search box is left alone so it keeps focus while polling.
+const PIPELINE_PAGE_SIZE = 10;
+// Filter chips + one page of the list, from state.pipelineData.
 function drawPipelineList(root) {
   const list = root.querySelector("#pipeline-list");
   const data = state.pipelineData;
@@ -5080,170 +5155,231 @@ function drawPipelineList(root) {
   const filters = root.querySelector("#pipeline-filters");
   filters.innerHTML = Object.entries(PIPE_FILTERS).map(([k, [label]]) => `
     <button type="button" class="range-pill ${state.pipelineFilter === k ? "active" : ""}" data-pipe-filter="${k}" aria-pressed="${state.pipelineFilter === k}">${label} <span class="tabular-nums">${fmtNum(counts[k])}</span></button>`).join("");
-  filters.querySelectorAll("[data-pipe-filter]").forEach((b) => { b.onclick = () => { state.pipelineFilter = b.dataset.pipeFilter; drawPipelineList(root); }; });
+  filters.querySelectorAll("[data-pipe-filter]").forEach((b) => { b.onclick = () => { state.pipelineFilter = b.dataset.pipeFilter; state.pipelinePage = 1; drawPipelineList(root); }; });
   const q = state.pipelineQuery.toLowerCase();
   const items = data.items.filter((i) => PIPE_FILTERS[state.pipelineFilter][1](i) && (!q || String(i.title).toLowerCase().includes(q)));
-  list.innerHTML = items.length
-    ? items.map(pipelineItemHtml).join("")
+  const total_pages = Math.max(1, Math.ceil(items.length / PIPELINE_PAGE_SIZE));
+  const page = state.pipelinePage = Math.min(state.pipelinePage, total_pages);
+  const shown = items.slice((page - 1) * PIPELINE_PAGE_SIZE, page * PIPELINE_PAGE_SIZE);
+  list.innerHTML = shown.length
+    ? `${shown.map(pipelineItemHtml).join("")}
+      ${renderPagination({ total: items.length, total_pages, page, page_size: PIPELINE_PAGE_SIZE, has_prev: page > 1, has_next: page < total_pages }, "videos")}`
     : data.items.length
       ? `<div class="empty-state">${emptyIcon("film")}<h3>Nothing matches</h3><p class="hint">Try another filter or search.</p></div>`
-      : `<div class="empty-state">${emptyIcon("sparkles")}<h3>No videos yet</h3><p class="hint" style="margin-bottom:12px;">Start one from a topic, your own script or a sample.</p><button type="button" class="btn btn-sm" data-tab-go="new">${icon("plus", 14)}New video</button></div>`;
-  bindPipelineActions(list, () => renderPipeline(root));
+      : `<div class="empty-state">${emptyIcon("sparkles")}<h3>No videos yet</h3><p class="hint" style="margin-bottom:12px;">Start one from a topic or your own script.</p><button type="button" class="btn btn-sm" data-go="create">${icon("plus", 14)}New video</button></div>`;
+  if (!shown.length) return;
+
+  const reload = () => { state.pipelineData = null; return renderPipeline(root); };
+  bindPipelineActions(list, reload);
+  bindPagination(list, "videos", (n) => { state.pipelinePage = n; drawPipelineList(root); window.scrollTo(0, 0); });
   list.querySelectorAll("[data-pipe-open]").forEach((b) => { b.onclick = () => navigate("script-detail", { scriptId: Number(b.dataset.pipeOpen) }); });
-  bindTabs(root, "pipeline");
+  bindRowMenus(list);
+  bindOpenButtons(list);
+  list.querySelectorAll("[data-row-act]").forEach((b) => {
+    b.onclick = async () => {
+      const id = Number(b.dataset.id), act = b.dataset.rowAct;
+      const item = shown.find((i) => i.asset_id === id);
+      b.closest("details")?.removeAttribute("open");
+      if (act === "publish") {
+        state.tabs[`script-${id}`] = "scheduling";
+        return navigate("script-detail", { scriptId: id });
+      }
+      if (act !== "check" && !confirmDelete(act === "delete-files", `"${item.title}"`)) return;
+      b.disabled = true;
+      try {
+        if (act === "check") {
+          const res = await api(`/api/calendar/check/${id}`, { method: "POST" });
+          showToast(res.asset?.copyright_check?.status === "clear" ? "Copyright check is clear." : "The copyright check flagged this video.");
+        } else {
+          if (item.run_id) await api(`/api/pipeline/${item.run_id}`, { method: "DELETE" }); // a waiting run would keep the video locked
+          reportDeletes(await api("/api/library/delete", { method: "POST", body: JSON.stringify({ ids: [id], delete_files: act === "delete-files" }) }));
+          forget("activeScriptId", id);
+        }
+      } catch (err) { showToast(err.message, true); }
+      reload();
+    };
+  });
 }
 
-const PIPELINE_EXPLAINER = [
-  ["Research", "AI plans the video: angle, hook and key points, using your Strategy and what worked before."],
-  ["Script", "Writes the 110-150 word spoken script (or pulls it from a reference video)."],
-  ["Production", "Picks the look, voice, music and clips and makes the AI video. For Facecam it waits for your recording, then edits it."],
-  ["Review", "Runs the copyright check. If it is clear, the run STOPS and waits for you."],
-  ["Publish", "Only after you press Approve: uploads to YouTube (private unless you set otherwise)."],
-  ["Learn", "After 24 hours and 7 days it reads the real stats, compares them to your channel average and saves a lesson."],
-];
-const PIPELINE_EXAMPLE_TOPICS = [
-  "Position sizing: how to risk 1% per options trade",
-  "Why most intraday traders lose money in the first hour",
-  "Backtesting a Nifty strategy in Python: 3 mistakes to avoid",
-  "What is stop-loss and why you should never remove it",
-];
-const formatSelect = (selected) => `<select name="format" aria-label="Video format" style="width:auto;">${options(Object.entries(PLAN_FORMATS), selected)}</select>`;
-const NEW_VIDEO_STARTS = [
-  ["topic", "sparkles", "AI makes it from a topic", "It writes the script and makes the video. You approve before upload."],
-  ["own", "edit", "Write your own script", "Paste the words and get an AI video, or read them on camera."],
-  ["sample", "file", "Start from a sample", "A ready script to try voices and visuals."],
-];
-
-// `fresh` builds the page; polling (fresh = false) only refreshes the list so inputs keep focus and text.
+// `fresh` builds the page; polling (fresh = false) redraws the list only when something changed, so focus stays.
 async function renderPipeline(root, fresh = false) {
   const data = await api("/api/pipeline/items");
-  if (!fresh && !root.querySelector("#pipeline-list")) return; // left the page while loading
+  if (!fresh && (!root.querySelector("#pipeline-list") || JSON.stringify(data) === JSON.stringify(state.pipelineData))) return;
   state.pipelineData = data;
   if (fresh) {
-    const active = state.tabs.pipeline || "all";
-    const initUrl = state.prefillUrl || "";
-    const initTitle = state.prefillTitle || "";
-    const initMode = state.defaultScriptCreateAs || "ai_video";
-    state.prefillUrl = "";
-    state.prefillTitle = "";
-    state.defaultScriptCreateAs = "ai_video";
-    const start = state.newVideoStart;
     root.innerHTML = `
-      <div class="page-header"><div><h1 class="page-title">Pipeline</h1><p class="page-subtitle">Videos made from a script, from idea to published. Nothing is uploaded before you approve.</p></div></div>
-      <div class="yt-tabs step-tabs" role="tablist" data-tabs="pipeline">
-        ${[["all", "film", "All videos"], ["new", "plus", "New video"]].map(([k, ic, label]) => `
-          <button type="button" role="tab" class="yt-tab ${k === active ? "active" : ""}" data-tab="${k}" aria-selected="${k === active}">${icon(ic, 15)}${label}</button>`).join("")}
+      <div class="page-header">
+        <div><h1 class="page-title">Pipeline</h1><p class="page-subtitle">Your videos and the step each one is on. Nothing is uploaded before you approve.</p></div>
+        <div class="page-actions">
+          <button type="button" class="btn" data-go="create">${icon("plus")}New video</button>
+        </div>
       </div>
-      ${tabPanelHtml("pipeline", "all", active, "", `
-        <div class="card">
-          <div class="pipe-toolbar">
-            <div class="range-bar" id="pipeline-filters" role="group" aria-label="Filter videos"></div>
-            <input type="search" id="pipe-search" value="${esc(state.pipelineQuery)}" placeholder="Search videos…" aria-label="Search videos" />
+      <div class="card">
+        <div class="pipe-toolbar"><div class="range-bar" id="pipeline-filters" role="group" aria-label="Filter videos"></div></div>
+        <div id="pipeline-list"></div>
+      </div>`;
+  }
+  drawPipelineList(root);
+}
+
+// ---------- Create: pick AI video or Facecam, then give a topic or your own script ----------
+const CREATE_FORMATS = [
+  ["ai_video", "sparkles", "AI video", "Give a topic. The app writes the script, speaks it and makes the whole video."],
+  ["facecam", "mic", "Facecam", "You read the script on camera, or upload a video you have. The app edits it."],
+];
+
+function renderCreate(root) {
+  const c = state.create;
+  if (!c.format) {
+    root.innerHTML = `
+      <div class="page-header"><div><h1 class="page-title">What do you want to make?</h1><p class="page-subtitle">Choose one. You see and approve every video before it goes to YouTube.</p></div></div>
+      ${reconnectHtml()}
+      <div class="start-grid create-two">${CREATE_FORMATS.map(([key, ic, name, what]) => `
+        <button type="button" class="start-card" data-format="${key}"><span class="start-icon">${icon(ic, 22)}</span><strong>${name}</strong><span class="hint">${what}</span></button>`).join("")}
+      </div>`;
+    root.querySelectorAll("[data-format]").forEach((b) => {
+      b.onclick = () => navigate("create", { createAs: b.dataset.format, topic: c.topic, ideaId: c.ideaId, url: c.url, title: c.title });
+    });
+    return;
+  }
+
+  const name = CREATE_FORMATS.find(([key]) => key === c.format)[2];
+  const own = c.start === "own";
+  setCrumb({ step: name });
+  root.innerHTML = `
+    <div class="page-header"><div><h1 class="page-title">${own ? "Your script" : "What is the video about?"}</h1>
+      <p class="page-subtitle">${own ? "Paste the words, or take them from a video link." : c.format === "facecam" ? "The app writes the script. Then you read it on camera." : "The app writes the script and makes the video. Then you check it."}</p></div></div>
+    ${reconnectHtml()}
+    <div class="card card-pad create-box">
+      ${own ? `
+        <form class="form" id="script-form">
+          <div class="field"><label class="field-label" for="script-title">Title</label><input type="text" id="script-title" name="title" value="${esc(c.title)}" placeholder="Optional" /></div>
+          <div class="field">
+            <label class="field-label" for="script-input"><span>Script</span><span id="script-wc" class="hint" role="status"></span></label>
+            <textarea name="script_text" id="script-input" rows="9">${esc(c.script || "")}</textarea>
           </div>
-          <div id="pipeline-list"></div>
-        </div>`)}
-      ${tabPanelHtml("pipeline", "new", active, "", `
-        <div class="start-grid">
-          ${NEW_VIDEO_STARTS.map(([k, ic, title, desc]) => `
-            <button type="button" class="start-card ${k === start ? "active" : ""}" data-start="${k}" aria-pressed="${k === start}">
-              <span class="start-icon">${icon(ic, 20)}</span><strong>${title}</strong><span class="hint">${desc}</span>
-            </button>`).join("")}
-        </div>
-        <p class="hint" style="margin-bottom:16px;">Need ideas? <button type="button" class="link-btn" id="pipe-ideas">Open Strategy ideas</button>; "Make this video" there starts a pipeline run.</p>
-        <div data-start-panel="topic" ${start === "topic" ? "" : "hidden"}>
-          <div class="card card-pad">
-            <h2 class="card-title" style="margin-bottom:10px;">Start from a topic</h2>
-            <form id="pipeline-form" style="display:flex;gap:10px;flex-wrap:wrap;">
-              <input type="text" id="pipeline-topic" placeholder="Topic, e.g. ${esc(PIPELINE_EXAMPLE_TOPICS[0])}" aria-label="Topic" style="flex:1;min-width:220px;" />
-              ${formatSelect("ai_video")}
-              <select id="pipeline-lang" aria-label="Script and voice language" style="width:auto;">${options([["", "Language: same as topic"], ...PLAN_LANGUAGES], "")}</select>
-              <button type="submit" class="btn btn-sm">${icon("play", 14)}Start pipeline</button>
-            </form>
-            <div style="margin-top:10px;"><span class="hint">Try an example (click to fill, then Start):</span>
-              <div class="chip-list" style="margin-top:6px;">
-                ${PIPELINE_EXAMPLE_TOPICS.map((t) => `<button type="button" class="keyword-chip" data-example-topic="${esc(t)}" style="cursor:pointer;">${esc(t)}</button>`).join("")}
-              </div>
-            </div>
-            <p class="hint" style="margin-top:8px;">Best results: fill the Strategy tab first. Steps 1-4 take a few minutes (a short video render is the slow part).</p>
+          <div class="field"><label class="field-label" for="script-url">Or a YouTube link to take the script from</label><input type="url" id="script-url" name="video_url" value="${esc(c.url)}" placeholder="https://youtube.com/watch?v=..." /></div>
+          <input type="hidden" name="format" value="${c.format}" />
+          <input type="hidden" name="create_as" value="director" />
+          <div class="idea-actions" style="justify-content:flex-start;">
+            <button type="submit" class="btn">${icon("play", 14)}${c.format === "facecam" ? "Next: record" : "Make my video"}</button>
+            <button type="button" class="link-btn" data-start="topic">I only have a topic</button>
           </div>
-          <div class="card card-pad">
-            <h2 class="card-title" style="margin-bottom:4px;">How it works</h2>
-            <p class="hint" style="margin-bottom:10px;">Six steps run on their own. <strong>Nothing is uploaded until you press Approve.</strong> You can leave the app open; it resumes after a restart.</p>
-            <ol style="margin:0;padding-left:20px;display:grid;gap:6px;">
-              ${PIPELINE_EXPLAINER.map(([n, d]) => `<li><strong>${esc(n)}</strong> <span class="hint">${esc(d)}</span></li>`).join("")}
-            </ol>
+        </form>` : `
+        <form class="form" id="topic-form">
+          <div class="field">
+            <label class="field-label" for="create-topic">Topic</label>
+            <textarea id="create-topic" rows="2" required maxlength="300" placeholder="e.g. Docker kya hai aur Python project me kaise use kare">${esc(c.topic)}</textarea>
           </div>
-        </div>
-        <div data-start-panel="own" ${start === "own" ? "" : "hidden"}>
-          <div class="card card-pad" style="max-width:740px;">
-            <form class="form" id="script-form">
-              <div class="field"><label class="field-label" for="script-title">Title</label><input type="text" id="script-title" name="title" value="${esc(initTitle)}" placeholder="Optional" /></div>
-              <div class="field">
-                <label class="field-label" for="script-input"><span>Script</span><span id="script-wc" class="hint">0 words</span></label>
-                <textarea name="script_text" id="script-input" rows="7" placeholder="Leave empty if extracting from a video URL below"></textarea>
-              </div>
-              <div class="field"><label class="field-label" for="script-url">...or extract from reference video URL</label><input type="url" id="script-url" name="video_url" value="${esc(initUrl)}" placeholder="https://youtube.com/watch?v=..." /></div>
-              <div class="field"><span class="field-label">Make it as</span>${formatSelect(initMode)}</div>
-              <input type="hidden" name="create_as" value="director" />
-              <button type="submit" class="btn">${icon("film")}Make video</button>
-            </form>
+          <div class="field"><label class="field-label" for="create-lang">Language of the script and voice</label>
+            <select id="create-lang">${options([["", "Same as the topic"], ...PLAN_LANGUAGES], c.language || "")}</select></div>
+          <div class="idea-actions" style="justify-content:flex-start;">
+            <button type="submit" class="btn">${icon("play", 14)}${c.format === "facecam" ? "Write my script" : "Make my video"}</button>
+            <button type="button" class="btn btn-secondary" id="btn-ideas" aria-expanded="false" aria-controls="idea-panel">${icon("sparkles", 14)}Idea do</button>
+            <button type="button" class="link-btn" data-start="own">I have my own script</button>
           </div>
-        </div>
-        <div data-start-panel="sample" ${start === "sample" ? "" : "hidden"}>
-          <div class="card card-pad" id="samples-card"></div>
-        </div>`)}`;
-    bindTabs(root, "pipeline");
+        </form>`}
+    </div>
+    ${own ? `<details class="card create-box"><summary>Try it with a sample script</summary><div class="card-body" id="samples-card"></div></details>`
+      : `<div class="card card-pad create-box" id="idea-panel" hidden></div>`}`;
+
+  root.querySelector("[data-start]").onclick = (e) => { c.start = e.currentTarget.dataset.start; renderCreate(root); };
+  if (own) {
+    const form = root.querySelector("#script-form"), wc = root.querySelector("#script-wc");
+    const remember = () => {
+      c.title = form.title.value; c.script = form.script_text.value; c.url = form.video_url.value;
+      const words = c.script.trim() ? c.script.trim().split(/\s+/).length : 0;
+      wc.textContent = `${words} words · about ${Math.round((words / 150) * 60)}s`;
+    };
+    form.oninput = remember;
+    remember();
     renderSamplesCard(root.querySelector("#samples-card"));
-
-    root.querySelectorAll("[data-start]").forEach((b) => {
-      b.onclick = () => {
-        state.newVideoStart = b.dataset.start;
-        root.querySelectorAll("[data-start]").forEach((c) => {
-          c.classList.toggle("active", c === b);
-          c.setAttribute("aria-pressed", String(c === b));
-        });
-        root.querySelectorAll("[data-start-panel]").forEach((p) => { p.hidden = p.dataset.startPanel !== b.dataset.start; });
-      };
-    });
-    root.querySelector("#pipe-ideas").onclick = () => { state.tabs.strategy = "ideas"; navigate("strategy"); };
-    root.querySelector("#pipe-search").oninput = (e) => { state.pipelineQuery = e.target.value.trim(); drawPipelineList(root); };
-
-    root.querySelectorAll("[data-example-topic]").forEach((b) => {
-      b.onclick = () => { const i = root.querySelector("#pipeline-topic"); i.value = b.getAttribute("data-example-topic"); i.focus(); };
-    });
-    root.querySelector("#pipeline-form").onsubmit = async (e) => {
+    form.onsubmit = async (e) => {
       e.preventDefault();
-      const input = root.querySelector("#pipeline-topic");
-      const topic = input.value.trim();
-      if (!topic) return;
+      const btn = form.querySelector("[type=submit]");
+      btn.disabled = true;
       try {
-        await api("/api/pipeline", { method: "POST", body: JSON.stringify({ topic, format: e.target.elements.format.value, language: root.querySelector("#pipeline-lang").value }) });
-        input.value = "";
-        root.querySelector('[data-tab="all"]')?.click();
-        await renderPipeline(root);
-      } catch (err) { showToast(err.message, true); }
-    };
-
-    const box = root.querySelector("#script-input");
-    const wc = root.querySelector("#script-wc");
-    box.oninput = () => {
-      const words = box.value.trim() ? box.value.trim().split(/\s+/).length : 0;
-      wc.textContent = `${words} words · ~${Math.round((words / 150) * 60)}s`;
-    };
-    root.querySelector("#script-form").onsubmit = async (e) => {
-      e.preventDefault();
-      try {
-        const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(e.target).entries())) });
+        const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form).entries())) });
         if (res.next_view === "director") { // facecam: the teleprompter needs you now
           state.directorPrefer = "facecam";
           return navigate("director", { directorId: res.asset.id });
         }
         showToast("Making your video");
-        navigate("pipeline", { pipelineTab: "all" });
-      } catch (err) { showToast(err.message, true); }
+        navigate("pipeline");
+      } catch (err) { showToast(err.message, true); btn.disabled = false; }
     };
+    return;
   }
-  drawPipelineList(root);
+
+  const topic = root.querySelector("#create-topic"), panel = root.querySelector("#idea-panel"), ideasBtn = root.querySelector("#btn-ideas");
+  topic.oninput = () => { c.topic = topic.value; c.ideaId = null; }; // edited: no longer the saved idea
+  root.querySelector("#create-lang").onchange = (e) => { c.language = e.target.value; };
+  ideasBtn.onclick = () => {
+    panel.hidden = !panel.hidden;
+    ideasBtn.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) renderIdeaPanel(panel, (title, ideaId) => {
+      topic.value = c.topic = title;
+      c.ideaId = ideaId;
+      topic.focus();
+      window.scrollTo(0, 0);
+    });
+  };
+  root.querySelector("#topic-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const text = topic.value.trim();
+    if (!text) return;
+    const btn = e.target.querySelector("[type=submit]");
+    btn.disabled = true;
+    try {
+      await api("/api/pipeline", { method: "POST", body: JSON.stringify({ topic: text, idea_id: c.ideaId, format: c.format, language: c.language || "" }) });
+      showToast(c.format === "facecam" ? "Writing your script. Press Record or upload when it is ready." : "Making your video. This takes a few minutes.");
+      navigate("pipeline");
+    } catch (err) { showToast(err.message, true); btn.disabled = false; }
+  };
+}
+
+// "Idea do": saved ideas for this channel, and what does well on YouTube. `use(title, ideaId)` fills in the topic.
+function renderIdeaPanel(panel, use) {
+  panel.innerHTML = `
+    <div class="idea-group">
+      <div class="notice-row"><h2 class="card-title">Ideas for your channel</h2><button type="button" class="btn btn-secondary btn-sm" id="idea-new">Find new ideas</button></div>
+      <div id="idea-own"><p class="hint">Loading…</p></div>
+    </div>
+    <div class="idea-group">
+      <h2 class="card-title" style="margin-bottom:10px;">Popular on YouTube</h2>
+      <form id="idea-search" style="display:flex;gap:8px;"><input type="search" aria-label="Search YouTube" placeholder="Search a topic, or leave empty for your niche" /><button type="submit" class="btn btn-secondary btn-sm">Search</button></form>
+      <div id="idea-yt"><p class="hint" style="margin-top:10px;">Loading…</p></div>
+      <button type="button" class="link-btn" data-go="trends" style="margin-top:10px;">See all, with filters</button>
+    </div>`;
+  const show = (el, rows, empty) => {
+    el.innerHTML = rows.length ? rows.map(([title, why], n) => `
+      <div class="idea-row"><div style="flex:1;min-width:220px;"><strong>${esc(title)}</strong><div class="hint">${esc(why)}</div></div>
+        <button type="button" class="btn btn-secondary btn-sm" data-use="${n}">Is par video banao</button></div>`).join("") : `<p class="hint" style="margin-top:10px;">${esc(empty)}</p>`;
+    el.querySelectorAll("[data-use]").forEach((b) => { b.onclick = () => use(rows[b.dataset.use][0], rows[b.dataset.use][2] || null); });
+  };
+  const ownEl = panel.querySelector("#idea-own"), ytEl = panel.querySelector("#idea-yt"), newBtn = panel.querySelector("#idea-new");
+  const showOwn = (ideas) => show(ownEl, ideas.filter((i) => ["suggested", "approved"].includes(i.status)).slice(0, 5).map((i) => [i.title, i.evidence_detail, i.id]), "No ideas yet. Press Find new ideas.");
+  api("/api/strategy/ideas").then((d) => showOwn(d.ideas || [])).catch((err) => show(ownEl, [], err.message));
+  newBtn.onclick = async () => {
+    newBtn.disabled = true;
+    newBtn.textContent = "Thinking… (up to 2 minutes)";
+    try {
+      showOwn((await api("/api/trends/suggest-topics", { method: "POST", body: JSON.stringify({ limit: 10, refresh: true }) })).ideas || []);
+    } catch (err) { showToast(err.message, true); }
+    newBtn.disabled = false;
+    newBtn.textContent = "Find new ideas";
+  };
+  const popular = async (q) => {
+    try {
+      const d = await api(`/api/trends?${new URLSearchParams({ mode: q ? "search" : "niche", q, kind: "all", order: "viewCount", region: state.trendsRegion, refresh: "false", page: "1", page_size: "6" })}`);
+      show(ytEl, (d.items || []).map((v) => [v.title, `${v.channel_title} · ${fmtNum(v.view_count)} views`]), !d.connected ? "Connect YouTube in Settings to see this." : d.needs_query ? "Type a topic and press Search." : "Nothing found. Try another word.");
+    } catch (err) {
+      show(ytEl, [], err.message);
+      if (/reconnect/i.test(err.message)) ytEl.insertAdjacentHTML("beforeend", `<button type="button" class="btn btn-sm" data-reconnect style="margin-top:8px;">Reconnect YouTube</button>`);
+    }
+  };
+  panel.querySelector("#idea-search").onsubmit = (e) => { e.preventDefault(); popular(e.target.querySelector("input").value.trim()); };
+  popular("");
 }
 
 // ---------- Planner: one description becomes a week or month of dated videos ----------
@@ -5253,7 +5389,7 @@ const PLAN_STATUS = { planning: ["Writing topics…", "badge-blue"], failed: ["F
 const PLAN_STATES = {
   planned: ["Planned", ""], late: ["Late: pick a new time", "badge-red"], making: ["Being made", "badge-blue"], record: ["Record yourself", "badge-amber"],
   approve: ["Watch and approve", "badge-amber"], make: ["Make the video", "badge-amber"], blocked: ["Needs a fix", "badge-red"], failed: ["Failed", "badge-red"],
-  scheduled: ["Scheduled on YouTube", "badge-green"], published: ["Published", "badge-green"], removed: ["Deleted in Pipeline", ""],
+  scheduled: ["Scheduled on YouTube", "badge-green"], published: ["Published", "badge-green"], removed: ["Deleted", ""],
 };
 const planDay = (iso) => new Date(iso).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
 const planTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -5269,14 +5405,19 @@ async function renderPlanner(root, fresh = false) {
   root.dataset.seen = seen;
   if (id) return drawPlan(root, data.plan);
   if (fresh) drawPlanForm(root);
-  root.querySelector("#plan-list").innerHTML = data.plans.length ? data.plans.map((p) => `
-    <div class="row-item">
+  root.querySelector("#plans-card").hidden = !data.plans.length;
+  root.querySelector("#plan-list").innerHTML = data.plans.map((p) => {
+    const next = p.items.find((i) => !["published", "scheduled", "removed"].includes(i.state));
+    return `
+    <div class="row-item plan-item" data-go="planner" data-go-opts='{"planId":${p.id}}' role="link" tabindex="0" aria-label="Open plan ${esc(p.title)}">
       <div class="meta" style="flex:1;"><strong>${esc(p.title)}</strong>
-        <div class="hint">${p.items.length ? `${planDay(p.items[0].publish_at)} to ${planDay(p.items.at(-1).publish_at)} · ${p.items.length} videos · ${p.counts.published} published` : esc(p.error || "The AI is choosing topics")}</div></div>
+        <div class="hint">${p.items.length ? `${planDay(p.items[0].publish_at)} to ${planDay(p.items.at(-1).publish_at)}${next ? ` · Next: ${esc(next.title)}` : ""}` : esc(p.error || "The AI is choosing topics")}</div></div>
+      ${p.items.length ? `<div class="plan-progress"><span class="hint tabular-nums">${p.counts.published} of ${p.items.length} published</span>
+        <div class="bar-track"><div class="bar-fill top" style="width:${Math.round((p.counts.published / p.items.length) * 100)}%"></div></div></div>` : ""}
       ${p.counts.needs_you ? `<span class="badge badge-amber">${p.counts.needs_you} need you</span>` : ""}
       ${planBadge(PLAN_STATUS[p.status])}
-      <button type="button" class="btn btn-secondary btn-sm" data-go="planner" data-go-opts='{"planId":${p.id}}'>Open</button>
-    </div>`).join("") : `<div class="empty-state"><h3>No plans yet</h3><p>Describe your first series above.</p></div>`;
+      <span class="plan-chevron" aria-hidden="true">&rsaquo;</span>
+    </div>`; }).join("");
 }
 
 function drawPlanForm(root) {
@@ -5284,26 +5425,40 @@ function drawPlanForm(root) {
   tomorrow.setDate(tomorrow.getDate() + 1);
   root.innerHTML = `
     <div class="page-header"><div><h1 class="page-title">Planner</h1><p class="page-subtitle">Describe a series. The AI picks the topics, and each video is made before its day. You approve every video before it is published.</p></div></div>
-    <form class="card card-pad form" id="plan-form">
-      <div class="field"><label class="field-label" for="plan-desc">What do you want to make?</label>
-        <textarea id="plan-desc" name="description" rows="3" required minlength="3" maxlength="2000" placeholder="e.g. Python tutorial for complete beginners, with small real life examples"></textarea></div>
-      <div class="plan-fields">
-        <div class="field"><label class="field-label" for="plan-length">How long</label><select id="plan-length">${options([[7, "1 week"], [30, "1 month"], ["", "Other"]], 7)}</select></div>
-        <div class="field" id="plan-days-field" hidden><label class="field-label" for="plan-days">Days</label><input type="number" id="plan-days" min="1" max="62" value="7" /></div>
-        <div class="field"><label class="field-label" for="plan-start">Start date</label><input type="date" id="plan-start" required min="${_todayIso()}" value="${_todayIso(tomorrow)}" /></div>
-        <div class="field"><label class="field-label" for="plan-count">Videos a day</label><select id="plan-count">${options([[1, 1], [2, 2], [3, 3]], 1)}</select></div>
-        <div class="field"><label class="field-label" for="plan-format">Format</label><select id="plan-format">${options(Object.entries(PLAN_FORMATS))}</select></div>
-        <div class="field"><label class="field-label" for="plan-language">Language</label><select id="plan-language">${options(PLAN_LANGUAGES)}</select></div>
-        <div class="field"><label class="field-label" for="plan-level">Viewers</label><select id="plan-level">${options([["beginner", "Beginner"], ["intermediate", "Intermediate"], ["advanced", "Advanced"]])}</select></div>
-        <div class="field"><label class="field-label" for="plan-lead">Make each video</label><select id="plan-lead">${options([[1, "1 day before"], [2, "2 days before"], [3, "3 days before"], [7, "1 week before"]], 1)}</select></div>
+    <div class="card card-pad" id="plans-card" hidden><h2 class="card-title" style="margin-bottom:8px;">Your plans</h2><div id="plan-list"></div></div>
+    <form class="card form" id="plan-form" style="gap:0;">
+      <section class="plan-step">
+        <h2 class="card-title">1. What is the series about?</h2>
+        <textarea id="plan-desc" name="description" rows="3" required minlength="3" maxlength="2000" aria-label="What is the series about?" placeholder="e.g. Python tutorial for complete beginners, with small real life examples"></textarea>
+      </section>
+      <section class="plan-step">
+        <h2 class="card-title">2. What kind of videos?</h2>
+        <div class="plan-fields">
+          <div class="field"><label class="field-label" for="plan-format">Format</label><select id="plan-format">${options(Object.entries(PLAN_FORMATS))}</select></div>
+          <div class="field"><label class="field-label" for="plan-language">Language</label><select id="plan-language">${options(PLAN_LANGUAGES)}</select></div>
+          <div class="field"><label class="field-label" for="plan-level">Viewers</label><select id="plan-level">${options([["beginner", "Beginner"], ["intermediate", "Intermediate"], ["advanced", "Advanced"]])}</select></div>
+        </div>
+      </section>
+      <section class="plan-step">
+        <h2 class="card-title">3. When should they go out?</h2>
+        <div class="plan-fields">
+          <div class="field"><label class="field-label" for="plan-start">Start date</label><input type="date" id="plan-start" required min="${_todayIso()}" value="${_todayIso(tomorrow)}" /></div>
+          <div class="field"><label class="field-label" for="plan-length">How long</label><select id="plan-length">${options([[7, "1 week"], [30, "1 month"], ["", "Other"]], 7)}</select></div>
+          <div class="field" id="plan-days-field" hidden><label class="field-label" for="plan-days">Number of days</label><input type="number" id="plan-days" min="1" max="62" value="7" /></div>
+          <div class="field"><label class="field-label" for="plan-count">Videos a day</label><select id="plan-count">${options([[1, 1], [2, 2], [3, 3]], 1)}</select></div>
+        </div>
+        <div class="plan-when">
+          <fieldset class="plan-set"><legend class="field-label">On these days</legend><div class="plan-row">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => `<label class="day-pill"><input type="checkbox" name="weekday" value="${i}" checked /><span>${d}</span></label>`).join("")}</div></fieldset>
+          <fieldset class="plan-set"><legend class="field-label">Publish time</legend><div class="plan-row" id="plan-times"></div></fieldset>
+          <div class="field"><label class="field-label" for="plan-lead">Get each video ready</label><select id="plan-lead">${options([[1, "1 day before"], [2, "2 days before"], [3, "3 days before"], [7, "1 week before"]], 1)}</select></div>
+        </div>
+      </section>
+      <div class="plan-foot">
+        <div><strong id="plan-sum" role="status"></strong><div class="hint">You check the topics first. Nothing is made until you press Start plan.</div></div>
+        <button type="submit" class="btn">${icon("calendar")}Plan my videos</button>
       </div>
-      <fieldset class="plan-set"><legend class="field-label">Publish time</legend><div class="plan-row" id="plan-times"></div></fieldset>
-      <fieldset class="plan-set"><legend class="field-label">Days</legend><div class="plan-row">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => `<label><input type="checkbox" name="weekday" value="${i}" checked /> ${d}</label>`).join("")}</div></fieldset>
-      <p class="hint" id="plan-sum" role="status"></p>
       <div id="plan-alert" role="alert"></div>
-      <div><button type="submit" class="btn">${icon("calendar")}Plan my videos</button></div>
-    </form>
-    <div class="card card-pad"><h2 class="card-title" style="margin-bottom:8px;">Your plans</h2><div id="plan-list"></div></div>`;
+    </form>`;
   const $ = (id) => root.querySelector(`#plan-${id}`);
   const read = () => ({
     description: $("desc").value, start_date: $("start").value, days: Number($("length").value || $("days").value),
@@ -5331,7 +5486,7 @@ function drawPlanForm(root) {
       const { plan } = await api("/api/plans", { method: "POST", body: JSON.stringify(read()) });
       navigate("planner", { planId: plan.id });
     } catch (err) {
-      $("alert").innerHTML = `<div class="notice bad" style="margin:0;">${esc(err.message)}</div>`;
+      $("alert").innerHTML = `<div class="notice bad" style="margin:0 22px 18px;">${esc(err.message)}</div>`;
       save.disabled = false;
     }
   };
@@ -5339,6 +5494,7 @@ function drawPlanForm(root) {
 
 function drawPlan(root, plan) {
   const base = `/api/plans/${plan.id}`;
+  setCrumb({ title: plan.title });
   const weeks = Map.groupBy(plan.items, (i) => i.theme);
   const { all, published, scheduled, needs_you } = plan.counts;
   root.innerHTML = `
@@ -5346,7 +5502,6 @@ function drawPlan(root, plan) {
       <div style="min-width:0;flex:1;"><h1 class="page-title">${esc(plan.title)} ${planBadge(PLAN_STATUS[plan.status])}</h1>
         <p class="page-subtitle">${plan.items.length ? `${planDay(plan.items[0].publish_at)} to ${planDay(plan.items.at(-1).publish_at)} · ${all} videos · ${scheduled} scheduled · ${published} published` : esc(plan.description)}</p></div>
       <div class="page-actions">
-        <button type="button" class="btn btn-secondary btn-sm" data-go="planner">&larr; All plans</button>
         ${plan.status === "draft" ? `<button type="button" class="btn btn-secondary btn-sm" data-plan="rewrite">New topics</button>` : ""}
         ${plan.status === "active" ? `<button type="button" class="btn btn-secondary btn-sm" data-plan="paused">${icon("pause", 14)}Pause</button>` : ""}
         <button type="button" class="btn btn-ghost-danger btn-sm" data-plan="delete">Delete plan</button>
@@ -5375,7 +5530,7 @@ function drawPlan(root, plan) {
       if (what === "rewrite" && all && !confirm("Replace all topics with new ones? Your changes are lost.")) return;
       el.disabled = true;
       try {
-        if (what === "delete") { await api(base, { method: "DELETE" }); return navigate("planner"); }
+        if (what === "delete") { await api(base, { method: "DELETE" }); await navigate("planner"); return forget("activePlanId", plan.id); }
         if (what === "rewrite") await api(`${base}/rewrite`, { method: "POST" });
         else await api(base, { method: "PATCH", body: JSON.stringify({ status: what }) });
         await renderPlanner(root, true);
@@ -6040,18 +6195,6 @@ async function renderStatus() {
     </div>
     <div class="path-box" style="margin:0 0 14px;flex-wrap:wrap;justify-content:space-between;">
       <div style="flex:1;min-width:220px;">
-        <strong>Studio Advisor Agent schedule</strong>
-        <div class="hint">Reviews system health, channel insights, and pipeline locally to update your 1-paragraph Dashboard brief.</div>
-      </div>
-      <select id="advisor-interval-select" style="width:auto;min-width:190px;">
-        <option value="0" ${Number(s.advisor_interval_minutes) === 0 ? "selected" : ""}>Manual only (Off)</option>
-        <option value="60" ${Number(s.advisor_interval_minutes) === 60 ? "selected" : ""}>Every 1 hour</option>
-        <option value="360" ${Number(s.advisor_interval_minutes) === 360 ? "selected" : ""}>Every 6 hours</option>
-        <option value="1440" ${Number(s.advisor_interval_minutes) === 1440 ? "selected" : ""}>Daily (24 hours)</option>
-      </select>
-    </div>
-    <div class="path-box" style="margin:0 0 14px;flex-wrap:wrap;justify-content:space-between;">
-      <div style="flex:1;min-width:220px;">
         <strong>Idea refresh</strong>
         <div class="hint">How often video ideas for your niche are refreshed in the background.</div>
       </div>
@@ -6131,17 +6274,6 @@ async function renderStatus() {
     showToast("Finish signing in in your browser, then come back here.");
     desktop.openExternal(`${desktop.apiBase}/channel/connect`);
   };
-  const advisorIntervalEl = document.getElementById("advisor-interval-select");
-  if (advisorIntervalEl) {
-    advisorIntervalEl.onchange = async () => {
-      const minutes = Number(advisorIntervalEl.value);
-      await api("/api/settings", {
-        method: "POST",
-        body: JSON.stringify({ advisor_interval_minutes: minutes }),
-      });
-      showToast(minutes > 0 ? `Advisor review set to every ${minutes >= 60 ? `${minutes / 60}h` : `${minutes}m`}` : "Advisor auto-review turned off");
-    };
-  }
   const ideaRefreshEl = document.getElementById("idea-refresh-select");
   if (ideaRefreshEl) {
     ideaRefreshEl.onchange = async () => {
@@ -6504,6 +6636,10 @@ window.addEventListener("beforeunload", (e) => {
 
 // Links and buttons in the views carry data-go="view": the page's security policy blocks inline onclick code.
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-reconnect]")) {
+    desktop.openExternal(`${desktop.apiBase}/channel/connect`);
+    return showToast("Sign in in the browser, then come back here.");
+  }
   const sync = e.target.closest("[data-sync-channel]");
   if (sync) return syncChannel(sync.dataset.syncChannel);
   const el = e.target.closest("[data-go]");
@@ -6558,13 +6694,15 @@ document.addEventListener("keydown", (e) => {
   }
 });
 searchEl.addEventListener("input", () => {
+  state.pipelineQuery = searchEl.value.trim();
+  state.pipelinePage = 1;
+  state.dashboardAssetsPage = 1;
+  if (state.view === "pipeline") drawPipelineList(document.getElementById("main-content"));
   clearTimeout(state.searchTimer);
-  state.searchTimer = setTimeout(() => {
-    state.search = searchEl.value.trim();
-    state.dashboardAssetsPage = 1;
-    if (state.view === "dashboard") navigate("dashboard");
-  else if (state.view === "library") navigate("library");
-  }, 180);
+  if (state.view === "library") state.searchTimer = setTimeout(() => navigate("library"), 180);
+});
+searchEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !["pipeline", "library"].includes(state.view)) navigate("pipeline");
 });
 
 desktop.onWindowFocus(() => {

@@ -258,7 +258,12 @@ class YouTubeService:
             try:
                 creds.refresh(GoogleAuthRequest())
             except RefreshError as exc:
-                raise _signed_out(exc) from exc
+                error = _signed_out(exc)
+                if isinstance(error, YouTubePermissionError):
+                    channel.signin_expired = True
+                    db.commit()
+                raise error from exc
+            channel.signin_expired = False
             channel.access_token_enc = encrypt(creds.token)
             channel.token_expiry = creds.expiry.replace(tzinfo=dt.timezone.utc) if creds.expiry else None
             db.commit()

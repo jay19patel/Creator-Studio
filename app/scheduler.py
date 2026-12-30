@@ -12,18 +12,16 @@ import threading
 
 from sqlalchemy import select
 
-from app.advisor_agent import get_latest_advisor_brief
 from app.agents.growth import get_strategy, is_idea_refresh_active, task_refresh_ideas
 from app.agents.pipeline import advance_run, is_due
 from app.agents.planner import start_due_items, task_write_plan
 from app.config import get_settings
 from app.database import SessionLocal
 from app.date_filters import as_utc
-from app.models import ContentPlan, PipelineRun, PipelineStage, User, YouTubeChannel
+from app.models import ContentPlan, PipelineRun, PipelineStage, YouTubeChannel
 from app.tasks import (
     is_banner_refresh_active,
     is_channel_sync_active,
-    task_advisor_review,
     task_refresh_channel_banner,
     task_sync_youtube_channel,
 )
@@ -68,7 +66,7 @@ def run_due_channel_syncs(now: dt.datetime | None = None) -> list[int]:
             if not channel.channel_id or channel.channel_id.startswith("pending-"):
                 continue
             has_token = bool(channel.access_token_enc or channel.refresh_token_enc)
-            if not has_token or is_channel_sync_active(channel.id):
+            if not has_token or channel.signin_expired or is_channel_sync_active(channel.id):
                 continue
             last_sync = as_utc(channel.last_synced_at)
             if last_sync is not None and last_sync > threshold:
@@ -106,7 +104,7 @@ def run_due_banner_refreshes(now: dt.datetime | None = None) -> list[int]:
             if days <= 0:
                 continue
             has_token = bool(channel.access_token_enc or channel.refresh_token_enc)
-            if not has_token or is_banner_refresh_active(channel.id):
+            if not has_token or channel.signin_expired or is_banner_refresh_active(channel.id):
                 continue
             last_banner = as_utc(channel.banner_last_updated_at)
             if last_banner is not None and (ref - last_banner) < dt.timedelta(days=days):
@@ -121,36 +119,6 @@ def run_due_banner_refreshes(now: dt.datetime | None = None) -> list[int]:
             )
     except Exception:
         logger.warning("auto_banner_check_failed", exc_info=True)
-    finally:
-        db.close()
-
-    return queued_ids
-
-
-def run_due_advisor_briefs(now: dt.datetime | None = None) -> list[int]:
-    """Enqueue the Studio Advisor Agent when advisor_interval_minutes has elapsed."""
-    s = get_settings()
-    interval = int(getattr(s, "advisor_interval_minutes", 0) or 0)
-    if interval <= 0:
-        return []
-
-    ref = as_utc(now) or dt.datetime.now(dt.timezone.utc)
-    queued_ids: list[int] = []
-    db = SessionLocal()
-    try:
-        users = db.execute(select(User)).scalars().all()
-        for user in users:
-            latest = get_latest_advisor_brief(db, user.id)
-            last_dt = as_utc(latest.generated_at) if latest is not None else None
-            if last_dt is not None and (ref - last_dt) < dt.timedelta(minutes=interval):
-                continue
-            if _attempted_within("advisor", user.id, dt.timedelta(minutes=interval), ref):
-                continue
-            enqueue(task_advisor_review, user.id)
-            queued_ids.append(user.id)
-            logger.info("advisor_review_enqueued", extra={"owner_id": user.id, "interval_minutes": interval})
-    except Exception:
-        logger.warning("advisor_schedule_check_failed", exc_info=True)
     finally:
         db.close()
 
@@ -202,7 +170,7 @@ def run_due_idea_generation(now: dt.datetime | None = None) -> list[int]:
     try:
         for channel in db.execute(select(YouTubeChannel)).scalars().all():
             strategy = get_strategy(db, channel.id)
-            if strategy is None or not (channel.access_token_enc or channel.refresh_token_enc) or is_idea_refresh_active(channel.id):
+            if strategy is None or channel.signin_expired or not (channel.access_token_enc or channel.refresh_token_enc) or is_idea_refresh_active(channel.id):
                 continue
             last = as_utc(strategy.ideas_refreshed_at)
             if last is not None and (ref - last) < dt.timedelta(minutes=interval):
@@ -224,7 +192,6 @@ def _scheduler_loop() -> None:
     while not _stop_event.is_set():
         run_due_channel_syncs()
         run_due_banner_refreshes()
-        run_due_advisor_briefs()
         run_due_plans()
         run_due_pipeline_stages()
         run_due_idea_generation()

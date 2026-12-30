@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     hyperframes_dir: str = ""  # optional; defaults to STUDIO_HYPERFRAMES_DIR or ../Hello-Guys/hyperframes
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
     sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
-    advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
+
     # Narration voices (Settings -> Voices). voice_mode: "single" = one voice for the whole video, picked by
     # the script's main language; "per_line" = each sentence gets the voice of its own language (mixed scripts).
     voice_en: str = "chatterbox"

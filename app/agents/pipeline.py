@@ -33,8 +33,8 @@ from app.jobs import track_job
 from app.llm import complete_with_provider, extract_json
 from app import job_control
 from app.models import BackgroundJob, ContentAsset, ContentIdea, PipelineRun, PipelineStage, PlanItem, YouTubeChannel, YouTubeVideo
-from app.studio_engine import director
-from app.styles import LANGUAGES, TEACHING_VOICE
+from app.studio_engine import director, narrator
+from app.styles import HINDI_EDIT, LANGUAGES, TEACHING_VOICE
 from app.tasks import (
     _ActiveTaskRegistry,
     task_check_copyright,
@@ -139,6 +139,19 @@ def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     return None
 
 
+def _natural_hindi(text: str) -> str:
+    """Hindi and Hinglish scripts get a second pass for spoken grammar. The first text stays if that fails or cuts it."""
+    if narrator.detect_language(text) != "hi":
+        return text
+    try:
+        better = complete_with_provider(HINDI_EDIT + text, max_tokens=1200, timeout=120)[0].strip()
+    except Exception:
+        logger.warning("hindi_edit_failed", exc_info=True)
+        return text
+    same_size = 0.7 <= len(better.split()) / len(text.split()) <= 1.4
+    return better if same_size and narrator.detect_language(better) == "hi" else text
+
+
 def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     if "script" in ck:
         return None
@@ -159,7 +172,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         idea = db.get(ContentIdea, run.idea_id) if run.idea_id else None
         asset = ContentAsset(
             owner_id=run.owner_id, title=brief["topic"][:255], kind="short", source_type="script",
-            script_text=text.strip(), status="draft",  # director.choose picks the style
+            script_text=_natural_hindi(text.strip()), status="draft",  # director.choose picks the style
         )
         if plan := ck.get("plan"):
             asset.scheduled_for, asset.schedule_mode = dt.datetime.fromisoformat(plan["publish_at"]), "youtube"

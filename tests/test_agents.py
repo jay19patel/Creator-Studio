@@ -444,10 +444,8 @@ def test_full_pipeline_gates_publish_behind_review_and_approval(env, fakes):
     run = _drive(env.db, run.id)
     assert (run.stage, run.status) == (PipelineStage.done, "done")
 
-    # The advisor and the next idea-ranking prompt both see the lesson.
+    # The next idea-ranking prompt sees the lesson.
     assert "Repeat that next time" in growth.what_worked_context(env.db, ch)
-    from app.advisor_agent import _gather_studio_snapshot
-    assert "Repeat that next time" in _gather_studio_snapshot(env.db, env.user.id)["latest_lesson"]
 
 
 def scheduler_due_ids(db):
@@ -519,7 +517,7 @@ def test_pipeline_api_lists_starts_and_guards_approval(env, fakes):
     assert client.get(f"/api/pipeline/{rid}").json()["run"]["stage"] == "research"
 
 
-# ---------------------------------------------------------------- scheduler + advisor
+# ---------------------------------------------------------------- scheduler
 
 def test_scheduler_enqueues_only_due_pipeline_runs(env, monkeypatch):
     queued = []
@@ -557,22 +555,6 @@ def test_scheduler_idea_refresh_interval_and_off_switch(env, monkeypatch):
     assert due.id in ids and fresh.id not in ids and no_strategy.id not in ids
 
 
-def test_advisor_snapshot_mentions_stage_top_idea_and_lesson(env):
-    from app.advisor_agent import _build_smart_paragraph, _gather_studio_snapshot
-
-    ch = env.make_channel()
-    env.db.add(ContentIdea(channel_id=ch.id, title="T-Best idea", title_key="t best idea", evidence_label="competitor-backed", score=99))
-    asset = ContentAsset(owner_id=env.user.id, title="T-adv", kind="short", source_type="script")
-    env.db.add(asset)
-    env.db.commit()
-    env.db.add(PipelineRun(owner_id=env.user.id, asset_id=asset.id, stage=PipelineStage.review, status="awaiting_approval"))
-    env.db.commit()
-    snap = _gather_studio_snapshot(env.db, env.user.id)
-    assert "review stage" in snap["pipeline_run"] and snap["top_idea"] == "T-Best idea (competitor-backed)"
-    text = _build_smart_paragraph(snap)
-    assert "review stage" in text and "T-Best idea" in text
-
-
 def test_expired_youtube_sign_in_asks_to_reconnect(env, monkeypatch):
     from google.auth.exceptions import RefreshError
 
@@ -590,3 +572,24 @@ def test_expired_youtube_sign_in_asks_to_reconnect(env, monkeypatch):
     trends._TRENDS_CACHE.clear()
     res = client.get("/api/trends?mode=trending")
     assert res.status_code == 403 and "Reconnect YouTube" in res.json()["detail"] and "invalid_grant" not in res.json()["detail"]
+
+
+def test_hindi_scripts_get_a_grammar_pass_that_can_never_lose_the_script(monkeypatch):
+    script = "Docker kya hai aur kaise chalta hai? Terminal khulo aur command likho. Aap ka job success ho gayi hai."
+    fixed = "Docker kya hai aur kaise chalta hai? Terminal kholiye aur command likhiye. Aapka kaam ho gaya hai."
+    asked = []
+
+    def llm(reply):
+        def call(prompt, **_kw):
+            asked.append(prompt)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply, "fake"
+        return call
+
+    for reply, expected in ((fixed, fixed), ("Docker hai.", script), (RuntimeError("offline"), script)):
+        monkeypatch.setattr(pipeline, "complete_with_provider", llm(reply))
+        assert pipeline._natural_hindi(script) == expected
+    asked.clear()
+    english = "Cap your risk on every trade and write it down."
+    assert pipeline._natural_hindi(english) == english and asked == []

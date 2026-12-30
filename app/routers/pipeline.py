@@ -16,7 +16,7 @@ from app.agents.pipeline import (
 )
 from app.auth.deps import get_current_user
 from app.database import get_db
-from app.models import ContentAsset, PipelineRun, User
+from app.models import ContentAsset, PipelineRun, PipelineStage, User
 from app.serializers import asset_to_dict
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
@@ -50,8 +50,8 @@ def list_runs(user: User = Depends(get_current_user), db: Session = Depends(get_
 
 # A video made by hand (no pipeline run) still sits on the same six stages.
 _MANUAL_STAGE = {"draft": ("script", "draft"), "processing": ("production", "running"), "copyright_check": ("review", "needs_review"),
-                 "ready_to_upload": ("publish", "ready"), "scheduled": ("publish", "scheduled"), "uploaded": ("learn", "published")}
-_NEEDS_YOU = {"awaiting_choice", "awaiting_approval", "blocked", "failed", "needs_review", "ready"}
+                 "ready_to_upload": ("publish", "ready_to_upload"), "scheduled": ("publish", "scheduled"), "uploaded": ("learn", "published")}
+_NEEDS_YOU = {"awaiting_choice", "awaiting_approval", "blocked", "failed", "needs_review", "ready_to_upload"}
 
 
 @router.get("/items")
@@ -79,12 +79,12 @@ def pipeline_items(user: User = Depends(get_current_user), db: Session = Depends
         items.append({
             "key": f"asset-{asset.id}", "asset_id": asset.id, "run_id": run.id if run else None, "mode": "auto" if run else "manual",
             "title": asset.title, "kind": asset.kind, "source_type": asset.source_type, "stage": stage, "status": status,
-            "needs_you": status in _NEEDS_YOU, "hold": hold, "error": error, "thumbnail_path": a["thumbnail_path"],
+            "needs_you": status in _NEEDS_YOU, "hold": hold, "error": error, "thumbnail_path": a["thumbnail_path"], "output_path": a["output_path"],
             "lesson": run.lesson if run else "", "performance": run.performance if run else "",
             "updated_at": max(filter(None, [a["updated_at"], run.updated_at.isoformat() if run and run.updated_at else None])),
         })
     for run in runs:
-        if run.asset_id is None:  # still researching / writing: no video item yet
+        if run.asset_id is None and run.stage in (PipelineStage.research, PipelineStage.script):  # no video item yet; later stages mean it was deleted
             r = _dict(db, run)
             items.append({
                 "key": f"run-{run.id}", "asset_id": None, "run_id": run.id, "mode": "auto", "title": r["title"], "kind": "short",

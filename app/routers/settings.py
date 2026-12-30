@@ -11,7 +11,6 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
-from app.advisor_agent import ALLOWED_ADVISOR_INTERVALS
 from app.config import Settings, get_settings, update_user_settings
 from app.db_backup import (
     MAX_IMPORT_BYTES,
@@ -47,7 +46,6 @@ class SettingsUpdate(BaseModel):
     workspace_dir: str | None = None
     setup_dismissed: bool | None = None
     sync_interval_minutes: int | None = None
-    advisor_interval_minutes: int | None = None
     idea_refresh_minutes: int | None = None
     voice_en: str | None = None
     voice_hi: str | None = None
@@ -81,8 +79,6 @@ def _settings_view(s: Settings) -> dict:
         "setup_dismissed": s.setup_dismissed,
         "sync_interval_minutes": s.sync_interval_minutes,
         "sync_interval_options": list(ALLOWED_SYNC_INTERVALS),
-        "advisor_interval_minutes": s.advisor_interval_minutes,
-        "advisor_interval_options": list(ALLOWED_ADVISOR_INTERVALS),
         "idea_refresh_minutes": s.idea_refresh_minutes,
         "voice_en": s.voice_en,
         "voice_hi": s.voice_hi,
@@ -137,13 +133,6 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
             )
         updates["sync_interval_minutes"] = payload.sync_interval_minutes
 
-    if payload.advisor_interval_minutes is not None:
-        if payload.advisor_interval_minutes not in ALLOWED_ADVISOR_INTERVALS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Advisor interval must be one of: {', '.join(str(x) for x in ALLOWED_ADVISOR_INTERVALS)} minutes.",
-            )
-        updates["advisor_interval_minutes"] = payload.advisor_interval_minutes
 
     if payload.idea_refresh_minutes is not None:
         if payload.idea_refresh_minutes not in ALLOWED_IDEA_INTERVALS:

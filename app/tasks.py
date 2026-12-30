@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import shutil
 import tempfile
 import textwrap
 import threading
 from pathlib import Path
 
-from app.advisor_agent import generate_and_save_advisor_brief
 from app.banner_generator import pick_next_theme
 from app.channel_analysis import generate_full_brand_kit
 from app.database import SessionLocal
@@ -103,6 +103,16 @@ def _parse_rfc3339(value: str) -> dt.datetime | None:
 
 def _load_asset(db, asset_id: int) -> ContentAsset | None:
     return db.get(ContentAsset, asset_id)
+
+
+_MIN_FREE_GB = 3  # one Short needs about this much for its temporary frames
+
+
+def _need_disk_space() -> None:
+    """Stop before the slow voice step instead of failing on a full disk minutes later."""
+    free_gb = shutil.disk_usage(tempfile.gettempdir()).free / 1e9
+    if free_gb < _MIN_FREE_GB:
+        raise RuntimeError(f"Only {free_gb:.1f} GB free on your Mac. Free up at least {_MIN_FREE_GB} GB, then make the video again.")
 
 
 def _run_asset_task(task_name: str, asset_id: int, body) -> None:
@@ -242,6 +252,7 @@ def task_render_script_video(asset_id: int) -> None:
             raise ValueError("Only Shorts (9:16) are supported for script-to-video right now.")
         if not (asset.script_text or "").strip():
             raise ValueError("Cannot render: script text is empty.")
+        _need_disk_space()
         handle, name = _channel_branding(db, asset.owner_id)
         result = render_short_video(
             asset,
@@ -372,6 +383,7 @@ def task_process_facecam_recording(asset_id: int) -> None:
         src = raw_recording(asset.id, asset.output_path)
         if src is None or src.stat().st_size == 0:
             raise FileNotFoundError("The recording file is missing or empty.")
+        _need_disk_space()
         out_dir = asset_dir(asset.id, asset.title, "Shorts")
         with tempfile.TemporaryDirectory(prefix="cs-facecam-") as tmp:
             work = Path(tmp)
@@ -507,6 +519,7 @@ def _merge_if_duplicate_channel(db, channel: YouTubeChannel, info: dict, section
         if channel.refresh_token_enc:
             existing.refresh_token_enc = channel.refresh_token_enc
         existing.token_expiry = channel.token_expiry or existing.token_expiry
+        existing.signin_expired = False
         apply_channel_profile_info(existing, info, sections=sections)
         db.delete(channel)
         db.commit()
@@ -718,14 +731,3 @@ def task_refresh_channel_banner(channel_db_id: int, forced_theme: str = "") -> N
     finally:
         db.close()
         _mark_banner_finished(channel_db_id)
-
-
-def task_advisor_review(owner_id: int) -> None:
-    """Run the Studio Advisor Agent and save a fresh one-paragraph Dashboard brief."""
-    db = SessionLocal()
-    try:
-        with track_job(db, task_name="advisor_review", related_kind="advisor", related_id=owner_id):
-            brief = generate_and_save_advisor_brief(db, owner_id)
-            logger.info("advisor_brief_generated", extra={"owner_id": owner_id, "source": brief.source})
-    finally:
-        db.close()

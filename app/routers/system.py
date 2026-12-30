@@ -110,7 +110,9 @@ def system_status(user: User = Depends(get_current_user), db: Session = Depends(
     s = get_settings()
     channels = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id)).scalars().all()
     configured = bool(s.google_client_id and s.google_client_secret)
-    if channels:
+    if any(c.signin_expired for c in channels):
+        google = _check("google", "YouTube / Google", "warn", "Your YouTube sign-in has expired. Press Reconnect YouTube.", "yt-card")
+    elif channels:
         titles = ", ".join(c.channel_title for c in channels)
         google = _check("google", "YouTube / Google", "ok", f"Connected: {titles}", "yt-card")
     elif configured:

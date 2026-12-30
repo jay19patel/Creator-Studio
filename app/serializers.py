@@ -18,6 +18,7 @@ def channel_profile_to_dict(channel: YouTubeChannel) -> dict:
         "thumbnail_url": channel.thumbnail_url or "",
         "studio_url": build_youtube_studio_url(channel_id),
         "last_synced_at": channel.last_synced_at.isoformat() if channel.last_synced_at else None,
+        "signin_expired": bool(channel.signin_expired),
         "is_syncing": not channel_id or channel_id.startswith("pending-"),
     }
 

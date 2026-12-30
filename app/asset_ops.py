@@ -35,6 +35,15 @@ def busy_reason(db: Session, asset: ContentAsset) -> str:
     return ""
 
 
+def rendering_reason(db: Session, asset: ContentAsset) -> str:
+    """Why a new render may not start now. A second one would undo the first. Unlike busy_reason, a run that waits
+    for the user does not count: they may make the video again while reviewing it."""
+    run = db.query(PipelineRun).filter(PipelineRun.asset_id == asset.id, PipelineRun.status.in_(("ready", "running", "paused"))).first()
+    if run is not None or asset.status in ("queued", "processing"):
+        return "This video is already being made. Wait for it to finish, or cancel it in Background jobs."
+    return ""
+
+
 def delete_asset(db: Session, asset: ContentAsset, *, delete_files: bool = False) -> int:
     """Remove the asset from the library (and, if asked, its folders on disk). Returns bytes freed."""
     if reason := busy_reason(db, asset):

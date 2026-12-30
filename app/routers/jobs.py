@@ -7,6 +7,7 @@ from starlette.exceptions import HTTPException
 
 from app import job_control, tasks
 from app.agents import growth, pipeline
+from app.asset_ops import rendering_reason
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.models import BackgroundJob, ContentAsset, PipelineRun, User, YouTubeChannel
@@ -29,7 +30,6 @@ _RESTART = {
     "check_copyright": (tasks.task_check_copyright, False, "other"),
     "sync_youtube_channel": (tasks.task_sync_youtube_channel, False, "other"),
     "refresh_channel_banner": (tasks.task_refresh_channel_banner, False, "other"),
-    "advisor_review": (tasks.task_advisor_review, False, "other"),
     "refresh_ideas": (growth.task_refresh_ideas, False, "other"),
 }
 
@@ -93,8 +93,6 @@ def _related(db: Session, job: BackgroundJob) -> dict:
     if kind == "youtube_channel" and rid:
         ch = db.get(YouTubeChannel, rid)
         return {"title": ch.channel_title if ch else "YouTube channel", "view": "channel-profile", "id": rid}
-    if kind == "advisor":
-        return {"title": "Dashboard brief", "view": "dashboard", "id": None}
     return {"title": "", "view": "jobs", "id": None}
 
 
@@ -232,6 +230,8 @@ def restart_job(job_id: int, user: User = Depends(get_current_user), db: Session
         asset = db.get(ContentAsset, job.related_id)
         if asset is None:
             raise HTTPException(status_code=404, detail="That item was deleted, so its job can't be restarted.")
+        if reason := rendering_reason(db, asset):
+            raise HTTPException(status_code=409, detail=reason)
         asset.status, asset.error = "queued", ""
         db.commit()
     enqueue(fn, job.related_id, heavy=heavy)

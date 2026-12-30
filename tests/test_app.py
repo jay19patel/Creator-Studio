@@ -1189,54 +1189,6 @@ def test_scripts_list_pagination_edit_and_delete():
         db.close()
 
 
-def test_advisor_agent_brief_and_scheduler(tmp_path, monkeypatch):
-    import datetime as dt
-
-    import app.config as cfg
-    import app.scheduler as scheduler
-    from app.database import Base, SessionLocal, engine
-    from app.models import AdvisorBrief
-
-    monkeypatch.setattr(cfg, "_SETTINGS_CACHE", None)
-    monkeypatch.setenv("CREATOR_STUDIO_DATA_DIR", str(tmp_path))
-    assert client.post("/api/settings", json={"advisor_interval_minutes": 360}).status_code == 200
-    assert client.post("/api/settings", json={"advisor_interval_minutes": 17}).status_code == 400
-
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
-        # Dashboard auto-returns a single-paragraph advisor brief.
-        dash = client.get("/api/dashboard").json()
-        assert dash["advisor_brief"] is not None
-        assert dash["advisor_brief"]["summary_text"]
-        assert "\n" not in dash["advisor_brief"]["summary_text"]
-        assert dash["advisor_interval_minutes"] == 360
-
-        # Manual run refreshes brief immediately.
-        run = client.post("/api/dashboard/advisor/run").json()
-        assert run["ok"] is True
-        assert run["advisor_brief"]["summary_text"]
-
-        # Scheduler does NOT enqueue when fresh, DOES enqueue when stale.
-        queued: list[int] = []
-        monkeypatch.setattr(scheduler, "enqueue", lambda fn, uid: queued.append(uid))
-        now = dt.datetime.now(dt.timezone.utc)
-        assert scheduler.run_due_advisor_briefs(now=now) == []
-        future = now + dt.timedelta(minutes=400)
-        assert len(scheduler.run_due_advisor_briefs(now=future)) >= 1
-        assert len(queued) >= 1
-
-        # Off (0) never enqueues.
-        queued.clear()
-        client.post("/api/settings", json={"advisor_interval_minutes": 0})
-        assert scheduler.run_due_advisor_briefs(now=future) == []
-        assert queued == []
-    finally:
-        db.query(AdvisorBrief).delete()
-        db.commit()
-        db.close()
-
-
 def test_calendar_greenflag_gate_schedule_and_day_stats(tmp_path, monkeypatch):
     import datetime as dt
 

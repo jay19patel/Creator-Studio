@@ -2,7 +2,6 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.advisor_agent import brief_to_dict, generate_and_save_advisor_brief, get_latest_advisor_brief
 from app.auth.deps import get_current_user
 from app.config import get_settings
 from app.content_tags import VIDEO_TAGS
@@ -176,9 +175,6 @@ def dashboard_data(
         select(func.count()).select_from(BackgroundJob).where(BackgroundJob.status == "running")
     ).scalar_one()
 
-    advisor_brief = get_latest_advisor_brief(db, user.id)
-    if advisor_brief is None:
-        advisor_brief = generate_and_save_advisor_brief(db, user.id)
 
     return {
         "kind_filter": kind,
@@ -191,13 +187,4 @@ def dashboard_data(
         "channel_summary": channel_summary,
         "recent_jobs": [job_to_dict(j) for j in recent_jobs],
         "running_jobs_count": running_jobs_count,
-        "advisor_brief": brief_to_dict(advisor_brief),
-        "advisor_interval_minutes": s.advisor_interval_minutes,
     }
-
-
-@router.post("/dashboard/advisor/run")
-def run_advisor_now(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Run the Studio Advisor Agent immediately and return the fresh paragraph brief."""
-    brief = generate_and_save_advisor_brief(db, user.id)
-    return {"ok": True, "advisor_brief": brief_to_dict(brief)}

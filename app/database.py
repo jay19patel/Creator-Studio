@@ -75,6 +75,7 @@ _ADDED_COLUMNS = {
         ("focus_topics", "TEXT NOT NULL DEFAULT ''"),
         ("banner_last_updated_at", "DATETIME"),
         ("banner_style", "TEXT NOT NULL DEFAULT ''"),
+        ("signin_expired", "BOOLEAN NOT NULL DEFAULT 0"),
     ],
 }
 

@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
 from app.agents.pipeline import start_run
-from app.asset_ops import AssetBusy, delete_asset
+from app.asset_ops import AssetBusy, delete_asset, rendering_reason
 from app.auth.deps import get_current_user
 from app.database import get_db
 from app.models import ContentAsset, User, YouTubeChannel
@@ -452,6 +452,8 @@ def queue_script_ai_render(
         )
     if not (asset.script_text or "").strip():
         raise HTTPException(status_code=400, detail="Add script text before rendering.")
+    if reason := rendering_reason(db, asset):
+        raise HTTPException(status_code=409, detail=reason)
     asset.source_type = "script"
     asset.style = asset.style or next(iter(SCRIPT_VIDEO_STYLES))
     asset.status = "queued"

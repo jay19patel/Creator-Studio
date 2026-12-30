@@ -30,7 +30,7 @@ If you are stuck, press **Help** at the top right of any page. The screenshots u
   - `app/studio_engine/director.py`: plans a video from its script: picks the look, music, library files and acting directions.
   - `app/studio_engine/voice_track.py`: the teleprompter that follows your voice. It listens offline with [Vosk](https://alphacephei.com/vosk/), matches the script by sound (Hindi, Hinglish, Gujarati, English), and lists the pauses to cut.
   - `app/studio_engine/`: narration, scene planning, HyperFrames rendering, and FFmpeg mixing.
-  - `app/scheduler.py`: starts planned videos, and runs due syncs, banner rotations, advisor briefs, idea refreshes, and pipeline stages every 30 seconds.
+  - `app/scheduler.py`: starts planned videos, and runs due syncs, banner rotations, idea refreshes, and pipeline stages every 30 seconds.
 
 ## Local Development
 
