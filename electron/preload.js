@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("studioDesktop", {
   apiBase,
   apiToken,
   openExternal: (url) => ipcRenderer.invoke("open-external", url),
+  chooseVideo: () => ipcRenderer.invoke("choose-video"),
   chooseFolder: () => ipcRenderer.invoke("choose-folder"),
   openPath: (target) => ipcRenderer.invoke("open-path", target),
   onWindowFocus: (handler) => {

@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
+from app import news
 from app.agents import growth
 from app.auth.deps import get_current_user
 from app.channel_analysis import get_channel_focus_topics
@@ -28,6 +29,8 @@ class StrategyPayload(BaseModel):
     voice_tone: str = ""
     boundaries: str = ""
     competitors: list[str] = []
+    niches: list[str] | None = None  # None: leave as it is
+    news_feeds: list[str] | None = None
 
 
 class DecisionPayload(BaseModel):
@@ -60,6 +63,7 @@ def read_strategy(channel_id: int | None = Query(None), user: User = Depends(get
         "strategy": growth.strategy_to_dict(strategy),
         "onboarded": bool(strategy and strategy.audience and strategy.goals),
         "focus_topics": get_channel_focus_topics(channel),
+        "niche_options": {key: label for key, (label, _query) in news.NICHES.items()},
     }
 
 
@@ -69,7 +73,7 @@ def write_strategy(payload: StrategyPayload, user: User = Depends(get_current_us
     try:
         strategy = growth.save_strategy(
             db, channel, audience=payload.audience, goals=payload.goals, voice_tone=payload.voice_tone,
-            boundaries=payload.boundaries, competitor_refs=payload.competitors,
+            boundaries=payload.boundaries, competitor_refs=payload.competitors, niches=payload.niches, news_feeds=payload.news_feeds,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

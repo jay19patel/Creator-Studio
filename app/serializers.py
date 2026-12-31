@@ -62,6 +62,7 @@ def asset_to_dict(asset: ContentAsset) -> dict:
         "upload_status": asset.upload_status or "not_scheduled",
         "schedule_mode": asset.schedule_mode or "local",
         "youtube_video_id": asset.youtube_video_id or "",
+        "target_channel": asset.target_channel or "",
         "youtube_watch_url": f"https://www.youtube.com/watch?v={asset.youtube_video_id}" if asset.youtube_video_id else "",
         "uploaded_at": asset.uploaded_at.isoformat() if asset.uploaded_at else None,
         "created_at": asset.created_at.isoformat() if asset.created_at else None,

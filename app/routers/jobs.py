@@ -1,7 +1,7 @@
 import datetime as dt
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
@@ -19,6 +19,7 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 _VALID_JOB_FILTERS = frozenset({"all", "running", "succeeded", "failed_or_stub", "failed", "needs_implementation"})
 _ACTIVE = ("running", "paused")
+_FILTER_STATUSES = {"running": _ACTIVE, "failed_or_stub": ("failed", "needs_implementation", "cancelled")}
 
 # task_name -> (function, runs in the heavy render pool, what related_id points at)
 _RESTART = {
@@ -48,16 +49,6 @@ def _job_dict(job: BackgroundJob) -> dict:
     else:
         controls = (["restart"] if _restartable(job) and job.related_id else []) + ["delete"]
     return {**job_to_dict(job), "controls": controls}
-
-
-def _filter_jobs_by_status(jobs: list[BackgroundJob], status_filter: str) -> list[BackgroundJob]:
-    if status_filter == "all":
-        return jobs
-    if status_filter == "running":
-        return [j for j in jobs if j.status in _ACTIVE]
-    if status_filter == "failed_or_stub":
-        return [j for j in jobs if j.status in ("failed", "needs_implementation", "cancelled")]
-    return [j for j in jobs if j.status == status_filter]
 
 
 def _get_job(db: Session, job_id: int) -> BackgroundJob:
@@ -154,18 +145,18 @@ def jobs_home(
     raw_filter = (status or "all").strip().lower()
     active_filter = raw_filter if raw_filter in _VALID_JOB_FILTERS else "all"
 
-    jobs = db.execute(select(BackgroundJob).order_by(BackgroundJob.started_at.desc())).scalars().all()
+    by_status = dict(db.execute(select(BackgroundJob.status, func.count()).group_by(BackgroundJob.status)).tuples().all())
     job_counts = {
-        "total": len(jobs),
-        "running": sum(1 for j in jobs if j.status in _ACTIVE),
-        "paused": sum(1 for j in jobs if j.status == "paused"),
-        "succeeded": sum(1 for j in jobs if j.status == "succeeded"),
-        "failed": sum(1 for j in jobs if j.status == "failed"),
-        "cancelled": sum(1 for j in jobs if j.status == "cancelled"),
-        "needs_implementation": sum(1 for j in jobs if j.status == "needs_implementation"),
+        "total": sum(by_status.values()),
+        "running": sum(by_status.get(s, 0) for s in _ACTIVE),
+        **{s: by_status.get(s, 0) for s in ("paused", "succeeded", "failed", "cancelled", "needs_implementation")},
     }
-    filtered = _filter_jobs_by_status(jobs, active_filter)
-    jobs_page = paginate_items([_job_dict(j) for j in filtered], page=page, page_size=page_size)
+    ids = select(BackgroundJob.id).order_by(BackgroundJob.started_at.desc())
+    if active_filter != "all":
+        ids = ids.where(BackgroundJob.status.in_(_FILTER_STATUSES.get(active_filter, (active_filter,))))
+    jobs_page = paginate_items(list(db.execute(ids).scalars()), page=page, page_size=page_size)
+    rows = {j.id: j for j in db.execute(select(BackgroundJob).where(BackgroundJob.id.in_(jobs_page["items"]))).scalars()}
+    jobs_page["items"] = [_job_dict(rows[i]) for i in jobs_page["items"] if i in rows]
     return {
         "status_filter": active_filter,
         "jobs": jobs_page["items"],

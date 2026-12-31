@@ -29,6 +29,8 @@ def busy_reason(db: Session, asset: ContentAsset) -> str:
     )
     if job is not None:
         return f"It is being made right now ({job.task_name.replace('_', ' ')}). Cancel it in Background jobs first."
+    if asset.clip and asset.status == "processing":  # the job is on the first clip of the same video
+        return "It is being made right now with the other videos. Cancel it in Background jobs first."
     run = db.query(PipelineRun).filter(PipelineRun.asset_id == asset.id, PipelineRun.status.notin_(_LIVE_RUN)).first()
     if run is not None:
         return f"Pipeline run #{run.id} is still using it. Delete or finish that run first."
@@ -88,7 +90,7 @@ def rerun_asset(db: Session, asset: ContentAsset) -> str:
         task, heavy = tasks.task_process_facecam_recording, True
     elif asset.source_type == "video_to_script" and not (asset.script_text or "").strip():
         task, heavy = tasks.task_extract_script_from_video, False
-    elif (asset.script_text or "").strip() and asset.kind == "short":
+    elif (asset.script_text or "").strip() and asset.kind in ("short", "long"):
         task, heavy = tasks.task_render_script_video, True
     else:
         raise AssetBusy("This item has nothing to re-run. Add a script first.")

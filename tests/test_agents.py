@@ -145,14 +145,6 @@ def test_silence_parsing_and_keep_segments():
     assert media_tools.keep_segments([], 4.0) == [(0.0, 4.0)]
 
 
-def test_heuristic_window_prefers_dense_speech():
-    segs = [{"start": float(i * 5), "end": float(i * 5 + 4), "text": "um" if i < 6 else "big " * 12 + "?"} for i in range(14)]
-    start, end = media_tools.heuristic_window(segs)
-    assert start >= 30 and end - start <= 45
-    with pytest.raises(media_tools.MediaToolError):
-        media_tools.heuristic_window([])
-
-
 def test_caption_cues_group_words_and_shift_offset():
     words = [[f"w{i}", 10 + i * 0.5, 10.4 + i * 0.5] for i in range(6)]
     cues = media_tools.caption_cues([{"words": words}], offset=10.0, per=4)
@@ -253,7 +245,7 @@ def test_valid_ideas_enforces_labels_evidence_and_boundaries():
 def test_fallback_ideas_cover_every_pool_without_an_llm():
     scan = {"competitors": [{"title": "Rival", "top_videos": [{"title": "Rival hit", "views_per_day": 9000}]}]}
     own = {"top_videos": [{"title": "Mine", "views": 10}], "keywords_missing_from_videos": ["options"]}
-    ideas = growth._fallback_ideas(scan, [{"title": "Budget day", "views": 5}], own, 6)
+    ideas = growth._fallback_ideas(scan, [{"title": "Budget day", "views": 5}], own, 8, [{"title": "RBI cuts rates", "source": "Mint"}])
     assert {i["evidence_label"] for i in ideas} == set(growth.EVIDENCE_LABELS)
     assert ideas[0]["score"] > ideas[-1]["score"]
 

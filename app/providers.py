@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
+from app.job_control import JobCancelled
+
 logger = logging.getLogger(__name__)
 
 
@@ -22,6 +24,8 @@ def run_chain(kind: str, attempts: list[tuple[str, Callable[[], Any]]]) -> tuple
     for name, fn in attempts:
         try:
             result = fn()
+        except JobCancelled:
+            raise  # the user stopped the job: the next provider must not start
         except Exception as exc:
             failures.append(f"{name}: {str(exc)[:200]}")
             logger.warning("provider_failed", extra={"kind": kind, "provider": name}, exc_info=True)

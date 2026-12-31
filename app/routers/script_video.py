@@ -1,7 +1,6 @@
 import datetime as dt
 import json
 import re
-import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query
@@ -12,15 +11,16 @@ from starlette.exceptions import HTTPException
 
 from app.asset_ops import AssetBusy, delete_asset
 from app.auth.deps import get_current_user
+from app.channels import channel_for, channel_ref, has_token
 from app.database import get_db
-from app.models import ContentAsset, User, YouTubeChannel
+from app.models import ContentAsset, User
 from app.pagination import paginate_items
 from app.serializers import asset_to_dict
 from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
 from app.samples import SAMPLES
 from app.studio_engine import scene_plan
 from app.styles import SCRIPT_VIDEO_STYLES
-from app.tasks import task_extract_script_from_video, task_render_script_video
+from app.tasks import task_check_copyright, task_extract_script_from_video, task_render_script_video, uploads
 from app.worker import enqueue
 from app.youtube.service import YouTubePermissionError, YouTubeService
 
@@ -42,8 +42,6 @@ _ALLOWED_KINDS = frozenset({"short", "long"})
 _ALLOWED_EDIT_MODES = frozenset({"facecam_recording", "script", "news_short", "video_to_script"})
 _ALLOWED_EDIT_STATUSES = frozenset({"draft", "queued", "done"})
 _ALLOWED_VISIBILITY = frozenset({"private", "unlisted", "public"})
-_uploading: set[int] = set()
-_uploading_lock = threading.Lock()
 
 
 class ScriptUpdate(BaseModel):
@@ -57,6 +55,7 @@ class ScriptUpdate(BaseModel):
     youtube_description: str | None = None
     youtube_tags: str | None = None
     youtube_visibility: str | None = None
+    target_channel: str | None = None  # YouTube id of the channel to publish on
 
 
 class YouTubeUploadPayload(BaseModel):
@@ -281,6 +280,12 @@ def update_script(
         if vis not in _ALLOWED_VISIBILITY:
             raise HTTPException(status_code=400, detail="Visibility must be private, unlisted, or public.")
         asset.youtube_visibility = vis
+    if payload.target_channel is not None and payload.target_channel != asset.target_channel:
+        if asset.youtube_video_id:
+            raise HTTPException(status_code=400, detail="This video is already on YouTube, so its channel can't change.")
+        if payload.target_channel and channel_for(db, user.id, payload.target_channel) is None:
+            raise HTTPException(status_code=400, detail="That channel is not connected.")
+        asset.target_channel = payload.target_channel
     db.commit()
     db.refresh(asset)
     return {"ok": True, "script": _script_item_dict(asset)}
@@ -295,7 +300,7 @@ def generate_script_thumbnail(
 ):
     """Generate or refresh the thumbnail image for a script/video asset."""
     asset = _owned_script(db, user, asset_id)
-    ch = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id).order_by(YouTubeChannel.id.asc())).scalars().first()
+    ch = channel_for(db, user.id, asset.target_channel)
     asset.thumbnail_path = generate_asset_thumbnail(
         asset,
         channel_name=ch.channel_title if ch else "",
@@ -314,7 +319,7 @@ def generate_script_youtube_metadata(
 ):
     """Auto-generate YouTube SEO title, description, and tags for a script/video asset."""
     asset = _owned_script(db, user, asset_id)
-    ch = db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id).order_by(YouTubeChannel.id.asc())).scalars().first()
+    ch = channel_for(db, user.id, asset.target_channel)
     meta = generate_youtube_metadata(asset, ch)
     if meta.get("title"):
         asset.title = meta["title"][:255]
@@ -354,16 +359,8 @@ def upload_script_to_youtube(
     if video_file is None or not video_file.exists() or video_file.stat().st_size == 0:
         raise HTTPException(status_code=400, detail="Render or record a video file before uploading to YouTube.")
 
-    channel = (
-        db.execute(
-            select(YouTubeChannel)
-            .where(YouTubeChannel.owner_id == user.id)
-            .order_by(YouTubeChannel.id.asc())
-        )
-        .scalars()
-        .first()
-    )
-    if channel is None or not (channel.access_token_enc or channel.refresh_token_enc):
+    channel = channel_for(db, user.id, asset.target_channel)
+    if not has_token(channel):
         raise HTTPException(status_code=400, detail="Connect your YouTube channel in Settings before uploading.")
 
     publish_dt = _parse_publish_at(payload.scheduled_for if payload else None)
@@ -372,6 +369,14 @@ def upload_script_to_youtube(
         raise HTTPException(status_code=400, detail="Visibility must be private, unlisted, or public.")
     if publish_dt is not None:
         vis = "private"  # YouTube requires private until publishAt
+    force_reupload = bool(payload and payload.force_reupload)
+    if asset.youtube_video_id and publish_dt is None and not force_reupload:
+        raise HTTPException(status_code=409, detail="This video is already on YouTube. Uploading it again makes a second copy.")
+    task_check_copyright(asset.id)  # always again: the file or its music may have changed since the last check
+    db.expire_all()
+    check = asset.copyright_check
+    if check is None or check.status != "clear":
+        raise HTTPException(status_code=400, detail=f"Fix this before uploading: {check.details if check else 'the copyright check did not run.'}")
     asset.youtube_visibility = vis
 
     if not asset.thumbnail_path or not Path(asset.thumbnail_path).exists():
@@ -383,12 +388,9 @@ def upload_script_to_youtube(
 
     tags_list = [t.strip() for t in re.split(r"[,\n]+", asset.youtube_tags or "") if t.strip()]
     thumb_path = Path(asset.thumbnail_path) if asset.thumbnail_path else None
-    force_reupload = bool(payload and payload.force_reupload)
     db.commit()  # an upload can take minutes; do not keep the database locked meanwhile
-    with _uploading_lock:
-        if asset_id in _uploading:
-            raise HTTPException(status_code=409, detail="This video is already being uploaded to YouTube. Wait for it to finish.")
-        _uploading.add(asset_id)
+    if not uploads.start(asset_id):
+        raise HTTPException(status_code=409, detail="This video is already being uploaded to YouTube. Wait for it to finish.")
     try:
         svc = YouTubeService(channel, db)
         if publish_dt is not None and asset.youtube_video_id and not force_reupload:
@@ -412,9 +414,10 @@ def upload_script_to_youtube(
         db.commit()
         raise HTTPException(status_code=502, detail=f"YouTube upload failed: {exc}") from exc
     finally:
-        _uploading.discard(asset_id)
+        uploads.finish(asset_id)
 
     asset.youtube_video_id = video_id
+    asset.target_channel = asset.target_channel or channel_ref(channel)  # cancelling and stats must reach this same channel
     asset.schedule_mode = "youtube"
     if publish_dt is not None:
         asset.scheduled_for = publish_dt
@@ -440,13 +443,8 @@ def queue_script_ai_render(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Switch a Shorts script to AI video mode and queue rendering in the background."""
+    """Switch a script to AI video mode and queue rendering in the background."""
     asset = _owned_script(db, user, asset_id)
-    if asset.kind != "short":
-        raise HTTPException(
-            status_code=400,
-            detail="Only Shorts (9:16) are supported for AI video rendering right now. Switch format to Short first.",
-        )
     if not (asset.script_text or "").strip():
         raise HTTPException(status_code=400, detail="Add script text before rendering.")
     asset.source_type = "script"
@@ -524,15 +522,13 @@ def create_script_video(
         db.refresh(asset)
         return {"asset": asset_to_dict(asset), "next_view": "record"}
 
-    if (payload.length or "short").strip().lower() != "short":
-        raise HTTPException(
-            status_code=400,
-            detail="Only Shorts (9:16) are supported for AI script-to-video right now.",
-        )
+    kind = (payload.length or "short").strip().lower()
+    if kind not in _ALLOWED_KINDS:
+        raise HTTPException(status_code=400, detail="Length must be 'short' or 'long'.")
     asset = ContentAsset(
         owner_id=user.id,
-        title=payload.title.strip() or "Script short",
-        kind="short",
+        title=payload.title.strip() or f"Script {kind}",
+        kind=kind,
         source_type="script",
         script_text=script_text,
         style=payload.style or next(iter(SCRIPT_VIDEO_STYLES)),

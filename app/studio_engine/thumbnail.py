@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import subprocess
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from app.banner_generator import _load_font
 from app.config import get_settings
+from app.job_control import run_process
 from app.llm import complete
 from app.models import ContentAsset, YouTubeChannel
 
@@ -122,7 +122,7 @@ def generate_asset_thumbnail(
 
     if prefer_video_frame and ffmpeg_bin and video_path and video_path.exists() and video_path.stat().st_size > 0:
         tmp_jpg = target.with_suffix(".tmp.jpg")
-        res = subprocess.run(
+        res = run_process(
             [
                 ffmpeg_bin,
                 "-v",
@@ -138,7 +138,6 @@ def generate_asset_thumbnail(
                 "2",
                 str(tmp_jpg),
             ],
-            capture_output=True,
             timeout=30,
         )
         if res.returncode == 0 and tmp_jpg.exists() and tmp_jpg.stat().st_size > 0:

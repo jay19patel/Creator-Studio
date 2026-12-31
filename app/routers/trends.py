@@ -7,7 +7,6 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
@@ -25,13 +24,6 @@ router = APIRouter(prefix="/api/trends", tags=["trends"])
 
 _CACHE_TTL_SECONDS = 600  # 10 minutes — protects YouTube search().list quota (100 units/call)
 _TRENDS_CACHE: dict[tuple[str, ...], tuple[float, list[dict[str, Any]]]] = {}
-
-
-class SaveTrendIdeaPayload(BaseModel):
-    title: str
-    summary: str = ""
-    source_url: str
-    category: str = "tech"
 
 
 def _primary_channel(db: Session, user: User) -> YouTubeChannel | None:
@@ -123,7 +115,8 @@ def discover_trends(
         try:
             svc = YouTubeService(channel, db)
             if active_mode in ("search", "niche"):
-                duration = "short" if active_kind == "short" else ("long" if active_kind == "long" else "any")
+                # YouTube's own "long" means over 20 minutes, so long videos are filtered below instead.
+                duration = "short" if active_kind == "short" else "any"
                 raw_items = svc.search_videos(
                     query=effective_query,
                     order=active_order,

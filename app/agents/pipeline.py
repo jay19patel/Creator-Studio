@@ -10,7 +10,8 @@ next stage in the same commit, so a crash or restart resumes at the unfinished s
 Stages run through the same worker pools and `track_job` log as every other task.
 
 Publish is a hard gate: it refuses any asset whose copyright check isn't "clear" or that has no
-human approval (`ContentAsset.approved_at`). Nothing in this module approves on the user's behalf.
+human approval (`ContentAsset.approved_at`). The one exception is a plan where the user switched on auto-publish:
+its videos are approved as "Auto-publish" once the copyright check is clear, and only while that plan is running.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.agents import growth
 from app.database import SessionLocal
+from app.channels import channel_for, channel_ref, has_token
 from app.date_filters import as_utc
 from app.job_control import JobCancelled, checkpoint, report
 from app.jobs import track_job
@@ -45,6 +47,7 @@ from app.tasks import (
     task_regenerate_video,
     task_render_script_video,
     task_sync_youtube_channel,
+    uploads,
 )
 from app.worker import enqueue
 from app.youtube.service import YouTubeService
@@ -71,8 +74,10 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def _channel(db: Session, owner_id: int) -> YouTubeChannel | None:
-    return db.execute(select(YouTubeChannel).where(YouTubeChannel.owner_id == owner_id).order_by(YouTubeChannel.id.asc())).scalars().first()
+def _channel(db: Session, run: PipelineRun, ck: dict) -> YouTubeChannel | None:
+    """The channel this video is for: the asset knows once it exists, before that the run's checkpoint does."""
+    asset = _asset(db, run)
+    return channel_for(db, run.owner_id, asset.target_channel if asset else ck.get("channel", ""))
 
 
 def _asset(db: Session, run: PipelineRun) -> ContentAsset | None:
@@ -110,6 +115,16 @@ def _plan_text(ck: dict) -> str:
     return f"{plan['brief']}\nMust cover: {'; '.join(plan['points'])}\n" if plan else ""
 
 
+def _is_long(ck: dict) -> bool:
+    return ck.get("plan", {}).get("format") == "long_video"
+
+
+def _auto_publish(db: Session, ck: dict) -> bool:
+    """Read from the plan itself, so switching it off or pausing the plan also counts for videos already started."""
+    item = db.get(PlanItem, ck["plan"]["item_id"]) if ck.get("plan") else None
+    return item is not None and item.plan.status == "active" and bool(json.loads(item.plan.settings).get("auto_publish"))
+
+
 def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     if "research" in ck:
         return None
@@ -120,10 +135,10 @@ def _research(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     brief: dict[str, Any] = {"topic": topic, "angle": "", "hook": "", "key_points": ck.get("plan", {}).get("points", [])}
     provider = "skipped"
     if asset is None:  # existing assets already carry their source material; ideas and topics need a brief
-        channel = _channel(db, run.owner_id)
+        channel = _channel(db, run, ck)
         try:
             raw, provider = complete_with_provider(
-                f"Plan a YouTube Short on: {topic}\n"
+                f"Plan a YouTube {'video of 5 minutes' if _is_long(ck) else 'Short'} on: {topic}\n"
                 f"{_plan_text(ck)}"
                 f"{('Why this idea: ' + idea.evidence_detail) if idea else ''}\n"
                 f"{growth.strategy_context(db, channel) if channel else ''}\n\n"
@@ -147,20 +162,22 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     asset = _asset(db, run)
     if asset is None:
         brief = ck["research"]
-        channel = _channel(db, run.owner_id)
+        channel = _channel(db, run, ck)
+        long = _is_long(ck)
         text, provider = complete_with_provider(
-            "Write the spoken script for a 9:16 YouTube Short of 110-150 words. The first sentence is a hook. Plain "
+            f"Write the spoken script for a {'full YouTube video of 650-850 words' if long else '9:16 YouTube Short of 110-150 words'}. The first sentence is a hook. Plain "
             f"sentences only — no markdown, headings, emoji, stage directions or hashtags.\n{TEACHING_VOICE}\n"
             f"{_plan_text(ck)}"
             f"Topic: {brief['topic']}\nAngle: {brief['angle']}\nSuggested hook: {brief['hook']}\n"
             f"Key points: {'; '.join(brief['key_points'])}\n"
             f"{growth.strategy_context(db, channel) if channel else ''}",
-            max_tokens=1200, timeout=120,
+            max_tokens=5000 if long else 1200, timeout=300 if long else 120,
         )
         idea = db.get(ContentIdea, run.idea_id) if run.idea_id else None
         asset = ContentAsset(
-            owner_id=run.owner_id, title=brief["topic"][:255], kind="short", source_type="script",
+            owner_id=run.owner_id, title=brief["topic"][:255], kind="long" if long else "short", source_type="script",
             script_text=text.strip(), status="draft",  # the Director picks the style
+            target_channel=ck.get("channel", ""),
         )
         if plan := ck.get("plan"):
             asset.scheduled_for, asset.schedule_mode = dt.datetime.fromisoformat(plan["publish_at"]), "youtube"
@@ -170,7 +187,7 @@ def _script(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         if idea is not None:
             idea.status, idea.asset_id = "made", asset.id
         _provider(ck, "script", provider)
-        ck["ask_format"] = True
+        ck["ask_format"] = not long  # AI video or facecam is a question for Shorts only
     elif asset.source_type == "video_to_script" and not (asset.script_text or "").strip():
         db.commit()  # release the write lock: the task below opens its own session
         task_extract_script_from_video(asset.id)
@@ -233,6 +250,8 @@ def _review(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
     cc = asset.copyright_check
     if cc is None or cc.status != "clear":
         return Hold("blocked", f"Copyright check: {cc.status if cc else 'not run'}. {cc.details if cc else ''}".strip())
+    if asset.approved_at is None and _auto_publish(db, ck):
+        asset.approved_at, asset.approved_by = _now(), "Auto-publish"
     if asset.approved_at is None:
         return Hold("awaiting_approval", "Copyright check is clear. Waiting for your approval to publish.")
     ck["review"] = {"copyright": "clear", "approved_by": asset.approved_by, "approved_at": as_utc(asset.approved_at).isoformat()}
@@ -245,8 +264,8 @@ def _publish(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         return Hold("blocked", reason)
     publish_at = None
     if not asset.youtube_video_id:
-        channel = _channel(db, run.owner_id)
-        if channel is None or not (channel.access_token_enc or channel.refresh_token_enc):
+        channel = _channel(db, run, ck)
+        if not has_token(channel):
             raise RuntimeError("Connect your YouTube channel in Settings before publishing.")
         scheduled = as_utc(asset.scheduled_for)
         if scheduled is not None and scheduled > _now() + dt.timedelta(minutes=2):
@@ -257,11 +276,17 @@ def _publish(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         vis = asset.youtube_visibility if asset.youtube_visibility in _ALLOWED_VISIBILITY else "private"
         tags = [t.strip() for t in (asset.youtube_tags or "").replace("\n", ",").split(",") if t.strip()]
         thumb = Path(asset.thumbnail_path) if asset.thumbnail_path else None
-        video_id = YouTubeService(channel, db).upload_video(
-            Path(asset.output_path), title=asset.title, description=asset.youtube_description, tags=tags,
-            privacy_status="private" if publish_at else vis, publish_at=publish_at, thumbnail_path=thumb,
-        )
+        if not uploads.start(asset.id):
+            raise RuntimeError("This video is being uploaded from its own page right now. Retry when that is done.")
+        try:
+            video_id = YouTubeService(channel, db).upload_video(
+                Path(asset.output_path), title=asset.title, description=asset.youtube_description, tags=tags,
+                privacy_status="private" if publish_at else vis, publish_at=publish_at, thumbnail_path=thumb,
+            )
+        finally:
+            uploads.finish(asset.id)
         asset.youtube_video_id, asset.schedule_mode = video_id, "youtube"
+        asset.target_channel = asset.target_channel or channel_ref(channel)  # stats must come from this same channel
         if publish_at:
             asset.upload_status = "scheduled"
         else:
@@ -310,7 +335,9 @@ def _learn(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
         return Hold("waiting", f"Next performance check ({check['label']}) is due {at:%Y-%m-%d %H:%M} UTC.", until=at)
 
     asset = _asset(db, run)
-    channel = _channel(db, run.owner_id)
+    channel = _channel(db, run, ck)
+    if channel is None:
+        return Hold("blocked", "The channel this video is on is not connected any more. Connect it again in Settings, then retry.")
     db.commit()
     task_sync_youtube_channel(channel.id)  # fresh stats + today's VideoStatsSnapshot
     db.expire_all()
@@ -359,6 +386,7 @@ def _learn(db: Session, run: PipelineRun, ck: dict) -> Hold | None:
 _STAGE_STEP = {S.research: "Researching the idea", S.script: "Writing the script", S.production: "Making the video",
                S.review: "Checking copyright", S.publish: "Uploading to YouTube", S.learn: "Reading new YouTube stats"}
 
+_NEEDS_VIDEO = (S.production, S.review, S.publish, S.learn)
 HANDLERS = {S.research: _research, S.script: _script, S.production: _production, S.review: _review, S.publish: _publish, S.learn: _learn}
 
 
@@ -382,6 +410,8 @@ def advance_run(run_id: int) -> None:
             with track_job(db, task_name=f"pipeline_{stage.value}", related_kind="pipeline_run", related_id=run_id):
                 checkpoint()
                 report(3, _STAGE_STEP[stage])
+                if stage in _NEEDS_VIDEO and _asset(db, run) is None:
+                    raise ValueError("The video of this run was deleted, so it can't continue. Delete the run.")
                 hold = HANDLERS[stage](db, run, ck)
         except Exception as exc:
             db.rollback()
@@ -425,15 +455,17 @@ def resume_interrupted_runs(db: Session) -> int:
 # ------------------------------------------------------------------ actions used by the API
 
 def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_id: int | None = None, topic: str = "",
-              plan_item: PlanItem | None = None, plan: dict | None = None) -> PipelineRun:
+              plan_item: PlanItem | None = None, plan: dict | None = None, channel: str = "") -> PipelineRun:
+    """`channel` is the YouTube id to publish on; an idea always goes to the channel it was found for."""
     topic = topic.strip()
     if not (idea_id or asset_id or topic):
         raise ValueError("Pick an idea, an existing asset, or type a topic.")
     if idea_id:
         idea = db.get(ContentIdea, idea_id)
-        channel = db.get(YouTubeChannel, idea.channel_id) if idea else None
-        if idea is None or channel is None or channel.owner_id != owner_id:
+        idea_channel = db.get(YouTubeChannel, idea.channel_id) if idea else None
+        if idea is None or idea_channel is None or idea_channel.owner_id != owner_id:
             raise ValueError("Idea not found.")
+        channel = channel_ref(idea_channel)
         if idea.status not in ("suggested", "approved"):
             raise ValueError(f"This idea is already '{idea.status}'.")
     if asset_id:
@@ -446,7 +478,7 @@ def start_run(db: Session, owner_id: int, *, idea_id: int | None = None, asset_i
     ).first()
     if clash:
         raise ValueError(f"Pipeline run #{clash.id} is already active for this item.")
-    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps({"topic": topic, **({"plan": plan} if plan else {})}))
+    run = PipelineRun(owner_id=owner_id, idea_id=idea_id, asset_id=asset_id, checkpoint=json.dumps({"topic": topic, "channel": channel, **({"plan": plan} if plan else {})}))
     db.add(run)
     if plan_item is not None:  # same commit, so a crash can never start one planned video twice
         db.flush()
@@ -462,6 +494,10 @@ def approve_run(db: Session, run: PipelineRun, approved_by: str) -> PipelineRun:
     if run.stage != S.review or run.status != "awaiting_approval":
         raise ValueError("This run is not waiting for approval.")
     asset = _asset(db, run)
+    if asset is None:
+        raise ValueError("The video of this run was deleted.")
+    if asset.status in ("queued", "processing"):
+        raise ValueError("A new version of this video is being made. Watch that one, then approve it.")
     asset.approved_at, asset.approved_by = _now(), approved_by[:255]
     run.status = "ready"
     db.commit()

@@ -49,12 +49,16 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
     elevenlabs_api_key: str = ""
+    pexels_api_key: str = ""  # free stock footage for long videos
+    pixabay_api_key: str = ""
     elevenlabs_voice_id: str = "21m00Tcm4TlvDq8ikWAM"
     ollama_api_base: str = "http://127.0.0.1:11434"
     llm_fallback_model: str = ""  # free local model tried when the main one is unset or fails; empty = first installed Ollama model
     ffmpeg_path: str = ""
     hyperframes_dir: str = ""  # optional; defaults to STUDIO_HYPERFRAMES_DIR or ../Hello-Guys/hyperframes
     workspace_dir: str = ""  # visible folder for recordings/videos; empty = ~/Documents/Creator Studio
+    youtube_category_id: str = "28"  # YouTube's category for uploads; 28 = Science & Technology
+    whisper_model: str = "base"  # base | small | medium | large-v3-turbo: bigger is slower but hears Hindi better
     sync_interval_minutes: int = 60  # 0 = manual only, 5 | 15 | 60 = background auto-sync interval
     advisor_interval_minutes: int = 360  # 0 = manual only, 60 | 360 | 1440 = advisor brief schedule
     # Narration voices (Settings -> Voices). voice_mode: "single" = one voice for the whole video, picked by
@@ -147,6 +151,8 @@ def _sync_llm_env(s: Settings) -> None:
         val = getattr(s, field_name, "")
         if val:
             os.environ[env_name] = val
+        else:
+            os.environ.pop(env_name, None)  # a key removed in Settings must stop working at once
 
 
 def _build_settings() -> Settings:

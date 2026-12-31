@@ -13,10 +13,9 @@ What the API gives us, and the one thing it doesn't:
     dislikeCount field for anyone, including the video's own owner. If you
     need that number, the only place it still shows is the YouTube Studio UI,
     not any API.
-  - Per-video traffic-source/retention/revenue data needs the separate
-    YouTube Analytics API (youtubeAnalytics/v2, reports.query) — not pulled
-    here yet; see the TODO in task_sync_youtube_channel if you want it. That
-    API is also the only place a channel owner can still see dislikes.
+  - Watch time, traffic sources and subscribers won or lost per day come from
+    the separate YouTube Analytics API (see fetch_analytics). The user has to
+    enable that API in the same Google Cloud project.
   - commentThreads().list -> top-level comments: author, text, like count,
     published time. Comments disabled/restricted on a video isn't an error,
     just an empty result (see fetch_top_comments).
@@ -55,6 +54,7 @@ class YouTubePermissionError(Exception):
     """Raised when the stored Google OAuth grant lacks edit permission for YouTube."""
 
 
+SHORT_MAX_SECONDS = 180  # YouTube allows Shorts up to 3 minutes
 YOUTUBE_STUDIO_BASE_URL = "https://studio.youtube.com/"
 
 
@@ -100,7 +100,7 @@ def normalize_video_item(item: dict) -> dict:
         "thumbnail_url": thumb_url,
         "published_at": snippet.get("publishedAt", ""),
         "duration_seconds": duration_seconds,
-        "is_short": 0 < duration_seconds <= 60,
+        "is_short": 0 < duration_seconds <= SHORT_MAX_SECONDS,
         "view_count": int(stats.get("viewCount", 0) or 0),
         "like_count": int(stats.get("likeCount", 0) or 0),
         "comment_count": int(stats.get("commentCount", 0) or 0),
@@ -205,6 +205,7 @@ def _credentials_for(channel: YouTubeChannel) -> Credentials:
         client_id=s.google_client_id,
         client_secret=s.google_client_secret,
         scopes=CHANNEL_SCOPES,
+        expiry=channel.token_expiry.replace(tzinfo=None) if channel.token_expiry else None,  # google-auth wants naive UTC
     )
 
 
@@ -249,6 +250,7 @@ class YouTubeService:
             channel.access_token_enc = encrypt(creds.token)
             channel.token_expiry = creds.expiry.replace(tzinfo=dt.timezone.utc) if creds.expiry else None
             db.commit()
+        self._creds = creds
         self._client = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
     def fetch_my_channel(self) -> dict:
@@ -258,6 +260,22 @@ class YouTubeService:
         )
         items = resp.get("items", [])
         return items[0] if items else {}
+
+    def fetch_analytics(self, start: dt.date, end: dt.date) -> dict:
+        """{"daily", "traffic", "top"}: rows of the YouTube Analytics API for this channel, as dicts keyed by column."""
+        client = build("youtubeAnalytics", "v2", credentials=self._creds, cache_discovery=False)
+
+        def rows(metrics: str, **kwargs) -> list[dict]:
+            resp = _execute_with_retry(client.reports().query(
+                ids="channel==MINE", startDate=start.isoformat(), endDate=end.isoformat(), metrics=metrics, **kwargs))
+            names = [h["name"] for h in resp.get("columnHeaders", [])]
+            return [dict(zip(names, row)) for row in resp.get("rows", [])]
+
+        return {
+            "daily": rows("views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost", dimensions="day", sort="day"),
+            "traffic": rows("views,estimatedMinutesWatched", dimensions="insightTrafficSourceType", sort="-views"),
+            "top": rows("views,estimatedMinutesWatched,averageViewDuration,subscribersGained", dimensions="video", sort="-views", maxResults=10),
+        }
 
     def resolve_channel(self, ref: str) -> dict:
         """Look up any public channel from a `UC...` id, `@handle`, or a youtube.com URL containing one.
@@ -381,7 +399,7 @@ class YouTubeService:
             "snippet": {
                 "title": (title or "Creator Studio Video").strip()[:100],
                 "description": (description or "").strip()[:5000],
-                "categoryId": "28",  # Science & Technology
+                "categoryId": get_settings().youtube_category_id,
             },
             "status": status_body,
         }

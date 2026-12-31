@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.job_control import JobCancelled
 from app.models import ContentAsset
 from app.studio_engine import audio_mux, beat_builder, explainer, renderer
 from app.studio_engine import facecam_fx as fx
@@ -224,6 +225,8 @@ def render_visuals(asset: ContentAsset, beats: list[dict[str, Any]], layouts: li
         out = work / "visuals.mp4"
         renderer._run_hyperframes(Path(hf), project, out, renderer.FPS)
         return out
+    except JobCancelled:
+        raise
     except Exception:
         logger.warning("facecam_visuals_failed_keeping_face", extra={"asset_id": asset.id}, exc_info=True)
         return None

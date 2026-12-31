@@ -200,7 +200,7 @@ def import_sqlite_database(upload_path: Path) -> dict[str, Any]:
             try:
                 active_jobs = int(
                     check_db.execute(
-                        select(func.count()).select_from(BackgroundJob).where(BackgroundJob.status == "running")
+                        select(func.count()).select_from(BackgroundJob).where(BackgroundJob.status.in_(("running", "paused")))
                     ).scalar_one()
                 )
             except Exception:

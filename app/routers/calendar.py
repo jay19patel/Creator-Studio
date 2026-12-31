@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
 from app.auth.deps import get_current_user
+from app.channels import channel_for
 from app.database import get_db
 from app.date_filters import as_utc, local_date
 from app.models import ContentAsset, User, YouTubeChannel
@@ -87,9 +88,7 @@ def _cancel_youtube_schedule(db: Session, user: User, asset: ContentAsset) -> No
         return
     if asset.scheduled_for is not None and as_utc(asset.scheduled_for) <= dt.datetime.now(dt.timezone.utc):
         raise HTTPException(status_code=400, detail="YouTube has already published this video. Use Mark uploaded instead.")
-    channel = db.execute(
-        select(YouTubeChannel).where(YouTubeChannel.owner_id == user.id).order_by(YouTubeChannel.id.asc())
-    ).scalars().first()
+    channel = channel_for(db, user.id, asset.target_channel)
     if channel is None:
         raise HTTPException(status_code=400, detail="Reconnect your YouTube channel to cancel this publish time.")
     try:

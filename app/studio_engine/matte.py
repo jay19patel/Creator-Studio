@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
-from app.job_control import checkpoint, fraction
+from app.job_control import JobCancelled, checkpoint, fraction, run_process
 from app.studio_engine.media_tools import ffmpeg_bin
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,37 @@ def _probe(take: Path) -> tuple[int, int, float]:
     return int(size[1]), int(size[2]), seconds
 
 
+def centre_of(src: Path, spans: list[list[float]]) -> list[float]:
+    """Where the speaker's head is in every span (0..1 from the left), so a 9:16 crop can follow them.
+    0.5, the middle, when nobody is found or the model can't run."""
+    try:
+        width, height, _seconds = _probe(src)
+        import numpy as np
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(str(ensure_model()), providers=["CPUExecutionProvider"])
+        mw, mh = input_size(width, height)
+        out = []
+        for a, b in spans:
+            seen = []
+            for part in (0.2, 0.5, 0.8):
+                raw = run_process([ffmpeg_bin(), "-v", "error", "-ss", f"{a + (b - a) * part:.3f}", "-i", str(src), "-frames:v", "1",
+                                   "-vf", f"scale={mw}:{mh}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], timeout=120, text=False).stdout
+                if len(raw) != mw * mh * 3:
+                    continue
+                img = np.frombuffer(raw, np.uint8).reshape(mh, mw, 3).astype(np.float32) / 127.5 - 1.0
+                head = head_of(session.run(None, {"input": img.transpose(2, 0, 1)[None]})[0][0, 0])
+                if head:
+                    seen.append(head[0])
+            out.append(sorted(seen)[len(seen) // 2] if seen else 0.5)
+        return out
+    except JobCancelled:
+        raise
+    except Exception:
+        logger.warning("speaker_not_found_cropping_the_middle", exc_info=True)
+        return [0.5] * len(spans)
+
+
 def make(take: Path, out: Path) -> dict[str, Any] | None:
     """Write the matte of `take` (its own size, 30 fps) to `out`. Returns {"size": (w, h), "heads": the head of
     every frame (see head_of)}, or None when the matte can't be made."""
@@ -165,7 +196,7 @@ def make(take: Path, out: Path) -> dict[str, Any] | None:
         reader.kill()
         writer.kill()
         out.unlink(missing_ok=True)
-        if not isinstance(exc, Exception):
+        if isinstance(exc, JobCancelled) or not isinstance(exc, Exception):
             raise  # a cancelled job stops here
         logger.warning("matte_failed_words_stay_in_front", exc_info=True)
         return None
