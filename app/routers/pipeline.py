@@ -56,7 +56,7 @@ _NEEDS_YOU = {"awaiting_choice", "awaiting_approval", "blocked", "failed", "need
 
 @router.get("/items")
 def pipeline_items(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Every video made from a script, in one list on the six pipeline stages. Old videos cut from a link are only in the Content library."""
+    """Every video made from a script, in one list on the six pipeline stages. Videos made from a link are only in the Content library."""
     assets = db.execute(select(ContentAsset).where(ContentAsset.owner_id == user.id,
                                                    ContentAsset.source_type.not_like("youtube_url%"))).scalars().all()
     runs = db.execute(select(PipelineRun).where(PipelineRun.owner_id == user.id).order_by(PipelineRun.id.desc())).scalars().all()

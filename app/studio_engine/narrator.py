@@ -13,7 +13,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from app.job_control import checkpoint, fraction
+from app.job_control import checkpoint, fraction, run_process
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +141,7 @@ def _decode_mp3_to_pcm24k(mp3_bytes: bytes, work_dir: Path, ffmpeg_bin: str) -> 
     wav_path = work_dir / "line.wav"
     mp3_path.write_bytes(mp3_bytes)
     try:
-        subprocess.run(
+        run_process(
             [
                 ffmpeg_bin,
                 "-v",
@@ -159,12 +159,10 @@ def _decode_mp3_to_pcm24k(mp3_bytes: bytes, work_dir: Path, ffmpeg_bin: str) -> 
                 "s16",
                 str(wav_path),
             ],
-            check=True,
-            capture_output=True,
             timeout=60,
-        )
+        ).check_returncode()
     except subprocess.CalledProcessError as exc:
-        raise VoiceSynthesisError(f"FFmpeg could not decode Edge TTS audio: {exc.stderr.decode(errors='ignore')}") from exc
+        raise VoiceSynthesisError(f"FFmpeg could not decode Edge TTS audio: {exc.stderr}") from exc
     with wave.open(str(wav_path), "rb") as reader:
         return reader.readframes(reader.getnframes())
 

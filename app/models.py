@@ -64,8 +64,8 @@ class ContentAsset(Base):
     # short | long | pdf
 
     source_type: Mapped[str] = mapped_column(String(32))
-    # script | video_to_script | news_short | facecam_recording
-    # (youtube_url_clip | youtube_url_regenerate: made by older versions, only kept to watch and upload)
+    # youtube_url_clip | youtube_url_regenerate | script | video_to_script |
+    # news_short | facecam_recording
 
     source_url: Mapped[str] = mapped_column(String(1000), default="")
     script_text: Mapped[str] = mapped_column(Text, default="")
@@ -93,6 +93,11 @@ class ContentAsset(Base):
     schedule_mode: Mapped[str] = mapped_column(String(32), default="local")
     # local | youtube
     youtube_video_id: Mapped[str] = mapped_column(String(64), default="")
+    target_channel: Mapped[str] = mapped_column(String(64), default="")
+    # YouTube id ("UC...") of the channel to publish on; empty = the first connected one. See app/channels.py.
+    clip: Mapped[str] = mapped_column(Text, default="")
+    # JSON of a clip cut from a longer video: {"mode": topics | duration | chapters, "file": local path or "",
+    # "seconds", "count"}, plus "spans" once chosen. See app/studio_engine/topic_clips.py.
     uploaded_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     # Human approval gate: the pipeline's Publish stage refuses any asset where this is unset.
@@ -371,7 +376,7 @@ class PlanItem(Base):
     title: Mapped[str] = mapped_column(String(255))
     points: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of topics to cover
     theme: Mapped[str] = mapped_column(String(255), default="")  # of its week
-    format: Mapped[str] = mapped_column(String(16), default="ai_video")  # ai_video | facecam
+    format: Mapped[str] = mapped_column(String(16), default="ai_video")  # ai_video | facecam | long_video
     publish_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, index=True)
     started_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)  # stays set if the run is deleted
 
@@ -394,6 +399,8 @@ class ChannelStrategy(Base):
     voice_tone: Mapped[str] = mapped_column(Text, default="")
     competitors: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of YouTube channel IDs (3-5)
     boundaries: Mapped[str] = mapped_column(Text, default="")  # topics/styles to avoid
+    niches: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of keys of app.news.NICHES
+    news_feeds: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of the user's own RSS/Atom links
     ideas_refreshed_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=_utcnow, onupdate=_utcnow)
@@ -416,7 +423,7 @@ class ContentIdea(Base):
     title: Mapped[str] = mapped_column(String(255))
     title_key: Mapped[str] = mapped_column(String(255))  # lowercased alphanumerics, for dedupe
     evidence_label: Mapped[str] = mapped_column(String(24))
-    # competitor-backed | trend-backed | own-channel-backed
+    # competitor-backed | trend-backed | own-channel-backed | news-backed
     evidence_detail: Mapped[str] = mapped_column(Text, default="")
     score: Mapped[int] = mapped_column(default=0)  # 0-100, rank within a refresh
     status: Mapped[str] = mapped_column(String(16), default="suggested")

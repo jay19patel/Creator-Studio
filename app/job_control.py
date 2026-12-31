@@ -44,6 +44,7 @@ class JobControl:
 
 
 _controls: dict[int, JobControl] = {}
+_children: set[subprocess.Popen] = set()  # every running child, also those started outside a job
 _current: contextvars.ContextVar[JobControl | None] = contextvars.ContextVar("job_control", default=None)
 
 
@@ -122,6 +123,13 @@ def _signal(proc: subprocess.Popen, sig: int) -> None:
         pass
 
 
+def kill_children() -> None:
+    """Stop every running child when the app closes. They run in their own process groups, so stopping ours
+    does not reach them and FFmpeg or Chrome would keep working for minutes."""
+    for proc in list(_children):
+        _signal(proc, signal.SIGKILL)
+
+
 def cancel(job_id: int) -> bool:
     ctl = _controls.get(job_id)
     if ctl is None:
@@ -169,6 +177,7 @@ def run_process(
     proc = subprocess.Popen(
         list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, cwd=cwd, env=env, start_new_session=True
     )
+    _children.add(proc)
     with ctl.lock:
         ctl.procs.add(proc)
     if ctl.paused:  # paused between the checkpoint and the launch
@@ -191,6 +200,7 @@ def run_process(
                         proc.communicate()
                         raise subprocess.TimeoutExpired(list(cmd), timeout) from None
     finally:
+        _children.discard(proc)
         with ctl.lock:
             ctl.procs.discard(proc)
     if ctl.cancelled.is_set():  # killed by cancel() while communicate() was returning

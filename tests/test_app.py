@@ -72,9 +72,9 @@ def test_encrypt_empty_string_is_empty():
 
 
 def test_classify_video_tag_is_noop_without_llm_model():
-    from app.llm import classify_video_tag
+    from app.llm import classify_video_tags
 
-    assert classify_video_tag("Some title", "some description") == ""
+    assert classify_video_tags({"v1": "Some title | some description"}) == {}
 
 
 def test_script_studio_branches_by_create_as(monkeypatch):
@@ -1374,7 +1374,7 @@ def test_render_script_video_creates_mp4(tmp_path, monkeypatch):
     ensure_schema_columns()
 
     db = SessionLocal()
-    asset_id = empty_id = long_id = None
+    asset_id = empty_id = None
     try:
         user = get_or_create_desktop_user(db)
         asset = ContentAsset(
@@ -1393,17 +1393,9 @@ def test_render_script_video_creates_mp4(tmp_path, monkeypatch):
             script_text="   ",
             status="queued",
         )
-        long_vid = ContentAsset(
-            owner_id=user.id,
-            title="Long Video Rejected",
-            kind="long",
-            source_type="script",
-            script_text="This should be rejected because Shorts only.",
-            status="queued",
-        )
-        db.add_all([asset, empty, long_vid])
+        db.add_all([asset, empty])
         db.commit()
-        asset_id, empty_id, long_id = asset.id, empty.id, long_vid.id
+        asset_id, empty_id = asset.id, empty.id
 
         task_render_script_video(asset_id)
         db.expire_all()
@@ -1418,22 +1410,8 @@ def test_render_script_video_creates_mp4(tmp_path, monkeypatch):
         failed = db.get(ContentAsset, empty_id)
         assert failed is not None
         assert failed.status == "failed"
-
-        task_render_script_video(long_id)
-        db.expire_all()
-        rejected = db.get(ContentAsset, long_id)
-        assert rejected is not None
-        assert rejected.status == "failed"
-        assert "shorts" in rejected.error.lower()
-
-        # API also blocks AI script-to-video creation for long format.
-        api_reject = client.post(
-            "/api/scripts",
-            json={"title": "Too long", "script_text": "hello world", "create_as": "ai_video", "length": "long"},
-        )
-        assert api_reject.status_code == 400
     finally:
-        for aid in (asset_id, empty_id, long_id):
+        for aid in (asset_id, empty_id):
             if aid is not None:
                 db.query(BackgroundJob).filter_by(related_kind="content_asset", related_id=aid).delete()
                 row = db.get(ContentAsset, aid)

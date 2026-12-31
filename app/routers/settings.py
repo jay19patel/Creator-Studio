@@ -30,7 +30,23 @@ ALLOWED_SYNC_INTERVALS = (0, 5, 15, 60)
 ALLOWED_IDEA_INTERVALS = (0, 360, 1440, 10080)
 
 
+YOUTUBE_CATEGORIES = {
+    "1": "Film & Animation", "2": "Autos & Vehicles", "10": "Music", "15": "Pets & Animals", "17": "Sports",
+    "19": "Travel & Events", "20": "Gaming", "22": "People & Blogs", "23": "Comedy", "24": "Entertainment",
+    "25": "News & Politics", "26": "Howto & Style", "27": "Education", "28": "Science & Technology",
+}
+WHISPER_MODELS = {
+    "base": "Base: fastest, best for clear English", "small": "Small: better for Hindi and Hinglish",
+    "medium": "Medium: slow, more accurate", "large-v3-turbo": "Large turbo: most accurate, needs about 6 GB memory",
+}
+SECRETS = ("google_client_secret", "openai_api_key", "anthropic_api_key", "gemini_api_key", "elevenlabs_api_key",
+           "pexels_api_key", "pixabay_api_key")
+
+
 class SettingsUpdate(BaseModel):
+    clear_secrets: list[str] = []  # names from SECRETS to forget
+    youtube_category_id: str | None = None
+    whisper_model: str | None = None
     google_client_id: str | None = None
     google_client_secret: str | None = None
     llm_model: str | None = None
@@ -38,6 +54,8 @@ class SettingsUpdate(BaseModel):
     anthropic_api_key: str | None = None
     gemini_api_key: str | None = None
     elevenlabs_api_key: str | None = None
+    pexels_api_key: str | None = None
+    pixabay_api_key: str | None = None
     elevenlabs_voice_id: str | None = None
     llm_fallback_model: str | None = None
     ollama_api_base: str | None = None
@@ -65,7 +83,13 @@ def _settings_view(s: Settings) -> dict:
         "has_anthropic_key": bool(s.anthropic_api_key),
         "has_gemini_key": bool(s.gemini_api_key),
         "has_elevenlabs_key": bool(s.elevenlabs_api_key),
+        "has_pexels_key": bool(s.pexels_api_key),
+        "has_pixabay_key": bool(s.pixabay_api_key),
         "elevenlabs_voice_id": s.elevenlabs_voice_id,
+        "youtube_category_id": s.youtube_category_id,
+        "youtube_categories": YOUTUBE_CATEGORIES,
+        "whisper_model": s.whisper_model,
+        "whisper_models": WHISPER_MODELS,
         "llm_fallback_model": s.llm_fallback_model,
         "ollama_api_base": s.ollama_api_base,
         "ffmpeg_path": s.ffmpeg_path,
@@ -111,13 +135,14 @@ def write_settings(payload: SettingsUpdate, user: User = Depends(get_current_use
             updates[field] = val.strip()
 
     # Secrets: only overwrite if user entered a non-empty value (blank keeps existing secret).
-    for secret_field in (
-        "google_client_secret",
-        "openai_api_key",
-        "anthropic_api_key",
-        "gemini_api_key",
-        "elevenlabs_api_key",
-    ):
+    updates.update({name: "" for name in payload.clear_secrets if name in SECRETS})
+    for field, allowed in (("youtube_category_id", YOUTUBE_CATEGORIES), ("whisper_model", WHISPER_MODELS)):
+        val = getattr(payload, field)
+        if val is not None:
+            if val not in allowed:
+                raise HTTPException(status_code=400, detail=f"Unknown {field.replace('_', ' ')}.")
+            updates[field] = val
+    for secret_field in SECRETS:
         val = getattr(payload, secret_field)
         if val is not None and val.strip():
             updates[secret_field] = val.strip()
@@ -223,7 +248,7 @@ def export_database(user: User = Depends(get_current_user)):
 
 
 @router.post("/database/import")
-async def import_database(file: UploadFile = File(...), user: User = Depends(get_current_user)):
+def import_database(file: UploadFile = File(...), user: User = Depends(get_current_user)):
     """Validate and import an uploaded Creator Studio SQLite database backup."""
     tmp_path: Path | None = None
     total_bytes = 0
@@ -232,7 +257,7 @@ async def import_database(file: UploadFile = File(...), user: User = Depends(get
         with tempfile.NamedTemporaryFile(prefix="creator-studio-upload-", suffix=".db", delete=False) as tmp:
             tmp_path = Path(tmp.name)
             while True:
-                chunk = await file.read(chunk_size)
+                chunk = file.file.read(chunk_size)
                 if not chunk:
                     break
                 total_bytes += len(chunk)
@@ -249,6 +274,6 @@ async def import_database(file: UploadFile = File(...), user: User = Depends(get
     except DatabaseBackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
-        await file.close()
+        file.file.close()
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

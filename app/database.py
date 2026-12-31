@@ -53,8 +53,14 @@ _ADDED_COLUMNS = {
         ("approved_at", "DATETIME"),
         ("approved_by", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("scene_media", "TEXT NOT NULL DEFAULT ''"),
+        ("target_channel", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("clip", "TEXT NOT NULL DEFAULT ''"),
     ],
-    "channel_strategies": [("ideas_refreshed_at", "DATETIME")],
+    "channel_strategies": [
+        ("ideas_refreshed_at", "DATETIME"),
+        ("niches", "TEXT NOT NULL DEFAULT '[]'"),
+        ("news_feeds", "TEXT NOT NULL DEFAULT '[]'"),
+    ],
     "youtube_channels": [
         ("thumbnail_url", "VARCHAR(500) NOT NULL DEFAULT ''"),
         ("last_synced_at", "DATETIME"),

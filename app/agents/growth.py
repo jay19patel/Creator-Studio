@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import news
 from app.channel_analysis import analyze_channel_profile, get_channel_focus_topics
 from app.database import SessionLocal
 from app.date_filters import as_utc
@@ -31,7 +32,7 @@ from app.youtube.service import YouTubeService
 
 logger = logging.getLogger(__name__)
 
-EVIDENCE_LABELS = ("competitor-backed", "trend-backed", "own-channel-backed")
+EVIDENCE_LABELS = ("competitor-backed", "trend-backed", "own-channel-backed", "news-backed")
 MAX_COMPETITORS = 5
 _SCAN_TTL_SECONDS = 6 * 3600  # competitor stats barely move within hours; keeps quota use tiny
 _SCAN_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
@@ -66,6 +67,8 @@ def save_strategy(
     voice_tone: str,
     boundaries: str,
     competitor_refs: list[str],
+    niches: list[str] | None = None,
+    news_feeds: list[str] | None = None,
 ) -> ChannelStrategy:
     """Create or update the channel's onboarding answers. Competitor refs (`UC...` id, `@handle` or URL) are
     resolved to real channels; ones already stored by id are kept without another API call."""
@@ -73,6 +76,13 @@ def save_strategy(
     if len(refs) > MAX_COMPETITORS:
         raise ValueError(f"Add at most {MAX_COMPETITORS} competitor channels.")
     strategy = get_strategy(db, channel.id)
+    feeds = [f.strip() for f in news_feeds or [] if f.strip()]
+    if len(feeds) > news.MAX_FEEDS or len(niches or []) > news.MAX_NICHES:
+        raise ValueError(f"Choose at most {news.MAX_NICHES} niches and {news.MAX_FEEDS} news feeds.")
+    if any(not f.lower().startswith(("http://", "https://")) for f in feeds):
+        raise ValueError("A news feed must be a link that starts with https://.")
+    if any(n not in news.NICHES for n in niches or []):
+        raise ValueError("Unknown niche.")
     known = {c["id"]: c for c in get_competitors(strategy)}
     resolved: list[dict] = []
     svc = None
@@ -94,6 +104,10 @@ def save_strategy(
     strategy.voice_tone = voice_tone.strip()
     strategy.boundaries = boundaries.strip()
     strategy.competitors = json.dumps(resolved)
+    if niches is not None:
+        strategy.niches = json.dumps(niches)
+    if news_feeds is not None:
+        strategy.news_feeds = json.dumps(feeds)
     db.commit()
     db.refresh(strategy)
     return strategy
@@ -108,6 +122,8 @@ def strategy_to_dict(strategy: ChannelStrategy | None) -> dict | None:
         "voice_tone": strategy.voice_tone,
         "boundaries": strategy.boundaries,
         "competitors": get_competitors(strategy),
+        "niches": news.saved(strategy.niches),
+        "news_feeds": news.saved(strategy.news_feeds),
         "ideas_refreshed_at": strategy.ideas_refreshed_at.isoformat() if strategy.ideas_refreshed_at else None,
     }
 
@@ -250,6 +266,8 @@ def strategy_context(db: Session, channel: YouTubeChannel) -> str:
                              ("Boundaries — never cover or imitate", strat.boundaries)):
             if value:
                 lines.append(f"{label}: {value}")
+    if strat and (chosen := [news.NICHES[n][0] for n in news.saved(strat.niches) if n in news.NICHES]):
+        lines.append("Niches: " + ", ".join(chosen))
     if focus := get_channel_focus_topics(channel):
         lines.append("Niche focus topics: " + ", ".join(focus[:10]))
     if worked := what_worked_context(db, channel):
@@ -318,7 +336,7 @@ def _trend_pool(db: Session, user: User, region: str) -> list[dict]:
     return [{"title": v["title"], "views": v["view_count"], "channel": v["channel_title"]} for v in resp.get("items", [])[:12]]
 
 
-def _fallback_ideas(scan: dict, trends: list[dict], own: dict, limit: int) -> list[dict]:
+def _fallback_ideas(scan: dict, trends: list[dict], own: dict, limit: int, headlines: list[dict] = ()) -> list[dict]:
     """No-LLM ideas straight from the evidence, so the agent still works with Ollama down."""
     comp = [(c["title"], v) for c in scan.get("competitors", []) for v in c["top_videos"][:2]]
     pools = [
@@ -328,6 +346,7 @@ def _fallback_ideas(scan: dict, trends: list[dict], own: dict, limit: int) -> li
          for v in own["top_videos"][:3]]
         + [(f"{kw}: a beginner's guide", "own-channel-backed", "A channel keyword none of your videos cover yet")
            for kw in own["keywords_missing_from_videos"][:3]],
+        [(f"{n['title']}: what it means for you", "news-backed", f"In the news now{': ' + n['source'] if n['source'] else ''}") for n in headlines],
     ]
     out: list[dict] = []
     for rank in range(limit):
@@ -338,27 +357,29 @@ def _fallback_ideas(scan: dict, trends: list[dict], own: dict, limit: int) -> li
     return [{**idea, "score": 90 - i * 5} for i, idea in enumerate(out)]
 
 
-def _ai_ideas(context: str, scan: dict, trends: list[dict], own: dict, avoid: list[str], limit: int) -> list[dict]:
+def _ai_ideas(context: str, scan: dict, trends: list[dict], own: dict, avoid: list[str], limit: int, headlines: list[dict] = ()) -> list[dict]:
     prompt = (
         f"You are a YouTube growth strategist. Propose up to {limit} video ideas for this creator, ranked best first.\n\n"
         f"{context or '(creator has not completed onboarding)'}\n\n"
         f"EVIDENCE 1 — competitor patterns: {json.dumps(scan.get('patterns', {}))}\n"
         f"Competitor top videos: {json.dumps([(c['title'], [v['title'] for v in c['top_videos'][:3]]) for c in scan.get('competitors', [])])}\n"
         f"EVIDENCE 2 — trending in the niche now: {json.dumps(trends[:10])}\n"
-        f"EVIDENCE 3 — the creator's own channel: {json.dumps(own)}\n\n"
+        f"EVIDENCE 3 — the creator's own channel: {json.dumps(own)}\n"
+        f"EVIDENCE 4 — news of this week in the creator's niches: {json.dumps([n['title'] for n in headlines])}\n\n"
         f"Never suggest these (already used or rejected): {json.dumps(avoid[:40])}\n\n"
         'Reply with only a JSON array of {"title": str (<=90 chars, a real video title), "evidence_label": one of '
-        '"competitor-backed" | "trend-backed" | "own-channel-backed", "evidence_detail": str naming the specific '
-        'evidence above that backs it, "score": 0-100}. Only use a label whose evidence section above is non-empty.'
+        '"competitor-backed" | "trend-backed" | "own-channel-backed" | "news-backed", "evidence_detail": str naming the specific '
+        'evidence above that backs it, "angle": one sentence with a fresh angle this creator can take, "score": 0-100}. Only use a label whose evidence section above is non-empty.'
     )
     return extract_json(complete(prompt, max_tokens=1100, timeout=150))
 
 
-def _valid_ideas(raw: list, scan: dict, trends: list, own: dict, boundaries: str, limit: int) -> list[dict]:
+def _valid_ideas(raw: list, scan: dict, trends: list, own: dict, boundaries: str, limit: int, headlines: list[dict] = ()) -> list[dict]:
     has = {
         "competitor-backed": any(c["top_videos"] for c in scan.get("competitors", [])),
         "trend-backed": bool(trends),
         "own-channel-backed": bool(own["top_videos"] or own["keywords_missing_from_videos"]),
+        "news-backed": bool(headlines),
     }
     banned = [b.strip().lower() for b in re.split(r"[,;\n]+", boundaries or "") if b.strip()]
     out = []
@@ -373,7 +394,8 @@ def _valid_ideas(raw: list, scan: dict, trends: list, own: dict, boundaries: str
             score = max(0, min(100, int(item.get("score", 0))))
         except (TypeError, ValueError):
             score = 0
-        out.append({"title": title, "evidence_label": label, "evidence_detail": str(item.get("evidence_detail", ""))[:500], "score": score})
+        detail, angle = str(item.get("evidence_detail", ""))[:500], str(item.get("angle") or "").strip()[:300]
+        out.append({"title": title, "evidence_label": label, "evidence_detail": f"{detail} Angle: {angle}" if angle else detail, "score": score})
     return out[:limit]
 
 
@@ -388,6 +410,7 @@ def generate_ideas(db: Session, channel: YouTubeChannel, user: User, *, limit: i
         scan = {"competitors": [], "patterns": {}}
     trends = _trend_pool(db, user, region)
     own = _own_pool(channel)
+    headlines = news.headlines(strategy)
 
     existing = db.execute(select(ContentIdea.title, ContentIdea.title_key, ContentIdea.status).where(ContentIdea.channel_id == channel.id)).all()
     known_keys = {k for _t, k, _s in existing}
@@ -395,12 +418,12 @@ def generate_ideas(db: Session, channel: YouTubeChannel, user: User, *, limit: i
     boundaries = strategy.boundaries if strategy else ""
 
     try:
-        ranked = _valid_ideas(_ai_ideas(strategy_context(db, channel), scan, trends, own, avoid, limit), scan, trends, own, boundaries, limit)
+        ranked = _valid_ideas(_ai_ideas(strategy_context(db, channel), scan, trends, own, avoid, limit, headlines), scan, trends, own, boundaries, limit, headlines)
     except Exception:
         logger.info("idea_ranking_llm_unavailable", exc_info=True)
         ranked = []
     if not ranked:
-        ranked = _valid_ideas(_fallback_ideas(scan, trends, own, limit), scan, trends, own, boundaries, limit)
+        ranked = _valid_ideas(_fallback_ideas(scan, trends, own, limit, headlines), scan, trends, own, boundaries, limit, headlines)
 
     for idea in ranked:
         key = title_key(idea["title"])

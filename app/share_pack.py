@@ -36,7 +36,7 @@ PENDING_TTL_S = 3600
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm")
 THUMB_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 CONTENT_KINDS = ("short", "long", "pdf")
-SOURCE_TYPES = ("script", "video_to_script", "news_short", "facecam_recording")
+SOURCE_TYPES = ("youtube_url_clip", "youtube_url_regenerate", "script", "video_to_script", "news_short", "facecam_recording")
 VISIBILITIES = ("private", "unlisted", "public")
 SCRIPT_FIELDS = ("title", "kind", "source_type", "source_url", "style", "script_text",
                  "youtube_description", "youtube_tags", "youtube_visibility")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import textwrap
 import zlib
 from typing import Any
 
@@ -14,6 +15,7 @@ from app.studio_engine.explainer import MOODS, VISUALS
 
 logger = logging.getLogger(__name__)
 
+_MAX_SAY = 360  # letters one beat speaks
 _DARK_STYLES = frozenset({"sci_fi", "trading_breakdown"})
 _NUMBER_RE = re.compile(r"(₹\s?[\d.,]+|\$\s?[\d.,]+|\b\d+(?:\.\d+)?%|\b\d+x\b|\b\d{2,}\b)", re.I)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
@@ -119,12 +121,15 @@ def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dic
         if buf:
             raw_segments.append(" ".join(buf))
 
-    if len(raw_segments) > 6:
-        merged: list[str] = []
-        step = max(1, (len(raw_segments) + 4) // 5)
-        for idx in range(0, len(raw_segments), step):
-            merged.append(" ".join(raw_segments[idx : idx + step]))
-        raw_segments = merged[:6]
+    if len(raw_segments) > 6:  # fewer, longer beats, but never more than a beat can say
+        merged = [raw_segments[0]]
+        goal = max(_MAX_SAY // 2, sum(map(len, raw_segments)) // 5)
+        for seg in raw_segments[1:]:
+            if len(merged[-1]) + len(seg) < min(goal, _MAX_SAY):
+                merged[-1] += " " + seg
+            else:
+                merged.append(seg)
+        raw_segments = merged
 
     if not raw_segments:
         raw_segments = [title or script_text[:120]]
@@ -136,13 +141,14 @@ def _build_beats_heuristic(title: str, script_text: str, style: str) -> list[dic
 
 def _beats_from_segments(title: str, raw_segments: list[str], style: str) -> list[dict[str, Any]]:
     beats: list[dict[str, Any]] = []
+    raw_segments = [piece for seg in raw_segments for piece in textwrap.wrap(" ".join(seg.split()), _MAX_SAY, break_on_hyphens=False)]
     total = len(raw_segments)
     for idx, chunk in enumerate(raw_segments):
         visual, mood = _pick_visual_for_chunk(chunk, style=style, index=idx, total=total, title=title)
         headline = title if idx == 0 else chunk
         beats.append(
             {
-                "say": " ".join(chunk.split())[:360],
+                "say": chunk,
                 "title": _highlight_headline(headline, max_words=6),
                 "visual": visual,
                 "mood": mood,
@@ -196,7 +202,7 @@ def _sanitize_beats(raw_beats: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_beats, list):
         return []
     cleaned: list[dict[str, Any]] = []
-    for item in raw_beats[:7]:
+    for item in raw_beats[:12]:
         if not isinstance(item, dict):
             continue
         say = " ".join(str(item.get("say") or "").split())[:360]
@@ -235,7 +241,7 @@ def _vary_visuals(beats: list[dict[str, Any]], style: str) -> list[dict[str, Any
             'Reply with only JSON: {"beats": [{"title": "max 6 words with *highlight*", "visual": {"type": "...", "lines": '
             f'["..."]}}, "mood": "base|sky|dark"}}]}}, one per line, in order.\nTypes:\n{guide}\nStyle: {style}\n\n'
             + "\n".join(f"{i + 1}. {b['say']}" for i, b in enumerate(beats)),
-            max_tokens=1500, timeout=90,
+            max_tokens=max(1500, 160 * len(beats)), timeout=max(90, 8 * len(beats)),
         )
         picked = _extract_json_object(raw).get("beats")
         if not isinstance(picked, list) or len(picked) != len(beats):

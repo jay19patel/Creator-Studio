@@ -15,8 +15,10 @@ import threading
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import news
 from app.agents import growth
-from app.agents.pipeline import _channel, retry_run, start_run
+from app.agents.pipeline import retry_run, start_run
+from app.channels import channel_for
 from app.database import SessionLocal
 from app.date_filters import as_utc, local_date
 from app.jobs import track_job
@@ -79,13 +81,23 @@ def _ask(prompt: str, max_tokens: int) -> dict:
 
 def _write(db: Session, plan: ContentPlan) -> None:
     settings, times = json.loads(plan.settings), slots(json.loads(plan.settings))
-    channel = _channel(db, plan.owner_id)
+    channel = channel_for(db, plan.owner_id, settings.get("channel", ""))
     about = (
         f"The creator wants: {plan.description}\nViewer level: {settings['level']}\n"
         f"Write titles and topics in {LANGUAGES[settings['language']]}.\n"
         f"{growth.strategy_context(db, channel) if channel else ''}"
     )
+    old = [t for t in db.execute(
+        select(PlanItem.title).join(ContentPlan)
+        .where(ContentPlan.owner_id == plan.owner_id, ContentPlan.description == plan.description, ContentPlan.id != plan.id)
+        .order_by(PlanItem.publish_at.desc())
+    ).scalars()] if settings.get("continues") else []
+    if old:
+        about += f"\nThe series already has these videos, continue after them: {'; '.join(old[:20])}"
+    strategy = growth.get_strategy(db, channel.id) if channel else None
     db.commit()  # the AI can take minutes; do not hold the database meanwhile
+    if fresh := news.headlines(strategy):
+        about += "\nNews of this week, use it only where it fits the series: " + "; ".join(n["title"] for n in fresh[:10])
     weeks = sorted({week for week, _at in times})
     outline = _ask(
         f"Plan a series of {len(times)} YouTube Shorts over {len(weeks)} week(s).\n{about}\n"
@@ -96,7 +108,7 @@ def _write(db: Session, plan: ContentPlan) -> None:
     themes = [str(t)[:120] for t in outline.get("weeks") or [] if isinstance(t, str)]
     themes += [""] * (len(weeks) - len(themes))
     videos: list[dict] = []
-    seen: set[str] = set()
+    seen: set[str] = {t.casefold() for t in old}
     for i, week in enumerate(weeks):
         report(10 + 85 * i // len(weeks), f"Planning week {i + 1} of {len(weeks)}")
         need = len(videos) + sum(w == week for w, _at in times)
@@ -123,10 +135,13 @@ def _write(db: Session, plan: ContentPlan) -> None:
             raise RuntimeError("The AI model did not give enough video topics. Try again, or pick a stronger model in Settings.")
     plan.items.clear()
     db.flush()
-    for (_week, at), v in zip(times, videos, strict=True):
-        plan.items.append(PlanItem(title=v["title"], points=json.dumps(v["points"]), theme=v["theme"], format=settings["format"], publish_at=at))
+    in_week: dict[int, int] = {}
+    for (week, at), v in zip(times, videos, strict=True):
+        in_week[week] = in_week.get(week, 0) + 1
+        fmt = "long_video" if in_week[week] <= settings.get("long_per_week", 0) else settings["format"]
+        plan.items.append(PlanItem(title=v["title"], points=json.dumps(v["points"]), theme=v["theme"], format=fmt, publish_at=at))
     plan.title = str(outline.get("title") or plan.title)[:120]
-    plan.status, plan.error = "draft", ""
+    plan.status, plan.error = "active" if settings.get("continues") else "draft", ""  # a repeat was started once already
     db.commit()
 
 
@@ -178,7 +193,8 @@ def start_item(db: Session, item: PlanItem) -> PipelineRun | None:
         db.refresh(item)
         if item.started_at is not None:
             return None
-        return start_run(db, item.plan.owner_id, topic=item.title, plan_item=item, plan=_context(item.plan, item))
+        return start_run(db, item.plan.owner_id, topic=item.title, plan_item=item, plan=_context(item.plan, item),
+                         channel=json.loads(item.plan.settings).get("channel", ""))
 
 
 def start_due_items(db: Session, now: dt.datetime) -> list[int]:
@@ -194,6 +210,28 @@ def start_due_items(db: Session, now: dt.datetime) -> list[int]:
         if at - dt.timedelta(days=json.loads(item.plan.settings)["lead_days"]) <= now < at and start_item(db, item):
             started.append(item.id)
     return started
+
+
+def continue_plans(db: Session, now: dt.datetime) -> list[int]:
+    """Plan the next round of running plans that repeat, early enough to make its first video in time. A plan
+    remembers its next round, so each one is written once."""
+    made = []
+    for plan in db.execute(select(ContentPlan).where(ContentPlan.status == "active")).scalars().all():
+        settings = json.loads(plan.settings)
+        if not settings.get("repeat") or settings.get("next") or not plan.items:
+            continue
+        last = max(as_utc(i.publish_at) for i in plan.items)
+        if last - dt.timedelta(days=settings["lead_days"] + 1) > now:
+            continue
+        start = max(dt.date.fromisoformat(settings["start_date"]) + dt.timedelta(days=settings["days"]), local_date(now) + dt.timedelta(days=1))
+        following = ContentPlan(owner_id=plan.owner_id, title=plan.title, description=plan.description, status="planning",
+                                settings=json.dumps({**settings, "start_date": start.isoformat(), "continues": plan.id}))
+        db.add(following)
+        db.flush()
+        plan.settings = json.dumps({**settings, "next": following.id})
+        db.commit()
+        made.append(following.id)
+    return made
 
 
 def reschedule(db: Session, item: PlanItem, at: dt.datetime) -> None:

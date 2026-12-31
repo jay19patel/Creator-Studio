@@ -8,6 +8,7 @@ app.jobs.track_job so the Jobs view shows live status.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import shutil
 import tempfile
@@ -17,10 +18,11 @@ from pathlib import Path
 
 from app.banner_generator import pick_next_theme
 from app.channel_analysis import generate_full_brand_kit
+from app.channels import channel_for
 from app.database import SessionLocal
 from app.job_control import JobCancelled, checkpoint, fraction, report, span
 from app.jobs import track_job
-from app.llm import classify_video_tag, complete
+from app.llm import classify_video_tags, complete, condense
 from app import asset_library
 from app.media_store import asset_dir, load_cuts, raw_recording
 from app.styles import TEACHING_VOICE
@@ -33,7 +35,9 @@ from app.models import (
     YouTubeChannel,
     YouTubeVideo,
 )
-from app.studio_engine import audio_mux, director, facecam_edit, facecam_neon, matte, media_tools, narrator, scene_plan
+from app.studio_engine import audio_mux, director, facecam_edit, facecam_neon, matte, media_tools, narrator, scene_plan, stock, topic_clips
+from app.studio_engine.images import generate_scene_image
+from app.studio_engine.renderer import probe_duration_seconds
 from app.youtube.service import YouTubePermissionError, YouTubeService, apply_channel_profile_info, parse_duration
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,7 @@ class _ActiveTaskRegistry:
 
 _channel_sync_registry = _ActiveTaskRegistry()
 _banner_job_registry = _ActiveTaskRegistry()
+uploads = _ActiveTaskRegistry()  # videos going to YouTube now, by hand or by the pipeline: never the same one twice
 
 
 def is_channel_sync_active(channel_db_id: int) -> bool:
@@ -130,6 +135,7 @@ def _run_asset_task(task_name: str, asset_id: int, body) -> None:
                 return
             asset.status = "processing"
             asset.error = ""
+            asset.approved_at, asset.approved_by = None, ""  # an approval is only for the video that was watched
             db.commit()
             try:
                 checkpoint()
@@ -154,15 +160,10 @@ def _run_asset_task(task_name: str, asset_id: int, body) -> None:
         db.close()
 
 
-def _voice_notes(db, owner_id: int) -> str:
-    """The primary channel's onboarding voice/boundaries, as prompt text ("" if not onboarded)."""
-    strat = (
-        db.query(ChannelStrategy)
-        .join(YouTubeChannel, YouTubeChannel.id == ChannelStrategy.channel_id)
-        .filter(YouTubeChannel.owner_id == owner_id)
-        .order_by(YouTubeChannel.id.asc())
-        .first()
-    )
+def _voice_notes(db, asset: ContentAsset) -> str:
+    """The onboarding voice/boundaries of the video's channel, as prompt text ("" if not onboarded)."""
+    channel = channel_for(db, asset.owner_id, asset.target_channel)
+    strat = db.query(ChannelStrategy).filter_by(channel_id=channel.id).one_or_none() if channel else None
     if strat is None:
         return ""
     bits = [f"Voice and tone: {strat.voice_tone}" if strat.voice_tone else "",
@@ -175,12 +176,11 @@ def _attach_thumbnail_and_metadata(db, asset: ContentAsset) -> None:
     try:
         from app.studio_engine.thumbnail import generate_asset_thumbnail, generate_youtube_metadata
 
-        _handle, name = _channel_branding(db, asset.owner_id)
+        _handle, name = _channel_branding(db, asset)
         if not asset.thumbnail_path:
             asset.thumbnail_path = generate_asset_thumbnail(asset, channel_name=name)
         if not (asset.youtube_description or "").strip() or not (asset.youtube_tags or "").strip():
-            primary = db.query(YouTubeChannel).filter_by(owner_id=asset.owner_id).order_by(YouTubeChannel.id.asc()).first()
-            meta = generate_youtube_metadata(asset, primary)
+            meta = generate_youtube_metadata(asset, channel_for(db, asset.owner_id, asset.target_channel))
             asset.youtube_description = asset.youtube_description or meta["description"]
             asset.youtube_tags = asset.youtube_tags or meta["tags"]
     except Exception:
@@ -217,19 +217,222 @@ def _scene_media(db, asset: ContentAsset) -> list[dict]:
     return media
 
 
-def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
-    """Return `(handle, channel_title)` for the owner's primary connected YouTube channel."""
-    from sqlalchemy import select
+def _make_clip(db, asset: ContentAsset, src: Path, segments: list[dict], work: Path) -> None:
+    """Cut the part of `src` that `asset.clip` names: a 9:16 Short with captions, or a plain part of the video."""
+    clip = json.loads(asset.clip)
+    spans, work = clip["spans"], work / str(asset.id)
+    work.mkdir()
+    if clip["mode"] != "topics":
+        final = asset_dir(asset.id, asset.title, "Videos") / "video.mp4"
+        media_tools.cut_piece(src, *spans[0], final)
+    else:
+        final = asset_dir(asset.id, asset.title, "Shorts") / "video.mp4"
+        media_tools.cut_vertical(src, spans, matte.centre_of(src, spans), work / "clip.mp4")
+        media_tools.finish_vertical(work / "clip.mp4", final, work, cues=media_tools.joined_cues(segments, spans))
+        asset.script_text = " ".join(media_tools.transcript_text(segments, a - 0.05, b + 0.05) for a, b in spans)
+    asset.output_path = str(final)
+    asset.thumbnail_path = ""  # of the video before, when this one is cut again
+    _attach_thumbnail_and_metadata(db, asset)
+    db.commit()
 
-    ch = (
-        db.execute(
-            select(YouTubeChannel)
-            .where(YouTubeChannel.owner_id == owner_id)
-            .order_by(YouTubeChannel.id.asc())
-        )
-        .scalars()
-        .first()
+
+def _clip_assets(db, asset: ContentAsset, job: dict, clips: list[dict]) -> list[int]:
+    """One library item per clip: `asset` becomes the first, the others are new. Each keeps its own spans, so
+    running one again cuts only that one."""
+    name, ids = asset.title, []
+    for n, clip in enumerate(clips, 1):
+        item = asset if n == 1 else ContentAsset(
+            owner_id=asset.owner_id, source_type=asset.source_type, source_url=asset.source_url, target_channel=asset.target_channel)
+        item.kind = "short" if job["mode"] == "topics" else "long"
+        own = "" if len(clips) == 1 and job["named"] else clip["title"]  # keep a title the user typed
+        item.title = own or (f"{name} - part {n}" if len(clips) > 1 else name)
+        item.clip, item.status = json.dumps({**job, "spans": clip["spans"]}), "processing"
+        db.add(item)
+        db.flush()
+        ids.append(item.id)
+    db.commit()
+    return ids
+
+
+def task_cut_shorts_from_youtube(asset_id: int) -> None:
+    """source_type == youtube_url_clip: get the video (yt-dlp, or a file on this computer) and cut it as `asset.clip`
+    asks: the best topics as captioned 9:16 Shorts, or plain parts by length or chapter. One library item per clip,
+    each with its own copyright check and approval. Only use sources you have the rights to.
+    """
+
+    def body(db, asset):
+        job = {"mode": "topics", "file": "", "seconds": 45, "count": 1, "named": True, **json.loads(asset.clip or "{}")}
+        if not job["file"] and not (asset.source_url or "").strip():
+            raise ValueError("Source URL is required.")
+        with tempfile.TemporaryDirectory(prefix="cs-clip-") as tmp:
+            work = Path(tmp)
+            span(2, 25, "Getting the video")
+            if job["file"]:
+                src = Path(job["file"])
+                if not src.is_file():
+                    raise ValueError(f"The original video is not there any more: {src}")
+            else:
+                src = media_tools.download_media(asset.source_url, work, chapters=job["mode"] == "chapters")
+            segments = []
+            if job["mode"] == "topics":
+                span(25, 50, "Transcribing speech")
+                segments = media_tools.transcribe(src)
+            ids = [asset.id]
+            if not job.get("spans"):
+                span(50, 60, "Finding the topics" if segments else "Finding the parts")
+                if job["mode"] == "topics":
+                    clips = topic_clips.by_topic(segments, seconds=job["seconds"], count=job["count"])
+                elif job["mode"] == "chapters":
+                    clips = topic_clips.by_chapter(media_tools.probe_banner(src))
+                else:
+                    clips = topic_clips.by_length(probe_duration_seconds(src), job["seconds"])
+                ids = _clip_assets(db, asset, job, clips)
+            failed, waiting = None, set(ids[1:])
+            try:
+                for n, clip_id in enumerate(ids):
+                    a, b = 60 + 38 * n / len(ids), 60 + 38 * (n + 1) / len(ids)
+                    span(a, b, f"Making video {n + 1} of {len(ids)}")
+                    checkpoint()
+                    item = db.get(ContentAsset, clip_id, populate_existing=True)
+                    if item is None:
+                        continue  # deleted while the ones before it were made
+                    try:
+                        _make_clip(db, item, src, segments, work)
+                        if n:
+                            item.status = "done"
+                            db.commit()
+                        task_check_copyright(clip_id)
+                    except JobCancelled:
+                        raise
+                    except Exception as exc:  # one bad clip must not lose the others
+                        logger.warning("clip_failed", extra={"asset_id": clip_id}, exc_info=True)
+                        db.rollback()
+                        if n == 0:
+                            failed = exc
+                        else:
+                            db.query(ContentAsset).filter_by(id=clip_id).update({"status": "failed", "error": str(exc)[:500]})
+                            db.commit()
+                    waiting.discard(clip_id)
+            finally:
+                if waiting:  # stopped half way: nothing is working on these any more
+                    db.rollback()
+                    for item in db.query(ContentAsset).filter(ContentAsset.id.in_(waiting)):
+                        item.status, item.error = "failed", "Stopped before it was made. Run it again to make it."
+                    db.commit()
+            if failed:
+                raise failed
+
+    _run_asset_task("cut_shorts_from_youtube", asset_id, body)
+
+
+def _rewrite_script(transcript: str, title: str, voice_notes: str) -> str:
+    """LLM rewrite into an original narration: same facts, new wording. No heuristic fallback —
+    reusing the transcript verbatim would be a copy, so an unavailable model is an error.
+    """
+    target = max(60, min(800, int(len(transcript.split()) * 1.1)))  # never pad a short source into a long video
+    return complete(
+        "Rewrite this video transcript as an ORIGINAL narration script for a new YouTube video"
+        f" titled '{title}'. Keep the facts and the order of ideas, but use completely different wording and"
+        " do not reuse any sentence. Plain spoken text only: no markdown, headings, stage directions or"
+        f" timestamps. About {target} words, and add no facts that are not in the transcript.\n{TEACHING_VOICE}\n{voice_notes}\n\nTranscript:\n{condense(transcript)}",
+        max_tokens=4000, timeout=300,
     )
+
+
+def _chunk_script(script: str, per_chunk: int = 2) -> list[str]:
+    sentences = [t for t, _ in narrator.split_sentences([script])]
+    return [" ".join(sentences[i : i + per_chunk]) for i in range(0, len(sentences), per_chunk)]
+
+
+def _chunk_durations(chunks: list[str], units: list[dict], tail_s: float = 0.45) -> list[float]:
+    """Seconds each chunk's image stays on screen: from its first sentence to the next chunk's first sentence."""
+    starts, cursor = [], 0
+    for chunk in chunks:
+        starts.append(units[cursor]["start"])
+        cursor += len(narrator.split_sentences([chunk]))
+    ends = starts[1:] + [units[-1]["end"] + tail_s]
+    return [round(e - s, 3) for s, e in zip(starts, ends)]
+
+
+def _footage(db, asset: ContentAsset, line: str, used: set[int]) -> Path | None:
+    """The user's own matching B-roll or image for a line. Only files whose rights they confirmed."""
+    for kind in ("broll", "image"):
+        blocked = used | {a.id for a in asset_library.candidates(db, asset.owner_id, kind) if not a.rights_confirmed}
+        pick = asset_library.pick(db, asset.owner_id, kind, line, require_match=True, exclude=blocked)
+        if pick is not None:
+            used.add(pick.id)
+            asset_library.mark_used(db, [pick])
+            return Path(pick.file_path)
+    return None
+
+
+def _make_long_video(db, asset: ContentAsset, work: Path, start: int) -> None:
+    """Narrate asset.script_text and show it as a captioned 16:9 video. Every scene uses the user's own footage when
+    its tags match, else stock footage (with a key), else a made image. Progress runs from `start` to 97 percent."""
+    chunks = _chunk_script(asset.script_text)
+    voice_wav = work / "voice.wav"
+    span(start, 55, "Recording voice-over")
+    units, _voice = narrator.narrate_beats(chunks, voice_wav, ffmpeg_bin=media_tools.ffmpeg_bin())
+    span(55, 90, "Making the scenes")
+    terms = stock.search_terms(chunks) if stock.enabled() else [""] * len(chunks)
+    own, links, scenes, at, cursor = set(), set(), [], 0.0, 0
+    for i, (chunk, seconds) in enumerate(zip(chunks, _chunk_durations(chunks, units))):
+        checkpoint()
+        fraction(i / len(chunks), f"Making scene {i + 1}/{len(chunks)}")
+        count = len(narrator.split_sentences([chunk]))
+        words, cursor = [w for u in units[cursor : cursor + count] for w in u["words"]], cursor + count
+        visual = _footage(db, asset, chunk, own)
+        if visual is None:
+            visual = work / f"stock{i:03d}.mp4"
+            if not stock.fetch(terms[i], visual, links):
+                visual = work / f"scene{i:03d}.png"
+                generate_scene_image(chunk, visual, index=i)
+        scene = work / f"part{i:03d}.mp4"
+        frames = max(1, round((at + seconds) * 30) - round(at * 30))  # from the total, so rounding never adds up
+        media_tools.wide_scene(visual, frames, media_tools.caption_cues([{"words": words}], offset=at - 0.02, per=7), scene, work)
+        if visual.parent == work:
+            visual.unlink(missing_ok=True)  # a long video would fill the disk with footage it no longer needs
+        scenes.append(scene)
+        at += seconds
+    final = asset_dir(asset.id, asset.title, "Videos") / "video.mp4"
+    span(90, 97, "Putting the video together")
+    media_tools.join_scenes(scenes, voice_wav, final, work, music=_library_audio(db, asset, "music"))
+    asset.output_path = str(final)
+
+
+def task_regenerate_video(asset_id: int) -> None:
+    """source_type == youtube_url_regenerate: download + transcribe the reference, rewrite it as an
+    original script in the channel's voice (LLM required), narrate it through the TTS provider chain,
+    and make a 16:9 video of it (see _make_long_video), then run task_check_copyright.
+    """
+
+    def body(db, asset):
+        if not (asset.source_url or "").strip():
+            raise ValueError("Source URL is required.")
+        with tempfile.TemporaryDirectory(prefix="cs-regen-") as tmp:
+            work = Path(tmp)
+            span(2, 12, "Downloading the reference")
+            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
+            span(12, 25, "Transcribing speech")
+            segments = media_tools.transcribe(audio)
+            transcript = media_tools.transcript_text(segments)
+            if not transcript:
+                raise ValueError("No speech found in the source video.")
+            span(25, 40, "Writing an original script")
+            asset.script_text = _rewrite_script(transcript, asset.title, _voice_notes(db, asset))
+            db.commit()
+
+            _make_long_video(db, asset, work, 40)
+        _attach_thumbnail_and_metadata(db, asset)
+        db.commit()
+        task_check_copyright(asset.id)
+
+    _run_asset_task("regenerate_video", asset_id, body)
+
+
+def _channel_branding(db, asset: ContentAsset) -> tuple[str, str]:
+    """Return `(handle, channel_title)` for the YouTube channel this video goes to."""
+    ch = channel_for(db, asset.owner_id, asset.target_channel)
     if ch is None:
         return "", ""  # no channel linked: no made-up brand on the video
     title = (ch.channel_title or "").strip()
@@ -241,19 +444,24 @@ def _channel_branding(db: Session, owner_id: int) -> tuple[str, str]:
 
 
 def task_render_script_video(asset_id: int) -> None:
-    """Render a Shorts ContentAsset into a voiced, animated 9:16 MP4 via HyperFrames + edge-tts + FFmpeg,
-    then run task_check_copyright."""
+    """Render a script into a voiced, animated 9:16 MP4 via HyperFrames + edge-tts + FFmpeg, or a 16:9 video for
+    kind "long" (see _make_long_video), then run task_check_copyright."""
 
     def body(db, asset):
         from app.config import get_settings
         from app.studio_engine import render_short_video
 
-        if asset.kind != "short":
-            raise ValueError("Only Shorts (9:16) are supported for script-to-video right now.")
         if not (asset.script_text or "").strip():
             raise ValueError("Cannot render: script text is empty.")
         _need_disk_space()
-        handle, name = _channel_branding(db, asset.owner_id)
+        if asset.kind == "long":
+            with tempfile.TemporaryDirectory(prefix="cs-long-") as tmp:
+                _make_long_video(db, asset, Path(tmp), 2)
+            _attach_thumbnail_and_metadata(db, asset)
+            db.commit()
+            task_check_copyright(asset.id)
+            return
+        handle, name = _channel_branding(db, asset)
         result = render_short_video(
             asset,
             workspace_dir=get_settings().workspace_path,
@@ -300,7 +508,7 @@ def task_extract_script_from_video(asset_id: int) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-extract-") as tmp:
             work = Path(tmp)
             span(2, 35, "Downloading the reference")
-            audio = media_tools.download_audio(asset.source_url, work)
+            audio = media_tools.download_media(asset.source_url, work, audio_only=True)
             span(35, 70, "Transcribing speech")
             transcript = media_tools.transcript_text(media_tools.transcribe(audio))
         if not transcript:
@@ -310,7 +518,7 @@ def task_extract_script_from_video(asset_id: int) -> None:
             script = complete(
                 "Condense this transcript into a spoken short-form video script of 120-160 words. Keep the same"
                 " point and structure, start with a hook, plain text only (no markdown or headings)."
-                f"\n{TEACHING_VOICE}\n{_voice_notes(db, asset.owner_id)}\n\nTranscript:\n{transcript[:12000]}",
+                f"\n{TEACHING_VOICE}\n{_voice_notes(db, asset)}\n\nTranscript:\n{condense(transcript)}",
                 max_tokens=450, timeout=120,
             )
         except Exception:
@@ -411,7 +619,7 @@ def task_process_facecam_recording(asset_id: int) -> None:
             cutout = matte.make(trimmed, work / "matte.mp4")
             heads = facecam_edit.beat_heads(beats, cutout["heads"], *cutout["size"]) if cutout else None
             span(55, 75, "Animating the visuals", expected_s=max(20.0, duration * 1.1))
-            handle, name = _channel_branding(db, asset.owner_id)
+            handle, name = _channel_branding(db, asset)
             visuals = facecam_edit.render_visuals(asset, beats, layouts, work, look=look, handle=handle, brand=name)
             if visuals is None:
                 layouts = facecam_edit.plan_layouts(beats, visuals=False)
@@ -540,19 +748,13 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
     type (app/llm.py) — set LLM_MODEL in .env to turn that last part on; it's
     a no-op without it, and never overwrites a tag set by hand on /channel.
     Fully implemented (see app/youtube/service.py for exactly what fields the
-    API gives us, and the one it doesn't: dislikes — that needs the YouTube
-    Analytics API instead, still a TODO below).
+    API gives us, and the one it doesn't: dislikes).
 
     Runs once per channel per call; app/scheduler.py::run_due_channel_syncs
     fires it for every connected channel on the Settings interval.
 
-    Not yet implemented (left as a TODO, since both need design decisions
-    first rather than being a direct API read):
-      - Per-video traffic/retention/revenue via the separate YouTube
-        Analytics API (youtubeAnalytics/v2) — also the only place dislikes
-        are still visible, to the channel owner only.
-      - Publishing a rendered ContentAsset to this channel (videos().insert) —
-        must be gated behind an explicit user confirmation, never automatic.
+    Watch time, traffic sources and subscriber growth are read live by the
+    Channel page instead (YouTubeService.fetch_analytics).
     """
     if not _mark_sync_started(channel_db_id):
         logger.info("youtube_channel_sync_skipped_already_running", extra={"channel_db_id": channel_db_id})
@@ -562,7 +764,7 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
         with track_job(db, task_name="sync_youtube_channel", related_kind="youtube_channel", related_id=channel_db_id) as job:
             channel = db.get(YouTubeChannel, channel_db_id)
             if channel is None:
-                job.error = "channel not found"
+                job.status, job.error = "failed", "channel not found"
                 return
 
             span(2, 10, "Reading the channel")
@@ -580,6 +782,12 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
             if uploads_playlist:
                 video_ids = svc.fetch_uploaded_video_ids(uploads_playlist)
                 stats = svc.fetch_video_stats(video_ids)
+                tagged = {v.video_id for v in db.query(YouTubeVideo).filter_by(channel_id=channel.id) if v.content_tag}
+                db.commit()  # the AI below is slow: hold no lock on the database meanwhile
+                new_tags = classify_video_tags({
+                    i["id"]: f"{i.get('snippet', {}).get('title', '')} | {i.get('snippet', {}).get('description', '')[:200]}"
+                    for i in stats if i["id"] not in tagged
+                })
                 span(10, 98, "Syncing videos")
                 for n, item in enumerate(stats):
                     fraction(n / max(1, len(stats)), f"Syncing videos {n + 1}/{len(stats)}")
@@ -597,10 +805,10 @@ def task_sync_youtube_channel(channel_db_id: int) -> None:
                     old_comment_count = video.comment_count or 0
                     new_comment_count = int(counts.get("commentCount", 0))
 
-                    # Slow calls (AI, YouTube) come before the first write: SQLite allows one writer, so waiting on
+                    # Slow calls (YouTube) come before the first write: SQLite allows one writer, so waiting on
                     # the network with a write open would lock every other save in the app.
                     # Never overwrites a tag the user set by hand on /channel.
-                    tag = video.content_tag or classify_video_tag(snippet.get("title", ""), snippet.get("description", ""))
+                    tag = video.content_tag or new_tags.get(item["id"], "")
                     has_local_comments = (
                         video.id is not None and db.query(VideoComment.id).filter_by(video_id=video.id).first() is not None
                     )

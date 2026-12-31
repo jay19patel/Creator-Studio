@@ -4,6 +4,7 @@ const desktop = window.studioDesktop || {
   apiToken: "",
   openExternal: (url) => window.open(url, "_blank"),
   onWindowFocus: () => {},
+  chooseVideo: async () => null,
   chooseFolder: async () => null,
   openPath: () => {},
 };
@@ -334,7 +335,7 @@ function initCollapsibleSidebar() {
 const PAGES = {
   dashboard: ["Dashboard"], calendar: ["Calendar"], planner: ["Planner"], library: ["Content library"],
   channel: ["Channel analytics"], comments: ["Comments", "channel"], "channel-profile": ["Channel profile"],
-  trends: ["Trending & search"], strategy: ["Strategy"], pipeline: ["Pipeline"], create: ["New video", "pipeline"],
+  "url-video": ["Video from a long video", "create"], trends: ["Trending & search"], strategy: ["Strategy"], pipeline: ["Pipeline"], create: ["New video", "pipeline"],
   "script-detail": ["Video", "pipeline"], director: ["Voice, look and music", "script-detail"], "record-session": ["Teleprompter", "script-detail"],
   assets: ["Asset library"], files: ["My files"], jobs: ["Background jobs"], settings: ["Settings"],
 };
@@ -503,7 +504,7 @@ function fmtBytes(n) {
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
-function lineChart(points) {
+function lineChart(points, label = "Views over time") {
   if (points.length < 2) {
     return `<div class="empty-state">Not enough data yet. Sync your channel on a few different days to see a trend.</div>`;
   }
@@ -518,7 +519,7 @@ function lineChart(points) {
     return `<line class="grid" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}"/><text x="${L - 8}" y="${yy + 4}" text-anchor="end">${compact.format(Math.round(max * f))}</text>`;
   }).join("");
   const d = (iso) => new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Views over time">
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">
     <defs><linearGradient id="area-grad" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#1a73e8" stop-opacity="0.22"/><stop offset="1" stop-color="#1a73e8" stop-opacity="0"/></linearGradient></defs>
     ${grid}<path class="area" d="${area}"/><path class="line" d="${line}"/>
     <text x="${L}" y="${H - 6}">${d(points[0].date)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${d(points[points.length - 1].date)}</text>
@@ -625,6 +626,7 @@ async function navigate(view, opts = {}) {
     if (view === "dashboard") await renderDashboard(main);
     else if (view === "library") await renderLibrary(main);
     else if (view === "create") await renderCreate(main);
+    else if (view === "url-video") renderUrlVideo(main);
     else if (view === "calendar") await renderCalendar(main);
     else if (view === "files") await renderFiles(main);
     else if (view === "assets") await renderAssets(main);
@@ -1896,6 +1898,44 @@ async function chooseWorkspace(done) {
   done();
 }
 
+const minutesText = (m) => (m >= 120 ? `${fmtNum(Math.round(m / 60))} h` : `${fmtNum(Math.round(m))} min`);
+const secondsText = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+
+// Watch time, subscribers and traffic come live from YouTube Analytics, so they load after the page.
+async function renderYtAnalytics(el, channelId, days = 28) {
+  const head = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+    <h3 class="card-title">Watch time and growth</h3>
+    <select aria-label="Period" data-ya-days style="width:auto;">${options([[7, "Last 7 days"], [28, "Last 28 days"], [90, "Last 90 days"], [365, "Last year"]], days)}</select></div>`;
+  const bind = () => { el.querySelector("[data-ya-days]").onchange = (e) => renderYtAnalytics(el, channelId, Number(e.target.value)); };
+  el.innerHTML = `${head}<p class="hint" role="status">Loading from YouTube...</p>`;
+  bind();
+  el.dataset.days = days;
+  let a;
+  try {
+    a = await api(`/api/channel/${channelId}/analytics?days=${days}`);
+  } catch (err) {
+    if (!el.isConnected || el.dataset.days !== String(days)) return;
+    el.innerHTML = `${head}<p class="hint">${esc(err.message)}</p>`;
+    return bind();
+  }
+  if (!el.isConnected || el.dataset.days !== String(days)) return; // left the page, or picked another period
+  const t = a.totals, net = t.subscribers_gained - t.subscribers_lost;
+  const most = Math.max(1, ...a.traffic.map((x) => x.views));
+  const kpi = (label, value) => `<div class="kpi-card" style="background:var(--bg-recessed);"><div class="kpi-label">${label}</div><div class="kpi-value tabular-nums">${value}</div></div>`;
+  let sum = 0;
+  el.innerHTML = `${head}
+    <div class="kpi-grid">${kpi("Views", fmtNum(t.views))}${kpi("Watch time", minutesText(t.watch_minutes))}${kpi("Average view", secondsText(t.average_view_seconds))}${kpi("New subscribers", `${net > 0 ? "+" : ""}${fmtNum(net)}`)}</div>
+    <h4 class="field-label" style="margin:14px 0 6px;">Watch time per day (minutes)</h4>${lineChart(a.daily.map((d) => ({ date: d.date, views: d.watch_minutes })), "Watch time per day in minutes")}
+    <h4 class="field-label" style="margin:14px 0 6px;">Subscribers gained in this period</h4>${lineChart(a.daily.map((d) => ({ date: d.date, views: Math.max(0, (sum += d.subscribers)) })), "Subscribers gained over time")}
+    ${a.traffic.length ? `<h4 class="field-label" style="margin:14px 0 6px;">Where viewers come from</h4>${a.traffic.map((x) => `<div class="bar-row">
+      <div class="bar-row-head"><span>${esc(x.source)}</span><span class="tabular-nums"><strong>${fmtNum(x.views)}</strong> views · ${minutesText(x.watch_minutes)}</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.max(2, Math.round((x.views / most) * 100))}%"></div></div></div>`).join("")}` : ""}
+    ${a.top.length ? `<h4 class="field-label" style="margin:14px 0 6px;">Top videos in this period</h4><div class="table-wrap"><table class="data-table">
+      <thead><tr><th>Video</th><th>Views</th><th>Watch time</th><th>Average view</th><th>Subscribers</th></tr></thead>
+      <tbody>${a.top.map((v) => `<tr><td>${esc(v.title)}</td><td class="tabular-nums">${fmtNum(v.views)}</td><td class="tabular-nums">${minutesText(v.watch_minutes)}</td><td class="tabular-nums">${secondsText(v.average_view_seconds)}</td><td class="tabular-nums">${fmtNum(v.subscribers)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+  bind();
+}
+
 async function renderChannel(root) {
   const params = new URLSearchParams({
     range: state.channelRange,
@@ -1965,6 +2005,7 @@ async function renderChannel(root) {
             <h3 class="card-title" style="margin-bottom:12px;">New views per day · ${esc(data.range_label)}</h3>
             ${newViewsChart(c.summary.new_views)}
           </div>
+          <div class="card card-pad" style="box-shadow:none;margin-bottom:18px;" data-yt-analytics="${c.id}"></div>
           ${tagPage.total ? `
             <div class="card" style="background:var(--bg-recessed);box-shadow:none;margin-bottom:18px;">
               <div class="card-header">
@@ -2036,6 +2077,7 @@ async function renderChannel(root) {
     }).join("")}
   `;
 
+  root.querySelectorAll("[data-yt-analytics]").forEach((el) => renderYtAnalytics(el, el.dataset.ytAnalytics));
   document.getElementById("btn-connect-channel").onclick = () => {
     if (!googleOk) {
       showToast("Configure Google Client ID & Secret in Setup & Settings first.");
@@ -3940,6 +3982,11 @@ async function renderScriptDetail(root) {
                   <a href="#" class="sd-ext-link" data-ext-url="https://studio.youtube.com/video/${esc(script.youtube_video_id)}/edit" style="color:var(--accent);font-weight:600;text-decoration:none;">YT Studio &#8599;</a>
                 </div>
               </div>` : ""}
+            ${state.bootstrap.channels.length > 1 ? `
+            <div class="field" style="margin-top:10px;">
+              <label class="field-label" for="sd-yt-channel">Channel</label>
+              <select id="sd-yt-channel" ${script.youtube_video_id ? "disabled" : ""}>${channelOptions(script.target_channel)}</select>
+            </div>` : ""}
             <div class="field" style="margin-top:10px;">
               <label class="field-label">Visibility</label>
               <select id="sd-yt-vis">
@@ -4027,6 +4074,7 @@ async function renderScriptDetail(root) {
   renderScenesCard(root, script, scope);
 
   const saveScript = async () => {
+    const channelEl = document.getElementById("sd-yt-channel");
     const res = await api(`/api/scripts/${script.id}`, {
       method: "PATCH",
       body: JSON.stringify({
@@ -4038,6 +4086,7 @@ async function renderScriptDetail(root) {
         youtube_description: ytDescEl ? ytDescEl.value : "",
         youtube_tags: ytTagsEl ? ytTagsEl.value : "",
         youtube_visibility: ytVisEl ? ytVisEl.value : "private",
+        ...(channelEl && !channelEl.disabled ? { target_channel: channelEl.value } : {}),
       }),
     });
     showToast("Script saved!");
@@ -4138,13 +4187,15 @@ async function renderScriptDetail(root) {
   document.getElementById("sd-thumb-card")?.addEventListener("click", (e) => genThumb(false, e.currentTarget));
   document.getElementById("sd-upload-yt")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
+    const again = Boolean(script.youtube_video_id);
+    if (again && !confirm("This video is already on YouTube. Upload a second copy?")) return;
     btn.disabled = true;
     btn.textContent = "Uploading to YouTube...";
     try {
       await saveScript();
       const res = await api(`/api/scripts/${script.id}/upload-youtube`, {
         method: "POST",
-        body: JSON.stringify({ visibility: ytVisEl ? ytVisEl.value : "private" }),
+        body: JSON.stringify({ visibility: ytVisEl ? ytVisEl.value : "private", force_reupload: again }),
       });
       showToast(`Uploaded to YouTube (${res.youtube_video_id})!`);
       renderScriptDetail(root);
@@ -4166,6 +4217,92 @@ async function renderScriptDetail(root) {
     showToast("Script deleted");
     await navigate("pipeline");
     forget("activeScriptId", script.id);
+  };
+}
+
+function renderUrlVideo(root) {
+  const initUrl = state.prefillUrl || "";
+  const initTitle = state.prefillTitle || "";
+  state.prefillUrl = "";
+  state.prefillTitle = "";
+  const mode = ["split", "regenerate"].includes(state.urlVideoMode) ? state.urlVideoMode : "short";
+  const about = {
+    short: "The AI reads the whole transcript, finds the separate topics and makes one captioned 9:16 Short from each. It keeps the lines that carry the message and cuts the rest.",
+    split: "Cuts the video into plain parts, by length or by its chapters. No AI, no captions, same picture.",
+    regenerate: "Writes a new script from a reference link and makes a new 16:9 video of it, with a new voice and new visuals.",
+  };
+  let file = "";
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Video from a long video</h1>
+        <p class="page-subtitle">Turn a YouTube link or a video on this computer into Shorts, parts or a new full video.</p>
+      </div>
+    </div>
+    <div class="card card-pad" style="max-width:640px;">
+      <div class="range-bar" style="margin-bottom:16px;">
+        ${[["short", "Shorts by topic"], ["split", "Split into parts"], ["regenerate", "Remake full video"]].map(([key, label]) =>
+          `<button type="button" class="range-pill ${mode === key ? "active" : ""}" data-uv-mode="${key}" aria-pressed="${mode === key}">${label}</button>`).join("")}
+      </div>
+      <p class="hint" style="margin-bottom:14px;">${about[mode]}</p>
+      <form class="form" id="url-video-form">
+        <div class="field"><label class="field-label" for="uv-url">YouTube link</label><input type="url" id="uv-url" name="url" value="${esc(initUrl)}" placeholder="https://www.youtube.com/watch?v=..." /></div>
+        ${mode === "regenerate" ? "" : `<div class="field"><span class="field-label">Or a video on this computer</span>
+          <div class="path-box"><code id="uv-file">No file chosen</code><button type="button" class="btn btn-secondary btn-sm" id="uv-choose">Choose file</button></div></div>`}
+        <div class="field"><label class="field-label" for="uv-title">Title</label><input type="text" id="uv-title" name="title" value="${esc(initTitle)}" placeholder="Optional" maxlength="200" /></div>
+        ${mode === "short" ? `<div class="grid-2" style="margin-bottom:0;">
+          <div class="field"><label class="field-label" for="uv-length">Length of each Short</label><select id="uv-length">${options([[30, "About 30 seconds"], [60, "About 60 seconds"], [90, "About 90 seconds"], ["", "Other"]], 60)}</select></div>
+          <div class="field"><label class="field-label" for="uv-count">Shorts at most</label><select id="uv-count">${options([1, 2, 3, 5, 8, 10].map((n) => [n, n]), 3)}</select></div>
+        </div>
+        <div class="field" id="uv-other" hidden><label class="field-label" for="uv-seconds">Seconds (15 to 180)</label><input type="number" id="uv-seconds" min="15" max="180" value="45" /></div>` : ""}
+        ${mode === "split" ? `<div class="grid-2" style="margin-bottom:0;">
+          <div class="field"><label class="field-label" for="uv-by">Split by</label><select id="uv-by">${options([["duration", "Length"], ["chapters", "Chapters of the video"]])}</select></div>
+          <div class="field" id="uv-part"><label class="field-label" for="uv-minutes">Minutes in each part</label><input type="number" id="uv-minutes" min="0.5" max="120" step="0.5" value="10" /></div>
+        </div>` : ""}
+        <p class="hint">Only use videos you own or have permission to use.</p>
+        <button type="submit" class="btn">${{ short: "Make Shorts", split: "Split the video", regenerate: "Remake the video" }[mode]}</button>
+      </form>
+    </div>
+  `;
+
+  root.querySelectorAll("[data-uv-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      state.urlVideoMode = btn.getAttribute("data-uv-mode");
+      state.prefillUrl = root.querySelector("#uv-url").value;
+      state.prefillTitle = root.querySelector("#uv-title").value;
+      renderUrlVideo(root);
+    };
+  });
+  const $ = (id) => root.querySelector(`#uv-${id}`);
+  if ($("choose")) $("choose").onclick = async () => {
+    file = (await desktop.chooseVideo()) || file;
+    if (file) { $("file").textContent = file; $("url").value = ""; }
+  };
+  $("url").oninput = () => { if (file) { file = ""; $("file").textContent = "No file chosen"; } };
+  if ($("length")) $("length").onchange = () => { $("other").hidden = Boolean($("length").value); };
+  if ($("by")) $("by").onchange = () => { $("part").hidden = $("by").value === "chapters"; };
+  root.querySelector("#url-video-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const title = $("title").value.trim(), url = $("url").value.trim();
+    if (!url && !file) return showToast(mode === "regenerate" ? "Paste a YouTube link first." : "Paste a YouTube link or choose a file first.", true);
+    const save = e.target.querySelector("[type=submit]");
+    save.disabled = true;
+    try {
+      if (mode === "regenerate") {
+        await api("/api/regenerate", { method: "POST", body: JSON.stringify({ title, source_url: url }) });
+      } else {
+        const body = mode === "short"
+          ? { mode: "topics", seconds: Number($("length").value || $("seconds").value), count: Number($("count").value) }
+          : { mode: $("by").value, seconds: Math.round(Number($("minutes").value) * 60) || 600 };
+        await api("/api/shorts", { method: "POST", body: JSON.stringify({ title, youtube_url: url, file_path: file, ...body }) });
+      }
+      showToast("Started. Every finished video appears in the Content library.");
+      navigate("library");
+    } catch (err) {
+      showToast(err.message, true);
+      save.disabled = false;
+    }
   };
 }
 
@@ -4708,6 +4845,12 @@ async function renderSettings(root) {
     { label: "Claude — claude-3-5-haiku-20241022", value: "claude-3-5-haiku-20241022" },
     { label: "Gemini — gemini/gemini-2.0-flash", value: "gemini/gemini-2.0-flash" },
   ];
+  const savedKeys = [
+    ["openai_api_key", "OpenAI key", s.has_openai_key], ["anthropic_api_key", "Anthropic key", s.has_anthropic_key],
+    ["gemini_api_key", "Gemini key", s.has_gemini_key], ["elevenlabs_api_key", "ElevenLabs key", s.has_elevenlabs_key],
+    ["pexels_api_key", "Pexels key", s.has_pexels_key], ["pixabay_api_key", "Pixabay key", s.has_pixabay_key],
+    ["google_client_secret", "Google client secret", s.has_google_client_secret],
+  ].filter(([, , saved]) => saved);
 
   root.innerHTML = `
     <div class="page-header">
@@ -4770,6 +4913,10 @@ async function renderSettings(root) {
           <div class="field"><label class="field-label">ElevenLabs key</label><input type="password" name="elevenlabs_api_key" placeholder="${s.has_elevenlabs_key ? "•••• saved" : "xi-..."}" /></div>
           <div class="field"><label class="field-label">ElevenLabs voice ID</label><input type="text" name="elevenlabs_voice_id" value="${esc(s.elevenlabs_voice_id)}" /></div>
         </div>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="field"><label class="field-label" for="set-pexels"><span>Pexels key</span><span class="hint">Free stock footage for full videos</span></label><input type="password" id="set-pexels" name="pexels_api_key" placeholder="${s.has_pexels_key ? "•••• saved" : "Optional"}" /></div>
+          <div class="field"><label class="field-label" for="set-pixabay"><span>Pixabay key</span><span class="hint">Used when Pexels has nothing</span></label><input type="password" id="set-pixabay" name="pixabay_api_key" placeholder="${s.has_pixabay_key ? "•••• saved" : "Optional"}" /></div>
+        </div>
         <div class="field">
           <label class="field-label"><span>Local fallback model</span><span class="hint">Used when the main model is a cloud model without a key, or fails</span></label>
           <input type="text" name="llm_fallback_model" value="${esc(s.llm_fallback_model)}" placeholder="auto: first installed Ollama model" />
@@ -4782,10 +4929,25 @@ async function renderSettings(root) {
           <label class="field-label"><span>HyperFrames folder</span><span class="hint">${s.hyperframes_detected ? "Found" : "Not found. Needed to render AI Shorts"}</span></label>
           <input type="text" name="hyperframes_dir" value="${esc(s.hyperframes_dir)}" placeholder="${esc(s.hyperframes_detected || "the folder where you ran: npm install hyperframes")}" />
         </div>
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="field"><label class="field-label" for="set-whisper"><span>Speech recognition</span><span class="hint">Downloads once on first use</span></label><select id="set-whisper" name="whisper_model">${options(Object.entries(s.whisper_models), s.whisper_model)}</select></div>
+          <div class="field"><label class="field-label" for="set-category">YouTube category for uploads</label><select id="set-category" name="youtube_category_id">${options(Object.entries(s.youtube_categories).map(([v, l]) => [v, esc(l)]), s.youtube_category_id)}</select></div>
+        </div>
+        ${savedKeys.length ? `<div class="field"><span class="field-label">Remove a saved key</span><div style="display:flex;gap:8px;flex-wrap:wrap;">${savedKeys.map(([name, label]) => `<button type="button" class="btn btn-secondary btn-sm" data-clear-key="${name}">Remove ${label}</button>`).join("")}</div></div>` : ""}
         <div><button type="submit" class="btn">Save settings</button></div>
       </form>
     </details>
   `;
+
+  root.querySelectorAll("[data-clear-key]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm(`${b.textContent}? Features that need it stop working until you add a new one.`)) return;
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ clear_secrets: [b.dataset.clearKey] }) });
+      await refreshBootstrap();
+      showToast("Key removed");
+      renderSettings(root);
+    } catch (err) { showToast(err.message, true); }
+  }));
 
   const modelInput = document.getElementById("llm-model-input");
   document.getElementById("llm-preset").onchange = (e) => { if (e.target.value) modelInput.value = e.target.value; };
@@ -4820,6 +4982,7 @@ const EVIDENCE_BADGE = {
   "competitor-backed": "badge-blue",
   "trend-backed": "badge-amber",
   "own-channel-backed": "badge-green",
+  "news-backed": "badge-amber",
 };
 
 function ideaRowsHtml(ideas) {
@@ -4900,6 +5063,13 @@ async function renderStrategy(root) {
           <textarea name="competitors" rows="4">${esc((st.competitors || []).map((c) => c.id).join("\n"))}</textarea>
           <div id="strategy-competitor-chips">${chips((st.competitors || []).map((c) => c.title))}</div>
         </div>
+        <fieldset class="plan-set"><legend class="field-label">Niches for news (up to 6)</legend>
+          <div class="plan-row">${Object.entries(data.niche_options).map(([key, label]) => `<label><input type="checkbox" name="niche" value="${esc(key)}" ${(st.niches || []).includes(key) ? "checked" : ""} /> ${esc(label)}</label>`).join("")}</div>
+          <span class="hint">This week's Google News for these niches is used for ideas and plans.</span></fieldset>
+        <div class="field">
+          <label class="field-label" for="st-feeds"><span>Your own news feeds</span><span class="hint">Optional. RSS links, one per line (max 5)</span></label>
+          <textarea id="st-feeds" name="news_feeds" rows="2" placeholder="https://example.com/feed.xml">${esc((st.news_feeds || []).join("\n"))}</textarea>
+        </div>
         <div class="field">
           <label class="field-label">Niche focus topics</label>
           ${chips(data.focus_topics) || `<span class="hint">None yet.</span>`}
@@ -4947,6 +5117,7 @@ async function renderStrategy(root) {
         body: JSON.stringify({
           audience: f.get("audience"), goals: f.get("goals"), voice_tone: f.get("voice_tone"), boundaries: f.get("boundaries"),
           competitors: String(f.get("competitors")).split("\n").map((x) => x.trim()).filter(Boolean),
+          niches: f.getAll("niche"), news_feeds: String(f.get("news_feeds")).split("\n").map((x) => x.trim()).filter(Boolean),
         }),
       });
       root.querySelector("#strategy-competitor-chips").innerHTML = chips(((res.strategy || {}).competitors || []).map((c) => c.title));
@@ -5236,6 +5407,7 @@ function renderCreate(root) {
       ${reconnectHtml()}
       <div class="start-grid create-two">${CREATE_FORMATS.map(([key, ic, name, what]) => `
         <button type="button" class="start-card" data-format="${key}"><span class="start-icon">${icon(ic, 22)}</span><strong>${name}</strong><span class="hint">${what}</span></button>`).join("")}
+        <button type="button" class="start-card" data-go="url-video"><span class="start-icon">${icon("link", 22)}</span><strong>From a long video</strong><span class="hint">Cut a YouTube link or your own file into Shorts or parts, or remake it as a new video.</span></button>
       </div>`;
     root.querySelectorAll("[data-format]").forEach((b) => {
       b.onclick = () => navigate("create", { createAs: b.dataset.format, topic: c.topic, ideaId: c.ideaId, url: c.url, title: c.title });
@@ -5259,8 +5431,7 @@ function renderCreate(root) {
             <textarea name="script_text" id="script-input" rows="9">${esc(c.script || "")}</textarea>
           </div>
           <div class="field"><label class="field-label" for="script-url">Or a YouTube link to take the script from</label><input type="url" id="script-url" name="video_url" value="${esc(c.url)}" placeholder="https://youtube.com/watch?v=..." /></div>
-          <input type="hidden" name="format" value="${c.format}" />
-          <input type="hidden" name="create_as" value="director" />
+          ${c.format === "ai_video" ? `<div class="field"><label class="field-label" for="script-length">Make a</label><select id="script-length" name="length">${options([["short", "Short (9:16)"], ["long", "Full video (16:9)"]], c.length)}</select></div>` : ""}
           <div class="idea-actions" style="justify-content:flex-start;">
             <button type="submit" class="btn">${icon("play", 14)}${c.format === "facecam" ? "Next: record" : "Make my video"}</button>
             <button type="button" class="link-btn" data-start="topic">I only have a topic</button>
@@ -5287,7 +5458,7 @@ function renderCreate(root) {
   if (own) {
     const form = root.querySelector("#script-form"), wc = root.querySelector("#script-wc");
     const remember = () => {
-      c.title = form.title.value; c.script = form.script_text.value; c.url = form.video_url.value;
+      c.title = form.title.value; c.script = form.script_text.value; c.url = form.video_url.value; c.length = root.querySelector("#script-length")?.value || "short";
       const words = c.script.trim() ? c.script.trim().split(/\s+/).length : 0;
       wc.textContent = `${words} words · about ${Math.round((words / 150) * 60)}s`;
     };
@@ -5296,10 +5467,13 @@ function renderCreate(root) {
     renderSamplesCard(root.querySelector("#samples-card"));
     form.onsubmit = async (e) => {
       e.preventDefault();
+      const long = c.length === "long";
+      if (long && !form.script_text.value.trim()) return showToast("A full video needs a script. To use a video link, open From a long video.", true);
       const btn = form.querySelector("[type=submit]");
       btn.disabled = true;
       try {
-        const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form).entries())) });
+        const how = long ? { create_as: "ai_video" } : { create_as: "director", format: c.format };
+        const res = await api("/api/scripts", { method: "POST", body: JSON.stringify({ ...Object.fromEntries(new FormData(form).entries()), ...how }) });
         if (res.next_view === "director") { // facecam: the teleprompter needs you now
           state.directorPrefer = "facecam";
           return navigate("director", { directorId: res.asset.id });
@@ -5384,7 +5558,7 @@ function renderIdeaPanel(panel, use) {
 
 // ---------- Planner: one description becomes a week or month of dated videos ----------
 const PLAN_LANGUAGES = [["hinglish", "Hinglish"], ["hi", "Hindi"], ["gu", "Gujarati"], ["en", "English"]];
-const PLAN_FORMATS = { ai_video: "AI video", facecam: "Facecam" };
+const PLAN_FORMATS = { ai_video: "AI video", facecam: "Facecam", long_video: "Full video (16:9)" };
 const PLAN_STATUS = { planning: ["Writing topics…", "badge-blue"], failed: ["Failed", "badge-red"], draft: ["Not started", ""], active: ["Running", "badge-green"], paused: ["Paused", "badge-amber"] };
 const PLAN_STATES = {
   planned: ["Planned", ""], late: ["Late: pick a new time", "badge-red"], making: ["Being made", "badge-blue"], record: ["Record yourself", "badge-amber"],
@@ -5395,6 +5569,8 @@ const planDay = (iso) => new Date(iso).toLocaleDateString([], { weekday: "short"
 const planTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const planBadge = ([label, cls]) => `<span class="badge ${cls}">${label}</span>`;
 const options = (pairs, selected) => pairs.map(([v, l]) => `<option value="${v}" ${String(v) === String(selected) ? "selected" : ""}>${l}</option>`).join("");
+
+const channelOptions = (selected = "") => options(state.bootstrap.channels.filter((c) => !c.channel_id.startsWith("pending-")).map((c) => [esc(c.channel_id), esc(c.channel_title)]), selected);
 
 async function renderPlanner(root, fresh = false) {
   const id = state.activePlanId;
@@ -5424,7 +5600,7 @@ function drawPlanForm(root) {
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
   root.innerHTML = `
-    <div class="page-header"><div><h1 class="page-title">Planner</h1><p class="page-subtitle">Describe a series. The AI picks the topics, and each video is made before its day. You approve every video before it is published.</p></div></div>
+    <div class="page-header"><div><h1 class="page-title">Planner</h1><p class="page-subtitle">Describe a series. The AI picks the topics, and each video is made before its day. You approve every video before it is published, unless you turn on auto-publish.</p></div></div>
     <div class="card card-pad" id="plans-card" hidden><h2 class="card-title" style="margin-bottom:8px;">Your plans</h2><div id="plan-list"></div></div>
     <form class="card form" id="plan-form" style="gap:0;">
       <section class="plan-step">
@@ -5437,6 +5613,8 @@ function drawPlanForm(root) {
           <div class="field"><label class="field-label" for="plan-format">Format</label><select id="plan-format">${options(Object.entries(PLAN_FORMATS))}</select></div>
           <div class="field"><label class="field-label" for="plan-language">Language</label><select id="plan-language">${options(PLAN_LANGUAGES)}</select></div>
           <div class="field"><label class="field-label" for="plan-level">Viewers</label><select id="plan-level">${options([["beginner", "Beginner"], ["intermediate", "Intermediate"], ["advanced", "Advanced"]])}</select></div>
+          <div class="field"><label class="field-label" for="plan-long">Full videos a week</label><select id="plan-long">${options([0, 1, 2, 3, 4, 5, 6, 7].map((n) => [n, n || "None"]), 0)}</select></div>
+          ${state.bootstrap.channels.length > 1 ? `<div class="field"><label class="field-label" for="plan-channel">Channel</label><select id="plan-channel">${channelOptions()}</select></div>` : ""}
         </div>
       </section>
       <section class="plan-step">
@@ -5452,6 +5630,11 @@ function drawPlanForm(root) {
           <fieldset class="plan-set"><legend class="field-label">Publish time</legend><div class="plan-row" id="plan-times"></div></fieldset>
           <div class="field"><label class="field-label" for="plan-lead">Get each video ready</label><select id="plan-lead">${options([[1, "1 day before"], [2, "2 days before"], [3, "3 days before"], [7, "1 week before"]], 1)}</select></div>
         </div>
+        <div class="plan-when">
+          <label class="check-row"><input type="checkbox" id="plan-repeat" /> Repeat: plan the next round by itself when this one ends</label>
+          <label class="check-row"><input type="checkbox" id="plan-auto" /> Auto-publish: do not ask me before publishing</label>
+        </div>
+        <p class="notice" id="plan-auto-note" hidden style="margin:0;">With auto-publish, videos go public on YouTube without you watching them first. AI can get facts wrong. The copyright check still has to be clear.</p>
       </section>
       <div class="plan-foot">
         <div><strong id="plan-sum" role="status"></strong><div class="hint">You check the topics first. Nothing is made until you press Start plan.</div></div>
@@ -5463,10 +5646,12 @@ function drawPlanForm(root) {
   const read = () => ({
     description: $("desc").value, start_date: $("start").value, days: Number($("length").value || $("days").value),
     weekdays: [...root.querySelectorAll("[name=weekday]:checked")].map((el) => Number(el.value)),
-    times: [...$("times").children].map((el) => el.value), format: $("format").value, language: $("language").value, level: $("level").value, lead_days: Number($("lead").value),
+    times: [...$("times").children].map((el) => el.value), format: $("format").value, language: $("language").value, level: $("level").value, lead_days: Number($("lead").value), channel: $("channel")?.value || "",
+    long_per_week: Number($("long").value), repeat: $("repeat").checked, auto_publish: $("auto").checked,
   });
   const update = () => {
     $("days-field").hidden = Boolean($("length").value);
+    $("auto-note").hidden = !$("auto").checked;
     const count = Number($("count").value), times = $("times");
     while (times.children.length > count) times.lastChild.remove();
     while (times.children.length < count) times.insertAdjacentHTML("beforeend", `<input type="time" required aria-label="Publish time ${times.children.length + 1}" value="${["19:00", "13:00", "09:00"][times.children.length]}" />`);
@@ -5512,6 +5697,9 @@ function drawPlan(root, plan) {
     ${plan.status === "failed" ? `<div class="notice bad notice-row"><span>${esc(plan.error)}</span><button type="button" class="btn btn-sm" data-plan="rewrite">Try again</button></div>` : ""}
     ${plan.status === "draft" ? `<div class="notice">Check the titles and topics. Press a box to change it. Nothing is made until you press <strong>Start plan</strong>.</div>` : ""}
     ${plan.status === "active" ? `<p class="hint" style="margin-bottom:12px;">Videos are made while this app is open. ${needs_you ? `<strong>${needs_you} need you.</strong>` : "Nothing needs you right now."}</p>` : ""}
+    ${["draft", "active", "paused"].includes(plan.status) ? `<div class="plan-row" style="margin-bottom:12px;">
+      <label><input type="checkbox" data-plan-set="repeat" ${plan.settings.repeat ? "checked" : ""} ${plan.settings.days < 7 || plan.settings.next ? "disabled" : ""} /> Repeat when this plan ends</label>
+      <label><input type="checkbox" data-plan-set="auto_publish" ${plan.settings.auto_publish ? "checked" : ""} /> Auto-publish without asking me</label></div>` : ""}
     ${plan.status === "paused" ? `<div class="notice">No new videos are started. Videos that already started continue.</div>` : ""}
     ${[...weeks.entries()].map(([theme, items], n) => `
       ${weeks.size > 1 || theme ? `<h2 class="sub-title">${weeks.size > 1 ? `Week ${n + 1}${theme ? ": " : ""}` : ""}${esc(theme)}</h2>` : ""}
@@ -5523,6 +5711,18 @@ function drawPlan(root, plan) {
           ${planBadge(PLAN_STATES[i.state])}
         </button>`).join("")}</div>`).join("")}`;
   root.querySelectorAll("[data-item]").forEach((el) => { el.onclick = () => openPlanItem(root, plan, plan.items.find((i) => i.id === Number(el.dataset.item))); });
+  root.querySelectorAll("[data-plan-set]").forEach((el) => {
+    el.onchange = async () => {
+      const name = el.dataset.planSet;
+      if (name === "auto_publish" && el.checked && !confirm("Publish the videos of this plan without asking you?\n\nThey go public on YouTube without you watching them first. The copyright check still has to be clear.")) { el.checked = false; return; }
+      el.disabled = true;
+      try {
+        await api(base, { method: "PATCH", body: JSON.stringify({ [name]: el.checked }) });
+        showToast("Saved");
+      } catch (err) { showToast(err.message, true); }
+      await renderPlanner(root, true);
+    };
+  });
   root.querySelectorAll("[data-plan]").forEach((el) => {
     el.onclick = async () => {
       const what = el.dataset.plan;
@@ -5545,6 +5745,7 @@ function openPlanItem(root, plan, item) {
   const base = `/api/plans/${plan.id}/items/${item.id}`;
   const isNew = !item.run_id && item.state !== "removed";
   const onYouTube = ["scheduled", "published"].includes(item.state);
+  const isLong = item.format === "long_video"; // the Director is for Shorts only
   const other = item.format === "facecam" ? "ai_video" : "facecam";
   const at = new Date(item.late ? plan.next_free : item.publish_at);
   const canChange = item.asset_id && !onYouTube && item.state !== "making";
@@ -5569,9 +5770,9 @@ function openPlanItem(root, plan, item) {
               <div class="field"><label class="field-label" for="pi-time">Time</label><input type="time" id="pi-time" required value="${at.toTimeString().slice(0, 5)}" /></div>
             </div>`}
           ${canChange ? `<div class="plan-row">
-            ${item.format === "ai_video" ? `<button type="button" class="btn btn-secondary btn-sm" data-do="again">${icon("refresh", 14)}${item.output_path ? "Make again" : "Make the video"}</button>` : `<button type="button" class="btn btn-secondary btn-sm" data-do="record">${icon("mic", 14)}${item.output_path ? "Record again" : "Open teleprompter"}</button>`}
-            <button type="button" class="btn btn-secondary btn-sm" data-do="switch">Switch to ${PLAN_FORMATS[other]}</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-do="director">Edit script, look or music</button></div>` : ""}
+            ${item.format !== "facecam" ? `<button type="button" class="btn btn-secondary btn-sm" data-do="again">${icon("refresh", 14)}${item.output_path ? "Make again" : "Make the video"}</button>` : `<button type="button" class="btn btn-secondary btn-sm" data-do="record">${icon("mic", 14)}${item.output_path ? "Record again" : "Open teleprompter"}</button>`}
+            ${isLong ? "" : `<button type="button" class="btn btn-secondary btn-sm" data-do="switch">Switch to ${PLAN_FORMATS[other]}</button>`}
+            <button type="button" class="btn btn-secondary btn-sm" data-do="director">${isLong ? "Edit script" : "Edit script, look or music"}</button></div>` : ""}
           ${onYouTube ? `<p class="hint">This video is on YouTube. Change its time in the Calendar.</p>` : ""}
           <div id="pi-alert" role="alert"></div>
         </div>
@@ -5614,9 +5815,9 @@ function openPlanItem(root, plan, item) {
     start: () => run(() => post(`${base}/start`), "Started"),
     retry: () => run(() => post(`/api/pipeline/${item.run_id}/retry`), "Trying again"),
     approve: () => run(() => post(`/api/pipeline/${item.run_id}/approve`), "Approved. Uploading to YouTube"),
-    again: () => run(() => post(`${director}/make`), "Making the video"),
+    again: () => run(() => post(isLong ? `/api/scripts/${item.asset_id}/queue-ai` : `${director}/make`), "Making the video"),
     record: () => run(() => go("record-session", { recordId: item.asset_id })),
-    director: () => run(() => go("director", { directorId: item.asset_id })),
+    director: () => run(() => (isLong ? go("script-detail", { scriptId: item.asset_id }) : go("director", { directorId: item.asset_id }))),
     switch: () => {
       if (item.output_path && !confirm(`Switch to ${PLAN_FORMATS[other]}? The script stays, but this video is replaced.`)) return;
       run(async () => {
@@ -6216,7 +6417,7 @@ async function renderStatus() {
       <summary class="hint" style="cursor:pointer;">How do I get this file? (4 steps)</summary>
       <ol class="hint" style="margin:8px 0 0;padding-left:20px;line-height:1.8;">
         <li>Open Google Cloud Console and create (or pick) a project.</li>
-        <li>APIs &amp; Services &rarr; Library &rarr; enable <strong>YouTube Data API v3</strong>.</li>
+        <li>APIs &amp; Services &rarr; Library &rarr; enable <strong>YouTube Data API v3</strong> and <strong>YouTube Analytics API</strong>.</li>
         <li>APIs &amp; Services &rarr; Credentials &rarr; Create credentials &rarr; <strong>OAuth client ID</strong> &rarr; type <strong>Desktop app</strong>.</li>
         <li>Click the download icon next to the new client (<strong>Download JSON</strong>) and upload that file here.</li>
       </ol>

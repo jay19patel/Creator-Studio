@@ -227,7 +227,7 @@ def test_a_video_already_uploading_is_not_uploaded_twice(env, monkeypatch):
 
     monkeypatch.setattr(script_video, "YouTubeService", FakeYouTube)
     assert script_video.upload_script_to_youtube(asset.id, None, env.user, env.db)["youtube_video_id"] == "VID"
-    assert second == [409] and asset.id not in script_video._uploading
+    assert second == [409] and not tasks.uploads.is_active(asset.id)
 
 
 def test_installed_audio_library_works_with_faster_whisper(tmp_path):
@@ -314,3 +314,86 @@ def test_new_views_count_only_what_was_gained_since_the_last_sync(env):
     ]
     assert _new_views(ch.id, None, env.db) == expected
     assert _new_views(ch.id, at(5), env.db) == expected[1:]  # the day before the range is still the starting point
+def test_long_script_is_spoken_completely():
+    from app.studio_engine.beat_builder import _build_beats_heuristic
+
+    script = " ".join(f"Word{i} is one more thing to say here." for i in range(80))
+    beats = _build_beats_heuristic("Title", script, "explainer")
+    assert " ".join(b["say"] for b in beats).split() == script.split()
+    assert max(len(b["say"]) for b in beats) <= 360
+
+
+def test_cancel_does_not_start_the_next_provider():
+    from app.providers import run_chain
+
+    started = []
+
+    def cancelled():
+        raise job_control.JobCancelled("Cancelled by you.")
+
+    with pytest.raises(job_control.JobCancelled):
+        run_chain("voice", [("first", cancelled), ("second", lambda: started.append(1))])
+    assert started == []
+
+
+def test_making_a_video_again_needs_a_new_approval(env):
+    asset = ContentAsset(owner_id=env.user.id, title="T-again", kind="short", source_type="script", status="done",
+                         approved_at=dt.datetime.now(dt.timezone.utc), approved_by="Me")
+    env.db.add(asset)
+    env.db.commit()
+    tasks._run_asset_task("t_render", asset.id, lambda _db, _asset: None)
+    env.db.expire_all()
+    assert asset.approved_at is None and asset.approved_by == ""
+
+
+def test_a_video_being_made_again_cannot_be_approved(env):
+    from app.agents.pipeline import approve_run
+
+    asset = ContentAsset(owner_id=env.user.id, title="T-busy", kind="short", source_type="script", status="processing")
+    env.db.add(asset)
+    env.db.flush()
+    run = PipelineRun(owner_id=env.user.id, asset_id=asset.id, stage=PipelineStage.review, status="awaiting_approval", checkpoint="{}")
+    env.db.add(run)
+    env.db.commit()
+    with pytest.raises(ValueError, match="new version"):
+        approve_run(env.db, run, "Me")
+
+
+def test_upload_goes_to_the_chosen_channel_and_never_twice_by_accident(env, monkeypatch):
+    video = env.tmp / "v.mp4"
+    video.write_bytes(b"v")
+    env.make_channel()
+    chosen, used = env.make_channel(), []
+    asset = ContentAsset(owner_id=env.user.id, title="T-channel", kind="short", source_type="script", output_path=str(video),
+                         thumbnail_path=str(video), youtube_description="d", youtube_tags="t", target_channel=chosen.channel_id)
+    env.db.add(asset)
+    env.db.commit()
+
+    class FakeYouTube:
+        def __init__(self, channel, _db):
+            used.append(channel.channel_id)
+
+        def upload_video(self, *_a, **_k):
+            return "VID"
+
+    monkeypatch.setattr(script_video, "YouTubeService", FakeYouTube)
+    script_video.upload_script_to_youtube(asset.id, None, env.user, env.db)
+    with pytest.raises(HTTPException) as err:
+        script_video.upload_script_to_youtube(asset.id, None, env.user, env.db)
+    assert err.value.status_code == 409 and used == [chosen.channel_id]
+
+
+def test_a_saved_key_can_be_removed(env, monkeypatch):
+    from app.routers.settings import SettingsUpdate, write_settings
+
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    write_settings(SettingsUpdate(gemini_api_key="abc"), env.user)
+    assert cfg.get_settings().gemini_api_key == "abc"
+    assert write_settings(SettingsUpdate(clear_secrets=["gemini_api_key"]), env.user)["has_gemini_key"] is False
+
+
+def test_a_link_can_not_be_read_as_a_yt_dlp_option(tmp_path):
+    from app.studio_engine.media_tools import MediaToolError, download_media
+
+    with pytest.raises(MediaToolError):
+        download_media("--exec=anything", tmp_path)

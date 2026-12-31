@@ -14,13 +14,14 @@ from starlette.exceptions import HTTPException
 
 from app.agents import planner
 from app.auth.deps import get_current_user
+from app.channels import channel_for
 from app.database import get_db
 from app.models import ContentPlan, PlanItem, User
 from app.worker import enqueue
 
 router = APIRouter(prefix="/api/plans", tags=["planner"])
 
-Format = Literal["ai_video", "facecam"]
+Format = Literal["ai_video", "facecam", "long_video"]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
@@ -34,11 +35,17 @@ class PlanCreate(BaseModel):
     language: Literal["hinglish", "hi", "gu", "en"] = "hinglish"
     level: Literal["beginner", "intermediate", "advanced"] = "beginner"
     lead_days: int = Field(1, ge=1, le=7)
+    long_per_week: int = Field(0, ge=0, le=7)  # the first videos of each week become full 16:9 videos
+    repeat: bool = False  # plan the next round by itself when this one ends
+    auto_publish: bool = False  # publish without asking, once the copyright check is clear
+    channel: str = ""  # YouTube id of the channel to publish on; empty = the first connected one
 
 
 class PlanUpdate(BaseModel):
     title: Title | None = None
     status: Literal["active", "paused"] | None = None
+    repeat: bool | None = None
+    auto_publish: bool | None = None
 
 
 class ItemUpdate(BaseModel):
@@ -75,6 +82,10 @@ def list_plans(user: User = Depends(get_current_user), db: Session = Depends(get
 
 @router.post("")
 def create_plan(payload: PlanCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.channel and channel_for(db, user.id, payload.channel) is None:
+        raise HTTPException(status_code=400, detail="That channel is not connected.")
+    if payload.repeat and payload.days < 7:
+        raise HTTPException(status_code=400, detail="A plan that repeats must be at least 7 days long.")
     settings = payload.model_dump(mode="json", exclude={"description"})
     try:
         plan = planner.create_plan(db, user.id, payload.description, settings)
@@ -96,6 +107,11 @@ def update_plan(plan_id: int, payload: PlanUpdate, user: User = Depends(get_curr
         raise HTTPException(status_code=400, detail="The plan is not ready yet.")
     plan.title = payload.title or plan.title
     plan.status = payload.status or plan.status
+    changed = payload.model_dump(include={"repeat", "auto_publish"}, exclude_none=True)
+    settings = json.loads(plan.settings)
+    if changed.get("repeat") and settings["days"] < 7:
+        raise HTTPException(status_code=400, detail="A plan that repeats must be at least 7 days long.")
+    plan.settings = json.dumps({**settings, **changed})
     db.commit()
     if payload.status == "active":
         planner.start_due_items(db, dt.datetime.now(dt.timezone.utc))

@@ -153,6 +153,7 @@ def upload_recording(
     finally:
         video.file.close()
     asset.output_path = str(target)
+    asset.approved_at, asset.approved_by = None, ""  # the approval was for the old video
     asset.status = "queued"
     db.commit()
     db.refresh(asset)

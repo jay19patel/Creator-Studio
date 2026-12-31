@@ -329,7 +329,7 @@ def test_library_retry_picks_the_task_for_the_item(env, monkeypatch):
     old = _asset(env, "old", script_text="said in the video")
     old.source_type = "youtube_url_clip"  # the script it carries must not turn it into an AI video over its file
     env.db.commit()
-    assert client.post(f"/api/library/{old.id}/retry").status_code == 409
+    assert client.post(f"/api/library/{old.id}/retry").json()["task"] == "task_cut_shorts_from_youtube"
     empty = _asset(env, "empty")
     assert client.post(f"/api/library/{empty.id}/retry").status_code == 409  # no script, nothing to run
     facecam = _asset(env, "cam")

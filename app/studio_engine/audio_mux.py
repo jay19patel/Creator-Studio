@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from app.job_control import run_process
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ def ensure_whoosh_sfx(cache_dir: Path, ffmpeg_bin: str) -> Path:
         return out_path
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".tmp.mp3")
-    subprocess.run(
+    result = run_process(
         [
             ffmpeg_bin,
             "-v",
@@ -48,10 +49,9 @@ def ensure_whoosh_sfx(cache_dir: Path, ffmpeg_bin: str) -> Path:
             "160k",
             str(tmp_path),
         ],
-        check=True,
-        capture_output=True,
         timeout=60,
     )
+    result.check_returncode()
     tmp_path.replace(out_path)
     return out_path
 
@@ -71,7 +71,7 @@ def sparse_cues(times: list[float]) -> list[float]:
 
 def level_music_track(music_src: Path, out_wav: Path, ffmpeg_bin: str) -> Path:
     """Normalize background music to -23 LUFS before sidechain mixing."""
-    result = subprocess.run(
+    result = run_process(
         [
             ffmpeg_bin,
             "-v",
@@ -85,7 +85,6 @@ def level_music_track(music_src: Path, out_wav: Path, ffmpeg_bin: str) -> Path:
             "48000",
             str(out_wav),
         ],
-        capture_output=True,
         timeout=180,
     )
     return out_wav if result.returncode == 0 and out_wav.exists() else music_src

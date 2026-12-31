@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.agents.growth import get_strategy, is_idea_refresh_active, task_refresh_ideas
 from app.agents.pipeline import advance_run, is_due
-from app.agents.planner import start_due_items, task_write_plan
+from app.agents.planner import continue_plans, start_due_items, task_write_plan
 from app.config import get_settings
 from app.database import SessionLocal
 from app.date_filters import as_utc
@@ -149,6 +149,7 @@ def run_due_plans(now: dt.datetime | None = None) -> list[int]:
     """Start planned videos whose making time has come, and continue plans whose writing a restart cut off."""
     db = SessionLocal()
     try:
+        continue_plans(db, as_utc(now) or dt.datetime.now(dt.timezone.utc))
         for plan_id in db.execute(select(ContentPlan.id).where(ContentPlan.status == "planning")).scalars():
             enqueue(task_write_plan, plan_id)  # does nothing while it is already being written
         return start_due_items(db, as_utc(now) or dt.datetime.now(dt.timezone.utc))

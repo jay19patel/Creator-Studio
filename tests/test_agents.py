@@ -132,6 +132,28 @@ def test_silence_parsing_and_keep_segments():
     assert media_tools.keep_segments([], 4.0) == [(0.0, 4.0)]
 
 
+def test_caption_cues_group_words_and_shift_offset():
+    words = [[f"w{i}", 10 + i * 0.5, 10.4 + i * 0.5] for i in range(6)]
+    cues = media_tools.caption_cues([{"words": words}], offset=10.0, per=4)
+    assert cues[0][2] == "W0 W1 W2 W3" and cues[0][0] == 0.0 and len(cues) == 2
+
+
+def test_caption_png_fits_frame_width(tmp_path):
+    from PIL import Image
+
+    out = tmp_path / "c.png"
+    media_tools._caption_png("THEY HAVE REALLY, REALLY,", out)
+    bbox = Image.open(out).getchannel("A").getbbox()
+    assert bbox and bbox[0] >= 0 and bbox[2] <= media_tools.FRAME_W - 40  # text stays inside the frame
+
+
+def test_chunk_script_and_durations():
+    chunks = tasks._chunk_script("One. Two. Three. Four. Five.")
+    assert chunks == ["One. Two.", "Three. Four.", "Five."]
+    units = [{"start": 0.0, "end": 1.0}, {"start": 1.2, "end": 2.0}, {"start": 2.5, "end": 3.0}, {"start": 3.2, "end": 4.0}, {"start": 4.5, "end": 5.0}]
+    assert tasks._chunk_durations(chunks, units) == [2.5, 2.0, 0.95]
+
+
 def test_extractive_summary_is_short_and_in_order():
     text = " ".join(f"Sentence number {i} says something useful." for i in range(60))
     out = tasks._extractive_summary(text, max_words=40)
@@ -210,7 +232,7 @@ def test_valid_ideas_enforces_labels_evidence_and_boundaries():
 def test_fallback_ideas_cover_every_pool_without_an_llm():
     scan = {"competitors": [{"title": "Rival", "top_videos": [{"title": "Rival hit", "views_per_day": 9000}]}]}
     own = {"top_videos": [{"title": "Mine", "views": 10}], "keywords_missing_from_videos": ["options"]}
-    ideas = growth._fallback_ideas(scan, [{"title": "Budget day", "views": 5}], own, 6)
+    ideas = growth._fallback_ideas(scan, [{"title": "Budget day", "views": 5}], own, 8, [{"title": "RBI cuts rates", "source": "Mint"}])
     assert {i["evidence_label"] for i in ideas} == set(growth.EVIDENCE_LABELS)
     assert ideas[0]["score"] > ideas[-1]["score"]
 

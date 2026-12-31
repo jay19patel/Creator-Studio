@@ -204,6 +204,15 @@ ipcMain.handle("open-external", (_event, url) => {
   return null;
 });
 
+ipcMain.handle("choose-video", async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    properties: ["openFile"],
+    title: "Choose the long video to cut",
+    filters: [{ name: "Videos", extensions: ["mp4", "mov", "m4v", "webm", "mkv"] }],
+  });
+  return res.canceled ? null : res.filePaths[0] || null;
+});
+
 ipcMain.handle("choose-folder", async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
     properties: ["openDirectory", "createDirectory"],
@@ -231,7 +240,17 @@ ipcMain.handle("open-path", (_event, target) => {
   return "";
 });
 
+// One app at a time: a second backend on the same database would mark the first one's running jobs as failed.
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) app.quit();
+app.on("second-instance", () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+});
+
 app.whenReady().then(async () => {
+  if (!isFirstInstance) return;
   loadConfiguredWorkspaceRoot();
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
     callback(["media", "camera", "microphone", "clipboard-sanitized-write"].includes(permission));

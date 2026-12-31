@@ -27,6 +27,9 @@ def exit_with_parent(parent_pid: int, interval: float = 2.0) -> threading.Thread
             try:
                 os.kill(parent_pid, 0)
             except ProcessLookupError:
+                from app.job_control import kill_children
+
+                kill_children()
                 if hasattr(os, "killpg"):
                     os.killpg(os.getpgrp(), signal.SIGTERM)  # Electron starts us as our own process group
                 os._exit(0)

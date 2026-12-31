@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 from collections import defaultdict
 from itertools import groupby, pairwise
 
@@ -26,7 +27,7 @@ from app.pagination import paginate_items
 from app.serializers import channel_profile_to_dict, comment_to_dict, video_to_dict
 from app.tasks import is_channel_sync_active, task_sync_youtube_channel
 from app.worker import enqueue
-from app.youtube.service import CHANNEL_SCOPES, apply_channel_profile_info
+from app.youtube.service import CHANNEL_SCOPES, SHORT_MAX_SECONDS, YouTubeService, apply_channel_profile_info
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["channel"])
@@ -139,8 +140,8 @@ def _channel_summary(videos: list[YouTubeVideo], breakdown: list[dict]) -> dict:
         "avg_views": avg_views,
         "engagement_rate": engagement_rate,
         "max_tag_views": max_tag_views,
-        "shorts_count": sum(1 for v in videos if 0 < v.duration_seconds <= 60),
-        "long_count": sum(1 for v in videos if v.duration_seconds > 60),
+        "shorts_count": sum(1 for v in videos if 0 < v.duration_seconds <= SHORT_MAX_SECONDS),
+        "long_count": sum(1 for v in videos if v.duration_seconds > SHORT_MAX_SECONDS),
         "top_video": video_to_dict(top_video) if top_video else None,
     }
 
@@ -223,13 +224,21 @@ def connect_channel(request: Request, user: User = Depends(get_current_user)):
 
 @router.get("/channel/callback")
 def channel_callback(
-    request: Request, code: str, state: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request, code: str = "", state: str = "", error: str = "",
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     if state != request.session.get("channel_oauth_state"):
         return _oauth_done_html("Invalid OAuth state", "Please try connecting your channel again from Creator Studio.")
 
+    if error or not code:
+        return _oauth_done_html("Channel not connected", "Google access was not allowed. Try again from Creator Studio when you are ready.")
+
     flow = build_flow(CHANNEL_SCOPES, state=state, code_verifier=request.session.get("channel_code_verifier"))
-    flow.fetch_token(code=code)
+    try:
+        flow.fetch_token(code=code)
+    except Exception:
+        logger.warning("oauth_token_exchange_failed", exc_info=True)
+        return _oauth_done_html("Channel not connected", "Google did not accept the sign-in. Check the Client ID and Secret in Settings, then connect again.")
     creds = flow.credentials
     request.session.pop("channel_oauth_state", None)
     request.session.pop("channel_code_verifier", None)
@@ -341,6 +350,58 @@ def sync_channel(channel_db_id: int, user: User = Depends(get_current_user), db:
         return {"ok": True, "already_running": True}
     enqueue(task_sync_youtube_channel, channel.id)
     return {"ok": True, "already_running": False}
+
+
+_TRAFFIC_NAMES = {
+    "YT_SEARCH": "YouTube search", "SHORTS": "Shorts feed", "SUBSCRIBER": "Home and subscriptions", "RELATED_VIDEO": "Suggested videos",
+    "EXT_URL": "Other websites and apps", "YT_CHANNEL": "Channel pages", "NOTIFICATION": "Notifications", "PLAYLIST": "Playlists",
+    "NO_LINK_OTHER": "Direct or unknown", "NO_LINK_EMBEDDED": "Embedded players", "YT_OTHER_PAGE": "Other YouTube pages",
+    "END_SCREEN": "End screens", "HASHTAGS": "Hashtags", "ADVERTISING": "Ads",
+}
+_ANALYTICS_TTL_S = 1800
+_analytics_cache: dict[tuple[int, int], tuple[float, dict]] = {}
+
+
+@router.get("/api/channel/{channel_db_id}/analytics")
+def channel_analytics(channel_db_id: int, days: int = Query(28, ge=7, le=365), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Watch time, subscriber growth, traffic sources and top videos of the last `days` days, from YouTube Analytics."""
+    channel = db.get(YouTubeChannel, channel_db_id)
+    if channel is None or channel.owner_id != user.id:
+        raise HTTPException(status_code=404)
+    hit = _analytics_cache.get((channel_db_id, days))
+    if hit and time.monotonic() - hit[0] < _ANALYTICS_TTL_S:
+        return hit[1]
+    end = dt.date.today() - dt.timedelta(days=1)  # today is never complete
+    try:
+        data = YouTubeService(channel, db).fetch_analytics(end - dt.timedelta(days=days - 1), end)
+    except Exception as exc:
+        logger.warning("youtube_analytics_failed", exc_info=True)
+        text = str(exc)
+        if "accessNotConfigured" in text or "has not been used" in text or "is disabled" in text:
+            detail = "Turn on the YouTube Analytics API in your Google Cloud project, wait a few minutes, then try again."
+        elif "insufficient" in text.lower():
+            detail = "Connect this channel again in Settings to allow analytics."
+        else:
+            detail = "YouTube Analytics did not answer. Try again later."
+        raise HTTPException(status_code=502, detail=detail) from exc
+    daily, titles = data["daily"], {v.video_id: v.title for v in channel.videos}
+    views = sum(d["views"] for d in daily)
+    watched = sum(d["estimatedMinutesWatched"] for d in daily)
+    result = {
+        "days": days,
+        "totals": {
+            "views": views, "watch_minutes": watched, "average_view_seconds": round(watched * 60 / views) if views else 0,
+            "subscribers_gained": sum(d["subscribersGained"] for d in daily), "subscribers_lost": sum(d["subscribersLost"] for d in daily),
+        },
+        "daily": [{"date": d["day"], "views": d["views"], "watch_minutes": d["estimatedMinutesWatched"],
+                   "subscribers": d["subscribersGained"] - d["subscribersLost"]} for d in daily],
+        "traffic": [{"source": _TRAFFIC_NAMES.get(t["insightTrafficSourceType"], t["insightTrafficSourceType"].replace("_", " ").capitalize()),
+                     "views": t["views"], "watch_minutes": t["estimatedMinutesWatched"]} for t in data["traffic"] if t["views"]],
+        "top": [{"video_id": t["video"], "title": titles.get(t["video"], t["video"]), "views": t["views"], "watch_minutes": t["estimatedMinutesWatched"],
+                 "average_view_seconds": t["averageViewDuration"], "subscribers": t["subscribersGained"]} for t in data["top"]],
+    }
+    _analytics_cache[(channel_db_id, days)] = (time.monotonic(), result)
+    return result
 
 
 @router.delete("/api/channel/{channel_db_id}")

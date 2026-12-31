@@ -91,6 +91,6 @@ npm run build:mac
 In Google Cloud Console, create an OAuth client and add the redirect URI shown on the in-app **Setup & Settings** page:
 - `http://127.0.0.1:8084/channel/callback`
 
-Enable **YouTube Data API v3** (needed for Channel analytics, uploads and scheduling).
+Enable **YouTube Data API v3** (needed for channel stats, uploads and scheduling) and **YouTube Analytics API** (needed for watch time, subscribers and traffic sources).
 
 In the Calendar, **YouTube** mode uploads the video now as private, and YouTube makes it public at the chosen time. **Local plan** is only a reminder and uploads nothing.

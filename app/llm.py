@@ -40,6 +40,18 @@ def _cloud_key_missing(model: str) -> bool:
     return False
 
 
+def _context_size(prompt: str, max_tokens: int) -> int:
+    """Ollama silently drops the start of a prompt that does not fit, so ask for enough room. Hindi and Gujarati
+    need about one token per letter, English about one per 3.5. Steps of two keep Ollama from reloading the model
+    for every call."""
+    foreign = sum(ord(ch) > 0x2FF for ch in prompt)
+    need = foreign + (len(prompt) - foreign) / 3.5 + max_tokens + 200
+    size = 4096
+    while size < need and size < 32768:
+        size *= 2
+    return size
+
+
 def _call(model: str, prompt: str, max_tokens: int, timeout: int) -> str:
     import litellm
 
@@ -52,11 +64,12 @@ def _call(model: str, prompt: str, max_tokens: int, timeout: int) -> str:
         return (resp["choices"][0]["message"]["content"] or "").strip()
 
     if local:
+        extra_ctx = {"num_ctx": _context_size(prompt, max_tokens)}
         try:
             # Thinking models (qwen3...) otherwise spend the whole token budget thinking and reply with "".
-            text = ask(api_base=s.ollama_api_base, think=False)
+            text = ask(api_base=s.ollama_api_base, think=False, **extra_ctx)
         except Exception:
-            text = ask(api_base=s.ollama_api_base)  # a model that rejects the flag
+            text = ask(api_base=s.ollama_api_base, **extra_ctx)  # a model that rejects the flag
     else:
         text = ask()
     if not text:
@@ -114,19 +127,50 @@ def extract_json(raw: str):
     raise ValueError("No JSON found in the model reply.")
 
 
-def classify_video_tag(title: str, description: str = "") -> str:
+def condense(text: str, limit: int = 12000) -> str:
+    """`text` as it is when it fits, else AI notes of every part of it, so the end of a long video counts too.
+    Raises like `complete` when no model answers."""
+    if len(text) <= limit:
+        return text
+    words, parts, size = text.split(), [[]], 0
+    for word in words:
+        if size > limit - 2000:
+            parts.append([])
+            size = 0
+        parts[-1].append(word)
+        size += len(word) + 1
+    share = max(60, limit // 8 // len(parts))
+    notes = [
+        complete(f"Note every fact, step, example and number of this part of a video transcript, in order, in at most {share} "
+                 f"words and in its own language. Plain sentences, nothing added.\n\n{' '.join(part)}",
+                 max_tokens=min(3000, share * 4), timeout=300)
+        for part in parts
+    ]
+    return "\n".join(notes)
+
+
+def classify_video_tags(videos: dict[str, str]) -> dict[str, str]:
+    """{video id: "title | description"} -> {video id: tag}, 25 videos per AI call. Videos the model skips or
+    mislabels are left out; a model that can't be reached is not asked again until the next sync."""
+    tags: dict[str, str] = {}
     if not get_settings().llm_model:
-        return ""
-    try:
-        tag = complete(
-            f"Classify this YouTube video into exactly one of these categories: {', '.join(_OPTIONS)}.\n"
-            f"Reply with only the single matching word, nothing else.\n\n"
-            f"Title: {title}\n"
-            f"Description: {(description or '')[:500]}",
-            max_tokens=10,
-            timeout=20,
-        ).lower()
-        return tag if tag in _OPTIONS else ""
-    except Exception:
-        logger.warning("LLM tag classification failed for %r", title, exc_info=True)
-        return ""
+        return tags
+    items = list(videos.items())
+    for start in range(0, len(items), 25):
+        batch = items[start : start + 25]
+        try:
+            found = extract_json(complete(
+                f"Put each numbered YouTube video into exactly one of these categories: {', '.join(_OPTIONS)}.\n"
+                'Reply with only JSON: {"1": "category", "2": "category"}.\n\n'
+                + "\n".join(f"{n}. {text}" for n, (_id, text) in enumerate(batch, 1)),
+                max_tokens=20 * len(batch) + 40, timeout=120,
+            ))
+        except Exception:
+            logger.warning("video_tagging_failed", exc_info=True)
+            break
+        if isinstance(found, dict):
+            for n, (video_id, _text) in enumerate(batch, 1):
+                tag = str(found.get(str(n), "")).strip().lower()
+                if tag in _OPTIONS:
+                    tags[video_id] = tag
+    return tags
