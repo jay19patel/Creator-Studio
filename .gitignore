@@ -17,3 +17,5 @@ settings.json
 !.claude/settings.json
 models/
 chatterbox.log
+# Reference videos: over the GitHub 100 MB file limit
+/*.MP4
